@@ -1,0 +1,1007 @@
+{
+  "source": "src/ScheduleIT.Common/ScheduleIT.Common.psm1",
+  "generatedBy": "tools/Export-SitFunctionLib.ps1",
+  "conventions": [
+    {
+      "title": "ScheduleIT.Common is already loaded",
+      "text": "Every package runs with ScheduleIT.Common loaded. Call its functions directly; never Import-Module anything else. A PowerShell module command is refused by the package check: use the REST call in the map below."
+    },
+    {
+      "title": "Logging: Write-SitLog",
+      "text": "Write every line with Write-SitLog \"<message>\" <LEVEL>. The levels are DEBUG, INFO (the default), OK, WARN and ERROR; the run viewer colours by level and ERROR also goes to stderr. A thrown error or a non-zero exit fails the run."
+    },
+    {
+      "title": "Findings: \"ACTION REQ:\"",
+      "text": "Something a person must fix, while the job itself worked: write a line containing \"ACTION REQ: <what to do>\" and exit 0. The run stays green, the findings are counted on the run and mailed once a day per distinct set."
+    },
+    {
+      "title": "Values: Get-SitVariable and Get-SitEnum",
+      "text": "Every setting is a variable the package declares (Area.Name, or a shared Customer.* name) and reads with Get-SitVariable -Name Area.Name. A secret is a secretRef variable: Get-SitVariable reads it from Key Vault with the job's own identity. A shared list is read with Get-SitEnum -Name Enum.Name. A missing value stops the version as \"needs input\" before it runs."
+    },
+    {
+      "title": "No hardcoded paths, names or secrets",
+      "text": "A package reads its own files by a constant path relative to the script ($PSScriptRoot). A share, folder, server, mailbox or tenant comes from a variable, never from the code. Hardcoded secrets are refused."
+    },
+    {
+      "title": "No $global: variables",
+      "text": "Global variables are refused (rule S013). Keep state in your script's own variables and read settings with Get-SitVariable."
+    },
+    {
+      "title": "Library packages",
+      "text": "Shared functions of your own go in a library package (kind library, its manifest lists its exports). A job names it in \"uses\" (library and major version) and calls its exported functions; the library versions approved with the job are the ones that run."
+    }
+  ],
+  "groups": [
+    {
+      "name": "Values",
+      "functions": [
+        {
+          "name": "Get-SitVariable",
+          "group": "Values",
+          "synopsis": "The value of a variable the package declares (Area.Name, or a shared Customer.* name), typed.",
+          "description": "int -> [long], bool -> [bool], list -> [string[]], connection -> an object (kind, target, profile), secretRef -> the secret's value, read now from Key Vault with this job's own identity. A variable the package does not declare, or one without a value, is an error (\"needs input\" is decided before the run starts).",
+          "signature": "Get-SitVariable -Name <string> [-Auth <hashtable>]",
+          "parameters": [
+            {
+              "name": "Name",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The variable's name, e.g. Mail.SenderAddress."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity that reads a secretRef from Key Vault (New-SitAuth). Default: Auto, the job's own."
+            }
+          ],
+          "examples": [
+            "$to = Get-SitVariable -Name Mail.SupportMailbox"
+          ]
+        },
+        {
+          "name": "Get-SitEnum",
+          "group": "Values",
+          "synopsis": "The values of a shared list (Enum.Name) that one of the package's variables uses.",
+          "description": "",
+          "signature": "Get-SitEnum -Name <string>",
+          "parameters": [
+            {
+              "name": "Name",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The list's name, e.g. Enum.Environment."
+            }
+          ],
+          "examples": [
+            "Get-SitEnum -Name Enum.Environment"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Logging",
+      "functions": [
+        {
+          "name": "Write-SitLog",
+          "group": "Logging",
+          "synopsis": "Writes one standard log line: [yyyy-MM-dd HH:mm:ss] [LEVEL] message.",
+          "description": "The run viewer colours each line by its level. ERROR also goes to stderr. A line containing \"ACTION REQ: <text>\" is a finding: the run stays green and the finding is mailed once a day.",
+          "signature": "Write-SitLog -Message <string> [-Level <string>]",
+          "parameters": [
+            {
+              "name": "Message",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The text of the line."
+            },
+            {
+              "name": "Level",
+              "type": "string",
+              "mandatory": false,
+              "default": "'INFO'",
+              "values": [
+                "DEBUG",
+                "INFO",
+                "OK",
+                "WARN",
+                "ERROR"
+              ],
+              "sets": [],
+              "help": "DEBUG, INFO (the default), OK, WARN or ERROR."
+            }
+          ],
+          "examples": [
+            "Write-SitLog \"3 users checked\" OK"
+          ]
+        },
+        {
+          "name": "Get-SitFinding",
+          "group": "Logging",
+          "synopsis": "The finding in a log line (the text after \"ACTION REQ:\"), or $null when the line has none.",
+          "description": "",
+          "signature": "Get-SitFinding [-Line <string>]",
+          "parameters": [
+            {
+              "name": "Line",
+              "type": "string",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "One log line."
+            }
+          ],
+          "examples": [
+            "Get-SitFinding 'ACTION REQ: renew the certificate on app X'"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Sign-in",
+      "functions": [
+        {
+          "name": "New-SitAuth",
+          "group": "Sign-in",
+          "synopsis": "Describes which identity to sign in with; pass the result as -Auth to the other functions.",
+          "description": "-ManagedIdentity: the system-assigned managed identity (server or container). -ManagedIdentity -ClientId <guid>: a user-assigned managed identity. -TenantId -ClientId -CertificateThumbprint: an app with a certificate. Nothing: Auto (the workload managed identity, then the server's). No secrets are ever passed.",
+          "signature": "New-SitAuth [-ManagedIdentity] [-ClientId <string>] [-TenantId <string>] [-CertificateThumbprint <string>]",
+          "parameters": [
+            {
+              "name": "ManagedIdentity",
+              "type": "switch",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [
+                "MI"
+              ],
+              "help": "Use a managed identity."
+            },
+            {
+              "name": "ClientId",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [
+                "MI",
+                "Cert"
+              ],
+              "help": "The client id of a user-assigned managed identity, or of the app."
+            },
+            {
+              "name": "TenantId",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [
+                "Cert"
+              ],
+              "help": "The tenant of the app (certificate sign-in)."
+            },
+            {
+              "name": "CertificateThumbprint",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [
+                "Cert"
+              ],
+              "help": "The thumbprint of the app's certificate in LocalMachine\\My or CurrentUser\\My."
+            }
+          ],
+          "examples": [
+            "$auth = New-SitAuth -ManagedIdentity"
+          ]
+        },
+        {
+          "name": "Get-SitAccessToken",
+          "group": "Sign-in",
+          "synopsis": "A bearer token for a resource, cached until 5 minutes before it expires.",
+          "description": "Invoke-SitRest and Invoke-SitGraph get their token here; call it yourself only for an API they do not cover.",
+          "signature": "Get-SitAccessToken -Resource <string> [-Auth <hashtable>] [-Purpose <string>]",
+          "parameters": [
+            {
+              "name": "Resource",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "Graph, Arm, KeyVault, Storage, or a full resource URI."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            },
+            {
+              "name": "Purpose",
+              "type": "string",
+              "mandatory": false,
+              "default": "''",
+              "values": [
+                "",
+                "acr-token-exchange"
+              ],
+              "sets": [],
+              "help": "With a Proxy sign-in only: the ONE named raw-token use, 'acr-token-exchange' (the registry's token exchange). Every other raw token is refused there."
+            }
+          ],
+          "examples": [
+            "$token = Get-SitAccessToken -Resource Arm"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Calling APIs",
+      "functions": [
+        {
+          "name": "Invoke-SitGraph",
+          "group": "Calling APIs",
+          "synopsis": "Calls Microsoft Graph (v1.0, or beta with -Beta) with the job's identity.",
+          "description": "",
+          "signature": "Invoke-SitGraph -Path <string> [-Method <string>] [-Body <object>] [-Auth <hashtable>] [-Beta] [-All] [-Headers <hashtable>]",
+          "parameters": [
+            {
+              "name": "Path",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The Graph path, e.g. /users/x@y or identityProtection/riskyUsers."
+            },
+            {
+              "name": "Method",
+              "type": "string",
+              "mandatory": false,
+              "default": "'GET'",
+              "values": [],
+              "sets": [],
+              "help": "GET (the default), POST, PATCH, PUT or DELETE."
+            },
+            {
+              "name": "Body",
+              "type": "object",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The request body (sent as JSON)."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            },
+            {
+              "name": "Beta",
+              "type": "switch",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "Call the beta endpoint instead of v1.0."
+            },
+            {
+              "name": "All",
+              "type": "switch",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "Follow @odata.nextLink and return all items."
+            },
+            {
+              "name": "Headers",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{}",
+              "values": [],
+              "sets": [],
+              "help": "Extra request headers (e.g. ConsistencyLevel = eventual)."
+            }
+          ],
+          "examples": [
+            "$users = @(Invoke-SitGraph -Path '/users?$select=id,userPrincipalName' -All)"
+          ]
+        },
+        {
+          "name": "Invoke-SitRest",
+          "group": "Calling APIs",
+          "synopsis": "Calls a REST API with a bearer token; retries on 429 and 5xx (honouring Retry-After) and can follow paging.",
+          "description": "The token resource is derived from the host (Graph, Azure Resource Manager, Key Vault, Storage) unless -Resource is given. A hashtable or object -Body is sent as JSON. With -All it follows nextLink and returns every .value item.",
+          "signature": "Invoke-SitRest -Uri <string> [-Method <string>] [-Resource <string>] [-Auth <hashtable>] [-Body <object>] [-Headers <hashtable>] [-ContentType <string>] [-All] [-MaxRetries <int>]",
+          "parameters": [
+            {
+              "name": "Uri",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The full URL."
+            },
+            {
+              "name": "Method",
+              "type": "string",
+              "mandatory": false,
+              "default": "'GET'",
+              "values": [
+                "GET",
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE",
+                "HEAD"
+              ],
+              "sets": [],
+              "help": "GET (the default), POST, PUT, PATCH, DELETE or HEAD."
+            },
+            {
+              "name": "Resource",
+              "type": "string",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The token resource; derived from the URL's host when omitted."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            },
+            {
+              "name": "Body",
+              "type": "object",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The request body: an object (sent as JSON) or a string."
+            },
+            {
+              "name": "Headers",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{}",
+              "values": [],
+              "sets": [],
+              "help": "Extra request headers."
+            },
+            {
+              "name": "ContentType",
+              "type": "string",
+              "mandatory": false,
+              "default": "'application/json'",
+              "values": [],
+              "sets": [],
+              "help": "The body's content type. Default: application/json."
+            },
+            {
+              "name": "All",
+              "type": "switch",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "Follow @odata.nextLink / nextLink and return all .value items."
+            },
+            {
+              "name": "MaxRetries",
+              "type": "int",
+              "mandatory": false,
+              "default": "6",
+              "values": [],
+              "sets": [],
+              "help": "How often a 429 or 5xx is retried. Default: 6."
+            }
+          ],
+          "examples": [
+            "$rgs = @(Invoke-SitRest -Uri 'https://management.azure.com/subscriptions/<id>/resourcegroups?api-version=2021-04-01' -All)"
+          ]
+        },
+        {
+          "name": "Test-SitDryRun",
+          "group": "Calling APIs",
+          "synopsis": "True when this run is a dry run: changes through ScheduleIT.Common are recorded, not made.",
+          "description": "Guard every change a package makes in another way (a file on a share, a program it starts) with if (-not (Test-SitDryRun)) { ... }. A web change through Invoke-SitRest / Invoke-SitGraph needs no guard: a dry run records it as a planned change and returns nothing.",
+          "signature": "Test-SitDryRun",
+          "parameters": [],
+          "examples": [
+            "if (Test-SitDryRun) { Write-SitLog \"would remove $path\" } else { Remove-Item -LiteralPath $path }"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Key Vault",
+      "functions": [
+        {
+          "name": "Get-SitKeyVaultSecret",
+          "group": "Key Vault",
+          "synopsis": "Reads a Key Vault secret over REST with the job's identity.",
+          "description": "In a package, prefer a secretRef variable read with Get-SitVariable: the vault and name then live in the package's values, not in the script.",
+          "signature": "Get-SitKeyVaultSecret -VaultName <string> -Name <string> [-Auth <hashtable>]",
+          "parameters": [
+            {
+              "name": "VaultName",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The vault's name (without .vault.azure.net)."
+            },
+            {
+              "name": "Name",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The secret's name."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            }
+          ],
+          "examples": [
+            "$value = Get-SitKeyVaultSecret -VaultName $vault -Name 'my-secret'"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Mail",
+      "functions": [
+        {
+          "name": "Send-SitMail",
+          "group": "Mail",
+          "synopsis": "Sends a mail through Microsoft Graph (sendMail, app-only), not saved to Sent Items.",
+          "description": "",
+          "signature": "Send-SitMail -From <string> -To <string[]> -Subject <string> -Body <string> [-BodyType <string>] [-Auth <hashtable>]",
+          "parameters": [
+            {
+              "name": "From",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The sending mailbox."
+            },
+            {
+              "name": "To",
+              "type": "string[]",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "One or more recipients."
+            },
+            {
+              "name": "Subject",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The subject."
+            },
+            {
+              "name": "Body",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The body text or HTML."
+            },
+            {
+              "name": "BodyType",
+              "type": "string",
+              "mandatory": false,
+              "default": "'Text'",
+              "values": [
+                "Text",
+                "HTML"
+              ],
+              "sets": [],
+              "help": "Text (the default) or HTML."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            }
+          ],
+          "examples": [
+            "Send-SitMail -From (Get-SitVariable -Name Mail.Sender) -To (Get-SitVariable -Name Mail.Support) -Subject 'Report' -Body $text"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Files in Azure",
+      "functions": [
+        {
+          "name": "Get-SitBlob",
+          "group": "Files in Azure",
+          "synopsis": "Reads a blob as text: @{ Content; ETag; VersionId }, or $null when it does not exist.",
+          "description": "",
+          "signature": "Get-SitBlob -Account <string> -Container <string> -Name <string> [-Headers <hashtable>] [-Auth <hashtable>]",
+          "parameters": [
+            {
+              "name": "Account",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The storage account's name."
+            },
+            {
+              "name": "Container",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The container."
+            },
+            {
+              "name": "Name",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The blob's name (path inside the container)."
+            },
+            {
+              "name": "Headers",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{}",
+              "values": [],
+              "sets": [],
+              "help": "Extra request headers, e.g. If-None-Match = <etag> (an unchanged blob then returns $null)."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            }
+          ],
+          "examples": [
+            "$b = Get-SitBlob -Account $account -Container reports -Name 'daily/latest.json'"
+          ]
+        },
+        {
+          "name": "Set-SitBlob",
+          "group": "Files in Azure",
+          "synopsis": "Writes text to a block blob; returns @{ ETag; VersionId }.",
+          "description": "-IfMatch <etag> for optimistic concurrency ('*' = must exist); -IfNoneMatch '*' = must not exist.",
+          "signature": "Set-SitBlob -Account <string> -Container <string> -Name <string> -Content <string> [-ContentType <string>] [-IfMatch <string>] [-IfNoneMatch <string>] [-Auth <hashtable>]",
+          "parameters": [
+            {
+              "name": "Account",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The storage account's name."
+            },
+            {
+              "name": "Container",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The container."
+            },
+            {
+              "name": "Name",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The blob's name (path inside the container)."
+            },
+            {
+              "name": "Content",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The text to write (UTF-8)."
+            },
+            {
+              "name": "ContentType",
+              "type": "string",
+              "mandatory": false,
+              "default": "'application/json'",
+              "values": [],
+              "sets": [],
+              "help": "The blob's content type. Default: application/json."
+            },
+            {
+              "name": "IfMatch",
+              "type": "string",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "Write only if the blob still has this ETag ('*' = it must exist)."
+            },
+            {
+              "name": "IfNoneMatch",
+              "type": "string",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "'*' = write only if the blob does not exist yet."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            }
+          ],
+          "examples": [
+            "Set-SitBlob -Account $account -Container reports -Name 'daily/latest.json' -Content ($data | ConvertTo-Json -Depth 5)"
+          ]
+        },
+        {
+          "name": "Save-SitBlobFile",
+          "group": "Files in Azure",
+          "synopsis": "Downloads a blob as bytes to a file (zips, binaries). Returns $false when it does not exist.",
+          "description": "",
+          "signature": "Save-SitBlobFile -Account <string> -Container <string> -Name <string> -OutFile <string> [-Auth <hashtable>]",
+          "parameters": [
+            {
+              "name": "Account",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The storage account's name."
+            },
+            {
+              "name": "Container",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The container."
+            },
+            {
+              "name": "Name",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The blob's name (path inside the container)."
+            },
+            {
+              "name": "OutFile",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The local file to write."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            }
+          ],
+          "examples": [
+            "if (Save-SitBlobFile -Account $account -Container exports -Name 'data.zip' -OutFile (Join-Path $env:TEMP 'data.zip')) { ... }"
+          ]
+        },
+        {
+          "name": "Send-SitBlobFile",
+          "group": "Files in Azure",
+          "synopsis": "Uploads a local file as a block blob (bytes, up to 256 MB).",
+          "description": "",
+          "signature": "Send-SitBlobFile -Account <string> -Container <string> -Name <string> -InFile <string> [-ContentType <string>] [-Auth <hashtable>]",
+          "parameters": [
+            {
+              "name": "Account",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The storage account's name."
+            },
+            {
+              "name": "Container",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The container."
+            },
+            {
+              "name": "Name",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The blob's name (path inside the container)."
+            },
+            {
+              "name": "InFile",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The local file to upload."
+            },
+            {
+              "name": "ContentType",
+              "type": "string",
+              "mandatory": false,
+              "default": "'application/octet-stream'",
+              "values": [],
+              "sets": [],
+              "help": "The blob's content type. Default: application/octet-stream."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            }
+          ],
+          "examples": [
+            "Send-SitBlobFile -Account $account -Container exports -Name 'report.csv' -InFile $csv -ContentType 'text/csv'"
+          ]
+        },
+        {
+          "name": "Add-SitAppendBlob",
+          "group": "Files in Azure",
+          "synopsis": "Appends text to an append blob (-Create makes it first); long text is sent in 4 MiB blocks.",
+          "description": "",
+          "signature": "Add-SitAppendBlob -Account <string> -Container <string> -Name <string> -Text <string> [-Create] [-Auth <hashtable>]",
+          "parameters": [
+            {
+              "name": "Account",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The storage account's name."
+            },
+            {
+              "name": "Container",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The container."
+            },
+            {
+              "name": "Name",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The blob's name (path inside the container)."
+            },
+            {
+              "name": "Text",
+              "type": "string",
+              "mandatory": true,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "The text to append (UTF-8)."
+            },
+            {
+              "name": "Create",
+              "type": "switch",
+              "mandatory": false,
+              "default": null,
+              "values": [],
+              "sets": [],
+              "help": "Create (or reset) the append blob before appending."
+            },
+            {
+              "name": "Auth",
+              "type": "hashtable",
+              "mandatory": false,
+              "default": "@{ Kind = 'Auto' }",
+              "values": [],
+              "sets": [],
+              "help": "The identity (New-SitAuth). Default: Auto."
+            }
+          ],
+          "examples": [
+            "Add-SitAppendBlob -Account $account -Container logs -Name 'audit.log' -Text \"$line`n\""
+          ]
+        }
+      ]
+    }
+  ],
+  "moduleMap": [
+    {
+      "module": "Microsoft.Graph",
+      "retired": false,
+      "prefixes": [
+        "Mg"
+      ],
+      "use": "Microsoft Graph REST (Invoke-SitGraph)"
+    },
+    {
+      "module": "Az",
+      "retired": false,
+      "prefixes": [
+        "Az"
+      ],
+      "use": "Azure Resource Manager REST (Invoke-SitRest)"
+    },
+    {
+      "module": "ExchangeOnlineManagement",
+      "retired": false,
+      "prefixes": [
+        "EXO",
+        "Mailbox",
+        "DistributionGroup",
+        "TransportRule",
+        "MailContact",
+        "MailUser",
+        "UnifiedGroup",
+        "RecipientPermission",
+        "InboxRule",
+        "CalendarProcessing",
+        "ExchangeOnline"
+      ],
+      "use": "Graph where it exists; an Exchange admin task with no REST API stays a legacy job"
+    },
+    {
+      "module": "PnP.PowerShell",
+      "retired": false,
+      "prefixes": [
+        "PnP"
+      ],
+      "use": "Microsoft Graph / SharePoint REST"
+    },
+    {
+      "module": "MicrosoftTeams",
+      "retired": false,
+      "prefixes": [
+        "Team",
+        "CsTeam",
+        "Cs",
+        "MicrosoftTeams"
+      ],
+      "use": "Microsoft Graph REST"
+    },
+    {
+      "module": "AzureAD",
+      "retired": true,
+      "prefixes": [
+        "AzureAD"
+      ],
+      "use": "Microsoft Graph REST (AzureAD is retired)"
+    },
+    {
+      "module": "MSOnline",
+      "retired": true,
+      "prefixes": [
+        "Msol"
+      ],
+      "use": "Microsoft Graph REST (MSOnline is retired)"
+    },
+    {
+      "module": "ActiveDirectory",
+      "retired": false,
+      "prefixes": [
+        "AD"
+      ],
+      "use": "LDAP through .NET (System.DirectoryServices) on a domain-joined server"
+    },
+    {
+      "module": "SqlServer",
+      "retired": false,
+      "prefixes": [
+        "Sqlcmd",
+        "SqlDatabase",
+        "SqlInstance"
+      ],
+      "use": "Microsoft.Data.SqlClient through .NET"
+    },
+    {
+      "module": "ImportExcel",
+      "retired": false,
+      "prefixes": [
+        "Excel"
+      ],
+      "use": "CSV, or the .xlsx writer in ScheduleIT.Common"
+    },
+    {
+      "module": "MicrosoftPowerBIMgmt",
+      "retired": false,
+      "prefixes": [
+        "PowerBI"
+      ],
+      "use": "Power BI REST"
+    }
+  ]
+}

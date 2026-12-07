@@ -1,0 +1,13 @@
+{
+  "version": "1.2.6",
+  "date": "2026-11-30",
+  "type": "fix-only",
+  "summary": "Update status reaches Invardia more reliably.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Smaller fixes and improvements",
+      "text": "Your install reports its update ring to Invardia, and a damaged update record no longer stops the health check."
+    }
+  ]
+}

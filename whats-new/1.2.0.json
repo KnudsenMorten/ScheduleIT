@@ -1,0 +1,38 @@
+{
+  "version": "1.2.0",
+  "date": "2026-11-29",
+  "type": "feature",
+  "summary": "Write, approve and run script packages safely from the portal.",
+  "new": [
+    {
+      "title": "Script packages on a new Packages page",
+      "text": "Write a script in the portal or upload one. Each version is checked, and a second SuperAdmin approves it with MFA before it can run."
+    },
+    {
+      "title": "Packages on servers and in Azure",
+      "text": "An approved package runs on a server that has opted in, or in Azure as a separate user with restricted rights."
+    },
+    {
+      "title": "Packages from your GitHub repo",
+      "text": "Each pull request builds and checks the changed packages. A merge delivers them to ScheduleIT, where they wait for approval."
+    },
+    {
+      "title": "A guided approval",
+      "text": "The approve dialog shows which jobs will run the version, what it still needs and every warning to tick off."
+    },
+    {
+      "title": "Security image release overview",
+      "text": "A new page shows when each security image patch was detected, built and went live."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Log viewer follows the run you start",
+      "text": "A job's latest run, opened from Today or its run list, switches to a run you start and follows it live."
+    },
+    {
+      "title": "Smaller fixes and improvements",
+      "text": "Known findings can be accepted per job for a set time, with a reason."
+    }
+  ]
+}

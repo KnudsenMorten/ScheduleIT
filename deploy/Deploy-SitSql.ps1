@@ -1,0 +1,256 @@
+#Requires -Version 7.2
+<#
+  Deploy-SitSql.ps1 -- ScheduleIT's Azure SQL (owner 2026-11-19: "should we not consider a db to make it more secure and
+  reliable" / "sql now not later"), framework §12.23 SQL-ACCESS. Idempotent ARM REST + T-SQL, no modules.
+
+    sql-sit-<t>  logical server (an install that has a server keeps it: Get-SitSqlServerName.ps1): Entra-ONLY authentication (P1), TLS 1.2, auditing to log-sit (P7; groups + filter per
+                 SECURITY-BASELINE-1, deploy\Get-SitSqlAuditSetting.ps1)
+    sqldb-sit    S0, 250 GB, local backup redundancy (PITR 7 days)
+    schema       deploy/sql/001-schema.sql
+    access       one contained user per runtime identity, created from its app id (no Graph lookup), each in ONE custom
+                 role with object-level grants and no DELETE where it never deletes (P2/P3); nothing on the image-pull side
+  Entra admin: -AdminAppId / -AdminName / -AdminType (P5: the Invardia Support app). Without them the deploy SPN is the
+  admin for this run - framework "setup identities only for the length of an install" - and the script says so.
+  Writes sqlServer / sqlDatabase into the install's facts (-Install, deploy\SitInstall.ps1; default internal).
+  A customer install (SECAUDIT-1a 4a, never lose SQL access): the server's standing Entra admin is the customer's OWN
+  security group grp-sit-sql-admins (-SqlAdminGroupId names another; created when missing). A browser install adds the
+  admin who runs it as a standing member. An install through the Invardia Support app makes the app a TEMPORARY member
+  for this run only - recorded in the install's grant record (<name>.open-grants.json) and removed + read back by deploy\Close-SitInstallGrants.ps1 at
+  the end. The Support app's standing access is a READ-ONLY database user (role sit_support_read: SELECT on schema sit).
+  deploy\sql\004-support.sql adds the support grant path (SECAUDIT-1a 4b/4c) to a customer database.
+#>
+[CmdletBinding()]
+param([string]$AdminAppId, [string]$AdminName, [ValidateSet('Application', 'Group', 'User')][string]$AdminType = 'Application', [switch]$SkipAccess,
+      [ValidatePattern('^[a-z0-9-]{2,40}$')][string]$Install = 'internal',
+      # a customer install: the customer's own SQL admin group (default: the one named grp-sit-sql-admins, created if missing)
+      [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$SqlAdminGroupId, [string]$Reason = 'ScheduleIT install: converge Azure SQL')
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+Import-Module (Join-Path $repo 'src\ScheduleIT.Common\ScheduleIT.Common.psm1') -Force
+. (Join-Path $PSScriptRoot 'SitInstall.ps1')
+$inst = Get-SitInstallProfile -Install $Install
+$base = Read-SitInstallFacts $inst
+$rights = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $PSScriptRoot 'sit-identity-rights.json') -Raw | ConvertFrom-Json)
+$arm = 'https://management.azure.com'
+$rgId = "/subscriptions/$($base.subscriptionId)/resourceGroups/$($base.resourceGroup)"
+$t = $base.storageAccount.Substring(5)            # the install suffix <t> (stsit<t>)
+$db = 'sqldb-sit'
+$ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId:($inst.Kind -ne 'internal')
+$deployAppId = $ia.AppId; $auth = $ia.Auth
+# read only, before any write: Azure SQL (and the rest) is offered in the install's region
+# the SQL region (Invardia 2026-12-04): a customer profile's sqlLocation (default its location); the internal install, as before, its facts' location
+$sqlLoc = if ($inst.Kind -eq 'internal') { "$($base.location)" } else { $inst.SqlLocation }
+
+$tags = @{ product = 'scheduleit'; installId = $base.installId }
+# the recorded server wins, then the one already in the resource group; a list that fails stops the run (Invardia 2026-12-03)
+. (Join-Path $PSScriptRoot 'Get-SitSqlServerName.ps1')
+. (Join-Path $PSScriptRoot 'Get-SitSqlAuditSetting.ps1')   # the auditing setting (SECURITY-BASELINE-1)
+$inRg = @((Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.Sql/servers?api-version=2023-08-01-preview" -Auth $auth).value | ForEach-Object { "$($_.name)" } | Where-Object { $_ })
+# before any write of a NEW customer SQL server (install review M3): Azure SQL in its region; the internal install and an
+# existing server skip it
+if ($inst.Kind -ne 'internal' -and -not @($inRg | Where-Object { $_ -match '^sql-sit' }).Count) { Test-SitRegionPreflight -Auth $auth -SubscriptionId $base.subscriptionId -Location $base.location -SqlLocation $sqlLoc }
+$server = Get-SitSqlServerName -Suffix $t -Recorded "$($base.PSObject.Properties['sqlServer'] ? $base.sqlServer : '')" -Existing $inRg
+function Put([string]$Id, [string]$Api, $Body) { $r = Invoke-SitRest -Method PUT -Uri "$arm$Id`?api-version=$Api" -Body $Body -Auth $auth; Write-SitLog "PUT $($Id.Split('/')[-1])" OK; $r }
+function Wait-Ok([string]$Id, [string]$Api) {
+    for ($i = 0; $i -lt 90; $i++) {
+        $r = try { Invoke-SitRest -Uri "$arm$Id`?api-version=$Api" -Auth $auth -MaxRetries 1 } catch { if ("$_" -match 'HTTP 404') { Start-Sleep 10; continue } else { throw } }   # created asynchronously
+        $s = "$($r.properties.state)$($r.properties.status)$($r.properties.provisioningState)"; if ($s -match 'Ready|Online|Succeeded') { return $r }; Start-Sleep 10 }
+    throw "$Id not ready"
+}
+
+# ---- server + database ----------------------------------------------------------------------------------------
+# a customer install (SECAUDIT-1a 4a): the customer's own admin group is the standing Entra admin, never a person or the
+# Support app. The Support app is a member ONLY for this run (recorded, closed at the end and read back); a browser
+# install's admin stays a member (the customer's own break-glass).
+$adminGroup = $null; $supportApp = $null; $supportLevel = $null
+if (-not $AdminAppId -and $inst.Kind -ne 'internal') {
+    $keptGroup = if ($SqlAdminGroupId) { $SqlAdminGroupId } elseif ($base.PSObject.Properties['sqlAdminGroupId'] -and $base.sqlAdminGroupId) { "$($base.sqlAdminGroupId)" } else { '' }
+    $adminGroup = Resolve-SitSqlAdminGroup -Auth $auth -GroupId $keptGroup
+    $AdminAppId = $adminGroup.Id; $AdminName = $adminGroup.DisplayName; $AdminType = 'Group'
+    Write-SitLog "Entra admin = the group $($adminGroup.DisplayName) ($($adminGroup.Id))$(if ($adminGroup.Created) { ', created now' })" OK
+    if ($ia.ObjectId -notmatch '^[0-9a-fA-F-]{36}$') { throw 'the identity that runs this install has no object id - it cannot be put in the SQL admin group' }
+    if ($ia.Kind -eq 'browser') {
+        if (Add-SitGroupMember -Auth $auth -GroupId $adminGroup.Id -MemberId $ia.ObjectId) { Write-SitLog "$($ia.UserName) added to $($adminGroup.DisplayName) (a standing member: the customer's own SQL admin)" OK }
+    } else {
+        $supportApp = @{ appId = $deployAppId; objectId = $ia.ObjectId }
+        # recorded BEFORE the membership is added (and even when it was a member already): the Support app is NEVER a
+        # standing member (SECAUDIT-1a 4a, last step), and a run that stops anywhere still closes it
+        Add-SitOpenGrantRecord -Profile $inst -Entry "group:$($adminGroup.Id):$($ia.ObjectId)|the Invardia Support app's membership of $($adminGroup.DisplayName) (SQL admin for this install run)"
+        $added = Add-SitGroupMember -Auth $auth -GroupId $adminGroup.Id -MemberId $ia.ObjectId
+        Write-SitLog "the Invardia Support app is a member of $($adminGroup.DisplayName) for this run only$(if (-not $added) { ' (it was a member already)' }) - removed at the end (deploy\Close-SitInstallGrants.ps1)" WARN
+    }
+    $base | Add-Member -NotePropertyName sqlAdminGroupId -NotePropertyValue $adminGroup.Id -Force
+}
+if (-not $AdminAppId) { $AdminAppId = $deployAppId; $AdminName = 'sit-deploy (setup only)'; $AdminType = 'Application'; Write-SitLog 'Entra admin = the deploy SPN for this run (P5 wants the Invardia Support app: pass -AdminAppId)' WARN }
+$srvId = "$rgId/providers/Microsoft.Sql/servers/$server"
+# a server name taken elsewhere in Azure is said in plain words with the way out (GLOBAL-NAME-TOKEN-1 point 3)
+try {
+Put $srvId '2023-08-01-preview' @{ location = $sqlLoc; tags = $tags; properties = @{
+    minimalTlsVersion = '1.2'; publicNetworkAccess = 'Enabled'; restrictOutboundNetworkAccess = 'Disabled'
+    administrators = @{ administratorType = 'ActiveDirectory'; principalType = $AdminType; login = $AdminName; sid = $AdminAppId; tenantId = $base.tenantId; azureADOnlyAuthentication = $true }
+} } | Out-Null
+} catch { $m = Get-SitNameTakenMessage -Kind 'SQL server' -Name $server -ErrorText "$_"; if ($m) { throw $m }; throw }
+Wait-Ok $srvId '2023-08-01-preview' | Out-Null
+Put "$srvId/azureADOnlyAuthentications/Default" '2023-08-01-preview' @{ properties = @{ azureADOnlyAuthentication = $true } } | Out-Null
+# Azure-originated traffic only (Container Apps consumption + Azure VM servers); no standing client IP rules
+Put "$srvId/firewallRules/AllowAllWindowsAzureIps" '2023-08-01-preview' @{ properties = @{ startIpAddress = '0.0.0.0'; endIpAddress = '0.0.0.0' } } | Out-Null
+$dbId = "$srvId/databases/$db"
+Put $dbId '2023-08-01-preview' @{ location = $sqlLoc; tags = $tags; sku = @{ name = 'S0'; tier = 'Standard' }; properties = @{ maxSizeBytes = 268435456000; requestedBackupStorageRedundancy = 'Local'; zoneRedundant = $false } } | Out-Null
+Wait-Ok $dbId '2023-08-01-preview' | Out-Null
+# P7: auditing to the install's Log Analytics workspace - the ONE target, the resource-specific table SQLSecurityAuditEvents
+# (Dedicated), kept 90 days (owner 2026-12-05, below); the auditing setting itself (groups + filter, SECURITY-BASELINE-1)
+# is set after the database access below, which names the hosts
+$lawId = "$rgId/providers/Microsoft.OperationalInsights/workspaces/log-sit"
+Put "$srvId/databases/master/providers/Microsoft.Insights/diagnosticSettings/sit-sql-audit" '2021-05-01-preview' @{ properties = @{ workspaceId = $lawId; logAnalyticsDestinationType = 'Dedicated'; logs = @(@{ category = 'SQLSecurityAuditEvents'; enabled = $true }) } } | Out-Null
+
+# ---- schema + access (T-SQL as the admin) ------------------------------------------------------------------------
+$env:SIT_SQL = "$server.database.windows.net/$db"; $env:SIT_SQL_CONNECTION = $null
+# a customer admin's browser install connects from their own computer, which Azure SQL does not let in (only Azure
+# traffic): a temporary rule for that ONE address, named sit-installer-<time>, removed at the end (install review H3)
+$fwRule = $null
+try {
+# a new admin group or membership needs a few minutes before Azure SQL accepts the sign-in: waited for (a customer install)
+# (the seconds waited go to the deploy report; Invardia 2026-12-04)
+$loginWait = @{ seconds = 0 }
+# 1.2.28 (a customer install, 2026-12-05): the sign-in alone is not enough - the server may let the new member in before it
+# sees the membership, without admin rights ("CREATE TABLE permission denied"): the probe also checks the admin right
+$probe = if ($adminGroup) { { $loginWait.seconds += Invoke-SitSqlLoginWait -Refresh $(if ($auth['RefreshSql']) { $auth['RefreshSql'] } else { {} }) -Probe { Assert-SitSqlAdminNow -Auth $auth } } } else { { Invoke-SitSql -Query 'SELECT 1 AS one' -Auth $auth | Out-Null } }
+if ($ia.Kind -eq 'browser') { $fwRule = Open-SitInstallerSqlFirewall -Auth $auth -ServerId $srvId -Probe $probe }
+elseif ($adminGroup) { & $probe }
+function Invoke-Batches([string]$Text) { foreach ($b in ($Text -split '(?m)^\s*GO\s*$')) { if ($b.Trim()) { Invoke-SitSql -NonQuery -Query $b -Auth $auth | Out-Null } } }
+Invoke-Batches (Get-Content (Join-Path $PSScriptRoot 'sql\001-schema.sql') -Raw)
+Write-SitLog 'schema applied (001)' OK
+if (-not $SkipAccess) {
+    # role -> grants: ONE source, deploy/sql/grants.json (also applied by the updater on every release through the
+    # signed sit.usp_ApplyGrant). Identities from sit-identity-rights.json.
+    $gj = Get-Content (Join-Path $PSScriptRoot 'sql\grants.json') -Raw | ConvertFrom-Json
+    $grants = @{}
+    foreach ($r in $gj.objects.PSObject.Properties) { $grants[$r.Name] = @($r.Value) }
+    # a role with database-level grants only (sit_support_read) has no object list: @($null) would add an empty GRANT
+# ("GRANT  TO [role]", a customer install stopped on it 2026-12-05) - only non-empty grants are kept
+    foreach ($r in $gj.database.PSObject.Properties) { $grants[$r.Name] = @(@($grants[$r.Name]) + @($r.Value) | Where-Object { "$_".Trim() }) }
+    # sit_job = every other id-sit-* identity; imagepatch is in its own role sit_imagepatch: INSERT on sit.security_releases
+    # only (owner decision c0921405, 2026-11-29)
+    $members = @{
+        # the vendor's own server; a customer install has no fixed server (each one is added at enrollment)
+        sit_host   = @(if (($rights.roles | Where-Object role -eq 'host').appId) { @{ name = "$((Get-SitInternalValues).HostSqlUser)"; appId = ($rights.roles | Where-Object role -eq 'host').appId } })
+        sit_web     = @(@{ name = 'id-sit-web'; appId = $base.identities.'id-sit-web'.clientId })
+        sit_watcher = @(@{ name = 'id-sit-watcher'; appId = $base.identities.'id-sit-watcher'.clientId })
+        sit_updater = @(@{ name = 'id-sit-updater'; appId = $base.identities.'id-sit-updater'.clientId })
+        sit_commands = @(@{ name = 'id-sit-commands'; appId = $base.identities.'id-sit-commands'.clientId })   # owner/Invardia 2026-11-24, option B'
+        # owner decision c0921405 2026-11-29; the internal install only - a customer has no image patch job (security review M2)
+        sit_imagepatch = @(if ($inst.Kind -eq 'internal') { @{ name = 'id-sit-imagepatch'; appId = $base.identities.'id-sit-imagepatch'.clientId } })
+        sit_pkgrun  = @($rights.roles | Where-Object { $_.role -like 'pkg-*' } | ForEach-Object { @{ name = $_.identity; appId = $base.identities.($_.identity).clientId } })   # script packages in a container (part 3)
+        # the Invardia Support app's STANDING access is read only (SECAUDIT-1a 1 / 4a): a customer install through the app
+        sit_support_read = @(if ($supportApp) { @{ name = 'Invardia Support'; appId = $supportApp.appId } })
+        sit_job     = @($rights.roles | Where-Object { $_.identity -like 'id-sit-*' -and $_.role -notin 'web', 'watcher', 'updater', 'commands', 'image-patch', 'pkgsync', 'support' -and $_.role -notlike 'pkg-*' } | ForEach-Object { @{ name = $_.identity; appId = $base.identities.($_.identity).clientId } })
+    }
+    $sb = [Text.StringBuilder]::new()
+    # the support roles exist in a customer database only (the internal install keeps its management SPN path)
+    $supportRoles = 'sit_support_read', 'sit_support'
+    foreach ($role in @($grants.Keys | Where-Object { $inst.Kind -ne 'internal' -or $_ -notin $supportRoles })) {
+        [void]$sb.AppendLine("IF DATABASE_PRINCIPAL_ID('$role') IS NULL CREATE ROLE [$role];")
+        foreach ($g in @($grants[$role] | Where-Object { "$_".Trim() })) { [void]$sb.AppendLine("GRANT $g TO [$role];") }
+        foreach ($m in $members[$role]) {
+            if ($m.appId -notmatch '^[0-9a-f-]{36}$') { throw "no app id for $($m.name) (sit-identity-rights.json / $($inst.FactsLabel))" }
+            [void]$sb.AppendLine("IF DATABASE_PRINCIPAL_ID('$($m.name)') IS NULL CREATE USER [$($m.name)] WITH SID = $('0x' + [Convert]::ToHexString(([guid]$m.appId).ToByteArray())), TYPE = E;")
+            [void]$sb.AppendLine("IF IS_ROLEMEMBER('$role', '$($m.name)') = 0 ALTER ROLE [$role] ADD MEMBER [$($m.name)];")
+        }
+    }
+    Invoke-SitSql -NonQuery -Query $sb.ToString() -Auth $auth | Out-Null
+    Invoke-Batches (Get-Content (Join-Path $PSScriptRoot 'sql\002-host-enrollment.sql') -Raw)   # needs the roles above; re-signs after any change
+    Invoke-Batches (Get-Content (Join-Path $PSScriptRoot 'sql\003-updater-ddl.sql') -Raw)     # the updater's DDL + signed grant procedure
+    # the support grant path (SECAUDIT-1a 4b/4c): consent, markers, the signed open / close / sweep - customer installs only
+    if ($inst.Kind -ne 'internal') {
+        Invoke-Batches (Get-Content (Join-Path $PSScriptRoot 'sql\004-support.sql') -Raw)
+        # the support grant job's user (id-sit-support, role sit_support: EXECUTE on the signed open / close only)
+        $sup = $base.identities.PSObject.Properties['id-sit-support']
+        if (-not $sup -or "$($sup.Value.clientId)" -notmatch '^[0-9a-f-]{36}$') { throw "no app id for id-sit-support ($($inst.FactsLabel)) - run deploy\Deploy-ScheduleITBase.ps1 first" }
+        $supSid = '0x' + [Convert]::ToHexString(([guid]"$($sup.Value.clientId)").ToByteArray())
+        Invoke-SitSql -NonQuery -Auth $auth -Query "IF DATABASE_PRINCIPAL_ID('id-sit-support') IS NULL CREATE USER [id-sit-support] WITH SID = $supSid, TYPE = E; IF IS_ROLEMEMBER('sit_support', 'id-sit-support') = 0 ALTER ROLE [sit_support] ADD MEMBER [id-sit-support];" | Out-Null
+        # the start value (SUPPORT-ACCESS-1 point 4): an install made through the Support app starts at troubleshoot, one
+        # made without it at none; from then on the updater applies the level the customer sets in the Invardia portal
+        if (-not @(Invoke-SitSql -Auth $auth -Query 'SELECT level FROM sitsupport.support_consent WHERE id = 1').Count) {
+            $lvl = if ($supportApp) { 'troubleshoot' } else { 'none' }
+            Invoke-SitSql -NonQuery -Auth $auth -Query 'INSERT sitsupport.support_consent (id, level, app_id, updated_utc, source) VALUES (1, @level, @app, SYSUTCDATETIME(), N''install'')' -Parameters @{ level = $lvl; app = $(if ($supportApp) { "$($supportApp.appId)" } else { $null }) } | Out-Null
+            Write-SitLog "support access starts at '$lvl' (SUPPORT-ACCESS-1: the customer sets it in the Invardia portal; the updater applies it)" OK
+        }
+        $supportLevel = "$(@(Invoke-SitSql -Auth $auth -Query 'SELECT level FROM sitsupport.support_consent WHERE id = 1')[0].level)"
+    }
+    # read back: every member is in its role and in nothing broad
+    $rb = Invoke-SitSql -Auth $auth -Query "SELECT r.name AS role, m.name AS member FROM sys.database_role_members x JOIN sys.database_principals r ON r.principal_id = x.role_principal_id JOIN sys.database_principals m ON m.principal_id = x.member_principal_id WHERE m.type = 'E'"
+    foreach ($row in $rb) { if ($row.role -notlike 'sit_*') { throw "$($row.member) is in '$($row.role)' - only sit_* roles are allowed (P3)" } }
+    Write-SitLog "access: $(@($rb).Count) contained user(s) in sit_* roles: $((@($rb) | ForEach-Object { "$($_.member)->$($_.role)" }) -join ', ')" OK
+    # the Support app's read-only user exists BEFORE its install-time admin is taken away at the end of the run (4a order)
+    if ($supportApp -and -not @($rb | Where-Object { $_.member -eq 'Invardia Support' -and $_.role -eq 'sit_support_read' }).Count) { throw 'the Invardia Support app''s read-only database user did not read back - its install-time admin is not removed without it (SECAUDIT-1a 4a)' }
+}
+# the host agents for the audit filter (SECURITY-BASELINE-1): every server identity in sit_host, the enrolled ones included
+$auditHosts = @(Invoke-SitSql -Auth $auth -Query "SELECT m.name AS name, LOWER(CONVERT(nvarchar(36), CAST(m.sid AS uniqueidentifier))) AS appId FROM sys.database_role_members x JOIN sys.database_principals r ON r.principal_id = x.role_principal_id JOIN sys.database_principals m ON m.principal_id = x.member_principal_id WHERE r.name = 'sit_host' AND m.type = 'E'")
+} finally { if ($fwRule) { Close-SitInstallerSqlFirewall -Auth $auth -ServerId $srvId -Name $fwRule } }
+
+# ---- auditing (framework SECURITY-BASELINE-1 §12.23 P8, owner 2026-12-04; the principal-AND-action form proven by SI
+# 2026-12-05) ------------------------------------------------------------------------------------------------------------
+# ONE converge, the same function the cloud updater runs on every update (src/ScheduleIT/ScheduleIT.SqlAudit.ps1):
+# extendedAuditingSettings (the only place the predicate exists; it also updates auditingSettings) with the 10 groups and
+# the predicate (... <> ...) OR (action_id <> BCM AND action_id <> RCM): only the batch / RPC-completed traffic of the
+# high-volume service identities is left out - the host agents (every sit_host member), id-sit-web, id-sit-watcher and
+# the package runners id-sit-pkg-*. Every sign-in, rights change (APRL / DPRL), permission, principal and schema event of
+# theirs stays audited, so the watcher's support sweep (sitsupport.usp_SupportClose: ALTER ROLE ... DROP MEMBER) is still
+# recorded. People, the updater, dbinit (this run), the commands job, the user cloud jobs and the Invardia Support app stay
+# fully audited: a host app id that is one of them is refused and stays audited. Resolved from THIS install's identities
+# at every deploy; every field the PUT does not set is carried back; read back (a difference stops the deploy).
+$auditIdentities = [ordered]@{}
+foreach ($p in @($base.identities.PSObject.Properties)) { if ("$($p.Value.clientId)" -match '^[0-9a-fA-F-]{36}$') { $auditIdentities[$p.Name] = "$($p.Value.clientId)" } }
+$auditLeft = Get-SitSqlAuditLeftOut -Identities $auditIdentities -Hosts $auditHosts -TenantId "$($base.tenantId)" `
+    -KeepAudited @(Get-SitKeepAuditedIds -DeployAppId "$deployAppId" -AdminSid $(if ($AdminType -eq 'Application') { "$AdminAppId" } else { '' }) -SupportAppId $(if ($supportApp) { "$($supportApp.appId)" } else { "$($inst.SupportAppId)" }))
+foreach ($r in $auditLeft.Refused) { Write-SitLog "SQL audit: host $r - it stays fully audited" WARN }
+$audit = Invoke-SitSqlAuditConverge -ServerId $srvId -Principals $auditLeft.Principals -Names $auditLeft.Names -Auth $auth -WorkspaceId $lawId
+foreach ($l in $audit.Lines) { Write-SitLog $l $(switch ($audit.Action) { { $_ -in 'applied', 'keep' } { 'OK' } 'customer-target' { 'WARN' } default { 'ERROR' } }) }
+if ($audit.Action -notin 'applied', 'keep', 'customer-target') { throw "SQL auditing on $server is not as set (SECURITY-BASELINE-1): $($audit.Action) - $($audit.Lines -join ' ')" }
+# what was found is handed to the updater (Deploy-SitCloudJobs: SIT_SQL_AUDIT_CUSTOMER_TARGET): it cannot read master's
+# diagnostic settings itself, and writes nothing while a customer's own target is there
+$base | Add-Member -NotePropertyName sqlAuditCustomerTarget -NotePropertyValue $(if ($audit.Action -eq 'customer-target') { "$($audit.CustomerTarget)" } else { '' }) -Force
+# 90 days for the audit table (owner 2026-12-05: "90 days for every product"): raised, never lowered, read back. The table
+# appears with the first audit events, so a brand-new workspace may not have it yet: said, and set by the next deploy.
+$auditRet = Set-SitSqlAuditRetention -WorkspaceId $lawId -Auth $auth
+Write-SitLog "SQL audit retention: $($auditRet.Line)" $(if ($auditRet.Ok) { 'OK' } else { 'WARN' })
+# the updater keeps this audit on every update (owner 2026-12-05 "Approve (Recommended)"): its '<sql>' rights in the rights
+# file (the custom role ScheduleIT SQL Audit Writer, Invardia ruling 2026-12-05) on THIS server alone, granted here because a
+# first install creates the server after the base deploy (Deploy-ScheduleITBase grants the same assignment name on every
+# later run). The custom role is created / updated in the resource group first and read back. Read back.
+$upd = $base.identities.PSObject.Properties['id-sit-updater']
+if ($upd -and "$($upd.Value.principalId)" -match '^[0-9a-fA-F-]{36}$') {
+    foreach ($rn in @(Get-SitSqlScopedRights -Rights $rights -Role 'updater')) {
+        $rd = if (Test-SitSqlAuditWriterRowName $rn) {
+            # the install's own custom role, named with its global token <t> (unique per tenant)
+            @([pscustomobject]@{ id = "/subscriptions/$($base.subscriptionId)/providers/Microsoft.Authorization/roleDefinitions/$(((Set-SitSqlAuditWriterRole -ResourceGroupId $rgId -Token $t -Auth $auth) -split '/')[-1])" })
+        } else {
+            $rdq = [uri]::EscapeDataString("roleName eq '$rn'")
+            @((Invoke-SitRest -Uri "$arm/subscriptions/$($base.subscriptionId)/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01&`$filter=$rdq" -Auth $auth).value)
+        }
+        if ($rd.Count -ne 1) { throw "role '$rn' not found" }
+        $an = Get-SitRoleAssignmentName -Scope $srvId -PrincipalId $upd.Value.principalId -Role $rn
+        try { Invoke-SitRest -Method PUT -Uri "$arm$srvId/providers/Microsoft.Authorization/roleAssignments/$an`?api-version=2022-04-01" -Auth $auth -Body @{ properties = @{ roleDefinitionId = $rd[0].id; principalId = $upd.Value.principalId; principalType = 'ServicePrincipal' } } | Out-Null }
+        catch { if ("$_" -notmatch 'RoleAssignmentExists') { throw } }
+        if (-not (Test-SitDryRun)) { Confirm-SitRoleAssignment -Scope $srvId -PrincipalId $upd.Value.principalId -RoleDefinitionId $rd[0].id -RoleName $rn -Auth $auth | Out-Null }
+        Write-SitLog "id-sit-updater: $rn on $server (read back) - it keeps the SQL audit on every update" OK
+    }
+} else { Write-SitLog "id-sit-updater has no principal id in $($inst.FactsLabel) - its SQL audit right is granted by the next base deploy" WARN }
+# support level none (SUPPORT-ACCESS-1, Invardia 2026-12-04): this setup run takes the Support app's queue sender right on
+# sit-support away and reads it back (the updater holds no role-assignment right; Invardia can also do it on request)
+if ($inst.Kind -ne 'internal' -and $supportLevel) {
+    $base | Add-Member -NotePropertyName supportLevel -NotePropertyValue $supportLevel -Force
+    if ($supportLevel -eq 'none') {
+        $f = [uri]::EscapeDataString("roleName eq 'Storage Queue Data Message Sender'")
+        $senderId = @((Invoke-SitRest -Uri "$arm/subscriptions/$($base.subscriptionId)/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01&`$filter=$f" -Auth $auth).value)[0].name
+        $n = Remove-SitSupportSender -Auth $auth -QueueId "$rgId/providers/Microsoft.Storage/storageAccounts/$($base.storageAccount)/queueServices/default/queues/sit-support" -SenderRoleId "$senderId"
+        Write-SitLog "support level none: the Support app's sender right on sit-support is not there ($n removed, read back)" OK
+    }
+}
+if ($adminGroup) { $base | Add-Member -NotePropertyName sqlLoginWaitSeconds -NotePropertyValue ([int]$loginWait.seconds) -Force }
+$base | Add-Member -NotePropertyName sqlServer -NotePropertyValue "$server.database.windows.net" -Force
+$base | Add-Member -NotePropertyName sqlDatabase -NotePropertyValue $db -Force
+# a NEW customer install has nothing to move: it keeps its data in SQL from the start (the internal install moved with Switch-SitStore)
+if ($inst.Kind -ne 'internal' -and -not ($base.PSObject.Properties['store'] -and $base.store)) { $base | Add-Member -NotePropertyName store -NotePropertyValue 'sql' -Force; Write-SitLog 'a new customer install: its data store is SQL from the start' OK }
+Save-SitInstallFacts -Profile $inst -Facts $base
+Write-SitLog "SQL ready: $server.database.windows.net/$db (SIT_SQL)" OK

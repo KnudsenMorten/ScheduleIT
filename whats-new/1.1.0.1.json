@@ -1,0 +1,34 @@
+{
+  "version": "1.1.0.1",
+  "date": "2026-11-23",
+  "type": "security",
+  "summary": "ScheduleIT runs on Microsoft's newest base image, and the portal shows more.",
+  "new": [
+    {
+      "title": "A managed database for your jobs",
+      "text": "Jobs, schedules, run history, audit and settings live in a managed database without passwords. Every version of the job list is kept."
+    },
+    {
+      "title": "Health page and run trend",
+      "text": "The portal has a Health page, a trend of the last 30 runs and the full record of each run."
+    },
+    {
+      "title": "Every schedule type works for cloud jobs",
+      "text": "Cloud jobs support days of the month and first or last workday, and skip Danish public holidays."
+    },
+    {
+      "title": "Support sees the same health checks",
+      "text": "ScheduleIT reports its setup checks to Invardia support once a day and on every change."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Security update of the base image",
+      "text": "The cloud jobs and the portal run on Microsoft's newest .NET 10 image. No functional change."
+    },
+    {
+      "title": "Smaller fixes and improvements",
+      "text": "Each server's status shows its job-list version again after a restart, and a script change applies at the next run."
+    }
+  ]
+}

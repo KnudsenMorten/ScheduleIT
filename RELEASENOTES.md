@@ -1,0 +1,273 @@
+# ScheduleIT - release notes (what shipped, newest first)
+
+> What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
+> [docs/DESIGN.md](docs/DESIGN.md).
+
+## 1.2.30 - 2026-12-07
+- **Queue-started jobs keep their trigger:** every change ScheduleIT makes to a job or the portal in Azure Container Apps (deploys, the update job, the security image update) now uses Azure's API version 2025-01-01, which keeps the managed identity of a queue trigger; older versions silently removed it, and the job then never started. ScheduleIT refuses such a change at an older version before it is sent, and after a deploy it reads each queue trigger back and stops when its identity is missing. The security image update job runs its own image, which the update does not replace: it gets the fix when the installer runs again (Invardia support does this for each installation).
+## 1.2.29 - 2026-12-06
+- **ScheduleIT Community and the free 60-day Pro trial, with the one installer (version 1.0.7):** `-Edition Community` installs the free edition - no licence and no licence request; the release and every later update come from Invardia's signed Community channel on ring 2 or 3. `-Edition Trial` installs Pro with the free 60-day trial licence (public network): the same install and the same licence request as Pro. The portal shows "Pro trial" and a banner with the end date and the days left, then that the trial has ended; nothing is deleted when it ends and your jobs keep running.
+- **The installer keeps your update ring:** run without `-UpdateRing`, it takes the ring Invardia has on record for your tenant, so running it again never moves an installation to another ring (until now it went to ring 3); ring 3 only when nothing is on record. The install report says where the ring came from.
+- **Invardia support can take a one-run subscription right:** with `-SupportGrantsSubscription`, an install made through the Invardia Support app - only where you gave it User Access Administrator at a management group or the tenant root - grants the Support app Contributor on the subscription for that run only, removes it at the end (also when the install stops), reads both back and lists them in the install report.
+- **Fixes:** a slow Azure region no longer stops an install after 15 minutes - it waits up to 45 minutes while Azure is still creating the Container Apps environment, says how long it has waited, and stops at once only when Azure reports a failure; the portal, job image and image patch builds and the first release's download each use their own temporary files, removed at the end, so two installations of the same release can deploy at the same time.
+- **A mail only for a problem that recurs:** a failed run or a missed start now mails only after 3 in a row (a job that runs once a day or less often still mails on the first); each job can set its own number from 1 to 5, up to the starts one day holds. A run that stops reporting mails after 60 minutes instead of 10. Below that the alert is still recorded and shown as "mail after 3 in a row". Security alerts still mail at once.
+- **A server restart no longer leaves a run "Running":** when the agent starts again, a run that the restart cut off is closed as failed with the reason, recorded in the audit trail and reported; it sends no failure mail.
+- **An open AD Connect wizard is not a failure:** the AD Connect sync jobs end as a warning with the reason while the wizard is open, and fail only if it stays open for more than 2 hours.
+- **Update fixes:** a newly issued installation key is used at once; a licence that is approved but still being signed is waited for instead of failing the update job; a refused licence request is asked again after 1 hour (at once when Invardia has been updated since); the database audit no longer sends an empty filter; the update job no longer warns about jobs your installation does not have.
+- **Status report:** it now names the edition (Pro, Community or trial) and lists the open alerts, so Invardia can watch the runs of Pro installations and act at once on a run that hangs.
+- **Admin cmdlets 1.1.2:** `Get-SitAudit` returns the audit trail as the portal's Audit view shows it, with its filters.
+- **Fixes in the portal:** on the Jobs list, the column headers now stay under the page header while you scroll and never cover a job's row - before, they sat one row down inside each group, over its second row. On the New job form, choosing "In Azure" now hides the server-only fields completely; their search boxes stayed visible and pushed the labels and fields out of line.
+- **Docs:** two new pages - "Community edition: the scripts you run" (the install, what is included, updates from the signed Community channel, and the coming anonymous heartbeat with its opt-out) and "Start a 60-day trial" (`-Edition Trial`, what happens when the trial ends, moving to Pro).
+## 1.2.28 - 2026-12-05
+- **The jobs in Azure run without any server:** many installations run all their jobs in Azure and never add a server. Until now a new installation had no job list until its first server was added, and every job in Azure stopped on that - the update job before it asked Invardia for the licence. Now the update job, the hourly status report, the commands job, the script package runners and the cloud job runner treat a job list that does not exist yet as an empty list, so cloud jobs, the update job, the status report and the licence request all work on an installation with no server, and the licence request goes out on the first run. A job list that exists but cannot be read still stops the run, as before - it is never taken as "no jobs". The install report's next steps say that a server is optional for cloud jobs. Not changed yet: Get Started and the setup checklist still list a first server (or an Azure runner) as a step, and the setup checklist shows an empty job list as missing; that changes in a later release.
+- **The installer, version 1.0.6:** it creates the empty job list in your installation's own database once, and never overwrites a list that is already there (the step is in the audit trail, and the install report names the job list). It waits for Microsoft Entra to finish creating the new app registration, its sign-in identity, the SQL admin group and their rights (up to about a minute each) instead of stopping, and after the SQL admin group changes it waits until the database admin rights are really there, not only the sign-in. Each run unpacks the release into its own work folder, removed at the end, so two installations can run at the same time on one computer.
+- **Fixes:** when the installer cannot write the empty job list it reads it again, and says "kept" only when a list really is there; if the audit row for that step could not be written, the install report says so; the install report's job list line also reaches the mail about the install; the release check that every file an image build needs is handed over now looks only at the files actually copied for the build.
+## 1.2.27 - 2026-12-05
+- **Cloud jobs deploy again:** since 1.2.25 the script package runner's image records the ScheduleIT version it runs, but the deploy did not hand that version file to the image build, so every cloud-jobs deploy - a new installation's first install included - stopped while building that image. The file is now included, and a test checks that every file an image needs is handed over.
+## 1.2.26 - 2026-12-05
+- **Customer installs finish on the first run:** the SQL step no longer writes an empty permission line for the Invardia Support app's read-only role (a customer install stopped on it), and adding to the new SQL admin group waits for Microsoft Entra to finish creating the group (up to a minute) instead of stopping.
+- **Users and roles, safer:** the Users list now shows every entry. If two entries show the same address, both are marked "duplicate" and you can remove the one that is wrong. When you add a person, ScheduleIT first asks your directory who has that address, so a role never goes to someone whose old address it was. An entry that could not be cleaned up is never left hidden.
+- **Adding a server:** when a server's proof of identity is refused, the message now says what to check next, and the reason is kept in the audit trail.
+- **Install report for the owner:** an installation that Invardia sets up for you through its support app now hands its install report to Invardia the moment it ends, ready to go out as one mail. The report also names your company when the install stopped early, and lists each right the support app gave itself for the install, closed again at the end. Installer 1.0.4.
+- **Fixes:** a security image update is no longer marked failed because of a warning left from an earlier update.
+## 1.2.25 - 2026-12-05
+- **Every run names its version:** runs in Azure now record the ScheduleIT version that ran them, as runs on your servers already did, and the hourly status report names the newest finished run that has a version - so a new release is proven by real runs.
+- **Fixes:** when Invardia refuses an hourly status report and ScheduleIT sends a shorter one, the shorter one now keeps the last finished run (it proves a new release works), and the log says why the first one was refused and what the second one left out.
+- **Corrections to the 1.2.24 notes:**
+  - The package mailbox's alert now really closes when its runner is no longer deployed: the deploy tells the alert job, and the alert closes without a mail, recorded. An installation deployed before 1.2.25 gets this with its next installer run; until then the alert stays open, as in 1.2.24.
+  - The database's own record of a server's app id (from the server's database user) is a change to a signed database procedure. Updates never change signed procedures, so it reaches an installation with its next installer run (or SQL deploy); until then the server's app id is recorded as before.
+## 1.2.24 - 2026-12-05
+- **Sign-in checked with Microsoft's own library:** every sign-in token the portal accepts - a person's, and a server's proof when it is added - is checked with Microsoft's token library (signature, your tenant, the expected audience, expiry), the same way as Invardia's other products. A refused token gets no error text back; the reason is in the portal's log, and a refused server proof is in the audit trail.
+- **Users kept by their Entra object id:** each person's role is kept under the person's Entra object id, which never changes, instead of the sign-in address, which can be renamed or given to someone else. The address is still shown. A person added before 1.2.24 is moved over at their next sign-in, recorded in the audit trail; someone added by an address ScheduleIT does not know yet shows as "not signed in yet" until the first sign-in.
+- **Fixes:** a mail-check alert keeps its daily reminder until a check verifies the sender, and the package mailbox's alert closes when its runner is removed; a "refused job list" alert stays open while its server is silent; a security image update recorded again keeps its clean-up totals, and a missing total is a warning (a failed run when an image that should stay is missing); a cloned job never copies the remote trigger list; the update job says which waiting cloud commands it leaves to the command job; the database records a server's app id from the server's own database user.
+## 1.2.23 - 2026-12-05
+- **Security image updates in your own installation:** every installation now has its own image patch job, with built-in Azure roles on its own registry, its own jobs and its own portal only (never the support job). When a security image update (a four-part version such as 1.2.23.1, and later ones such as 1.2.23.2) reaches your update ring, your update job wakes it; the job checks Invardia's signature first and acts only on a signed update that is newer than the one it applied last (an old or replayed one is refused), rebuilds the images on exactly the base images the update names plus the newest Ubuntu security updates, swaps only the image (a running job is never stopped), proves the portal and the next runs, and otherwise puts the previous images back. Every step is in the audit trail; a rollback or a failure is reported, never silent. The update job wakes it through a queue of your installation's own, with a right on that queue only. **Action:** run the installer again once: it installs the job and its rights. Until then a security image update reaches your installation with its next deploy, as before.
+- **Old images removed, said as it goes:** after a proven update only the images in use stay in your registry - with what they need, such as Microsoft Defender's attestations. Before anything is deleted ScheduleIT writes, per repository, how many images there are, how many stay and how many go, and afterwards how many are left. A support setting can switch it off per installation; it never fails an update.
+- **The remote trigger is off by default:** the app-only remote trigger (`Invoke-SitJobTrigger`) is off at every installation: it answers "not found", so there is no internet entry point for it (owner 2026-12-05). The job page shows the remote trigger as off and its saved list read-only. A replacement based on a storage queue is being designed and comes to the owner before it is built.
+- **Security inventory per release:** ScheduleIT keeps a list of every part reachable from the internet and every piece of its own security code, each marked as a Microsoft feature or our own code, and checks it again for every release.
+## 1.2.22 - 2026-12-05
+- **Alert mails that explain:** each alert mail says what happened, the likely cause (read from the run's log and the run data, for example a script that hung until its time limit, a refused right, a network call that failed, or a server that stopped reporting), what ScheduleIT already did, and the one next step, with a button that opens the run, the job or the Servers page.
+- **One mail per problem:** a problem keeps one open alert. It sends one mail, at most one "still happening (N times)" reminder a day while it lasts, and one "resolved" mail when it clears. One stuck run no longer mails every hour.
+- **Choose your alert level:** Settings > Mail & notifications > Alert level - Critical only, Standard (the default) or Everything, for the whole installation and, if you like, per job group. Critical alerts (failed, timed-out or refused runs, a server that stopped reporting, a run result that never arrived, security) always go out. A lower level only sends fewer mails: Health lists every alert, also those not mailed.
+- **Fixes:** a job that runs every few minutes within set hours is no longer reported as missed outside those hours (the count starts at the first planned run of the day). A finished run whose result could not be sent to ScheduleIT at once is no longer lost: the server adds only the missing part of its log and records the run even when the log cannot be sent. If it still has not arrived after about 90 minutes (8 tries), the server tries once a day instead of every few seconds and you get one alert. The daily summary now follows the alert level too, and a security alert about the mail right clears only when a check proves the right is limited.
+- **The database audit kept on every update:** ScheduleIT's update job checks the database audit every 15 minutes and puts it back when it differs - turned on, the same recorded events, read back and written to the audit trail. Only the routine statements of ScheduleIT's own high-volume service identities are left out; every sign-in and every change of roles, permissions, users or tables is recorded for everyone, the watcher's included. The audit is kept 90 days. **Action for an installation from before 1.2.22:** run the installer again once to give the update job its rights on the database server and on the jobs; until then the deploy keeps the audit and the run limits, and the update job says so instead of failing.
+- **The 7-day run limit kept on every update:** the update job keeps its own jobs in Azure at the 7-day run limit on every update, read back and recorded - not only when ScheduleIT is installed or redeployed. Other jobs are kept at deploy: the update job may not change or start a job that holds rights it does not have.
+- **The database audit, safer:** the update job keeps the audit with a role made for that alone (the audit setting and nothing else - never the firewall or the sign-in settings). Only servers that ScheduleIT itself enrolled are left out of the routine statement audit, and the support app, the deploy and the database administrator are always audited. When your SQL server already sends its audit to a target of your own, ScheduleIT leaves it alone and says so.
+- **The package mailbox checked every day:** the identity that sends mail for script packages proves once a day, with a test send that is never delivered, that it may send only from the mailbox you chose. If it could send as anyone, the alert recipients get one security mail a day until it is limited again.
+## 1.2.21 - 2026-12-05
+- **One Settings page:** every setting is on one page with quick links per area - Mail & notifications, Schedules & what runs, Licence & updates, Users & roles and Web app. Each save is read back and shown on its card, with the reason when it did not land.
+- **Numbers and times your way:** choose how numbers are shown in the status bar; an administrator sets the default for everyone. The status bar names the time zone that times are shown in.
+- **Find people by name:** type part of a name and pick the person. The portal searches ScheduleIT's own list of people; a name it does not know yet is looked up in your directory by a background job and appears in about a minute. The portal itself never calls your directory. The lookup needs the directory read permission for that job, which is decided separately; until then the picker says so, and people ScheduleIT knows or a typed sign-in address still work.
+- **A full audit trail:** every change records who made it and from where, the outcome, the value before and after, and links a click in the portal to what the server did. Refused actions are recorded too. The trail cannot be changed or deleted and is kept for 13 months: rows older than 13 full months are removed, as in Invardia's own trail. The audit trail is for SuperAdmins only (Readers and Operators no longer see it): they search it, export it as CSV and print it as evidence, with every time in one date format and the time zone.
+- **Web app availability applied quickly:** switching the portal between always on and on demand in Settings takes effect within about 15 minutes, without a redeploy, once ScheduleIT's update job has its right on the web app. **Action for an installation from before 1.2.21:** run the installer again once to give it that right; until then the Settings card says so and a change applies at the next redeploy. The value given at install is only the first value; the portal setting decides from then on.
+- **Long runs are never cut short:** every ScheduleIT job in Azure may run for up to 7 days, the most Azure allows, after the next install or redeploy (an update alone keeps the old limits); a job that hangs is stopped by ScheduleIT's own time limit for that job.
+- **Fixes:** when a support session ends at its time limit, that is now always recorded in the database audit (applied when ScheduleIT is installed or redeployed).
+## 1.2.20 - 2026-12-05
+- **Every command ends in an outcome you can see:** Run now, Stop and the other commands are shown as waiting, taken up, done, refused with the reason, or lost when their server was removed, and are followed with no time limit. A command waiting for a server that is off, or a refusal you have not dismissed, stays in the bar at the top for up to 7 days, and a job's page lists its waiting and refused run and stop commands.
+- **The same checks on the command line:** `scheduleit job run`, `job run -Failed` and `job stop` refuse what the server would refuse before sending it, with the same reasons as the portal, and follow the command until the server answers.
+- **A fuller database audit:** the database audit records sign-ins, every statement, and changes to roles, permissions, users, tables and the audit settings themselves. Only ScheduleIT's own high-volume service identities (the servers, the portal, the watcher and the package runners) are left out; people, updates and support sessions are always recorded. The setting is applied and read back when ScheduleIT is installed or redeployed - an update alone does not change it, so run the installer again for an existing installation.
+- **Updates follow your recorded ring:** your installation asks Invardia which update ring it is on and follows that ring; if Invardia has no ring on record, it keeps its own. The portal header shows the ring in use.
+- **Alert mail:** a mail check that cannot reach Microsoft waits like any other result instead of trying every five minutes; the security mail names the mailbox that was checked and is sent again later the same day if sending failed; the first values from the install are written once, even when two administrators open the portal at the same time; a mail check mailbox kept across redeploys.
+- **Support installs:** an install through the Invardia support app checks the exact app recorded for your environment and refuses any other; an install through the support app now names that app (installer 1.0.2, -SupportAppId).
+- **Fixes:** a command picked up by an Azure job is no longer shown as refused; a rerun of failed jobs from the command line goes to each job's own server; `scheduleit job list` works again.
+## 1.2.19 - 2026-12-05
+- **Get Started:** the first item in the menu walks through the setup one step at a time: administrators, alerts, your first server, portal availability, rights for Azure jobs, your licence and support access. Each step shows its own fields and saves them exactly as the normal page does, with the same checks; a refused save stays on the step and says why.
+- **What is still open:** a progress bar and one chip per step show what is done, required or optional. A step is done when the setting is in place, never because someone ticked it, and the number on Get Started counts the required steps still open. It stays in the menu after everything is done.
+- **Find people by name:** when you give someone a role, type part of their name or address and pick them from the people ScheduleIT already knows, or type the sign-in address of someone new.
+- **Lists you can search:** the fields with a known set of values are lists you type into to search: people, alert mail addresses, groups, servers, run-as accounts, packages and their versions, a package's entry script and rights profile, task types, schedule kinds, calendars, maintenance windows, jobs, gMSA domains and the choices of shared values. Where a new value makes sense (a new group, someone new) you can still type it, and what you typed is kept when you save at once.
+- **Nothing happens silently:** Run now on a paused server, a job that is already running, or Stop on a job that is not running is refused at the click, with the reason and where to change it. Every change you send is followed until the server answers: a bar at the top shows what is still waiting and what was refused, History shows runs refused before they started, and every refusal shows its error code.
+- **Counts where work waits:** Packages shows the versions waiting for approval, Jobs and its Today tab today's failed runs, and Get Started the required steps still open. While a required step is open, the alert recipients get one reminder mail a day with a blue button to the step; alert mails open the run with the same button.
+- **Alert mail and support access in the portal:** choose the mailbox alerts are sent from and who gets them, in the portal, and a mail check mailbox that proves ScheduleIT sends only from its own mailbox; the values given at install are the starting point and your choice is kept. Get Started shows your support access level and any open support session. Searching your directory for people is prepared but off until enabled: it needs a permission that has not been decided yet.
+- **More info per setting:** a More info button next to eight settings (portal availability, alert mail, alert recipients per group, the on-demand test server, finding people in the directory, maintenance windows, calendars, users and roles) explains in the portal what the setting does, the risk and the recommended value; switching on the on-demand test server or the directory search asks first.
+- **Fixes:** a licence is judged only by what Invardia signed; messages to Microsoft 365 and Azure are sent as UTF-8 with the character set named, so letters such as æ, ø and å always arrive intact; the support connection to Invardia is called the "Invardia support link" everywhere you see it.
+## 1.2.18 - 2026-12-04
+- **Install ScheduleIT in your own Azure subscription:** one installer, two lines - your tenant id and your subscription id; every other setting has a default. It takes the signed release of your update ring, checks it, then builds the environment in your subscription: storage, a container registry, a Key Vault, Azure SQL, the portal with its Microsoft sign-in, and the cloud jobs. You sign in through your browser; Invardia can also install it for you, with every change it makes in your audit log.
+- **Your licence arrives by itself:** a Pro installation asks Invardia for its licence and, once it is approved, gets its install key and its updates. Nothing is pasted into the product.
+- **Safer names and regions:** new installations get Azure names that cannot clash with anyone else's, and before anything is created the installer checks that your region offers what ScheduleIT needs. The database may live in another region than the rest.
+- **Support only as you allow it:** your own admin group is the database's administrator. Invardia's support app keeps no standing admin right: it may read, and gets admin rights only during a support session you allow in the Invardia portal, for at most 8 hours. What the install needed for itself is closed again at its end and checked, and the installer ends with a report of what it created.
+- **The portal on demand by default:** it starts when someone opens it and costs nothing while nobody uses it; choose 24x7 in the installer or in the portal's Settings (a choice in the portal takes effect at the next install or redeploy).
+## 1.2.17 - 2026-12-04
+- **Community and Pro editions:** ScheduleIT now reads its licence. Without one it runs as Community: a complete scheduler on up to 2 of your own Windows servers. With a Pro licence it adds script packages and their approval workflow, Azure jobs, the remote trigger, advanced scheduling and alerting, and run with options. Security features are the same in both editions.
+- **Clear limits, nothing stops:** Pro parts show "Available in ScheduleIT Pro" on Community. If a licence lapses, running jobs keep running and nothing is deleted; new Pro settings, Pro actions and Pro-only alerts need the licence again. Community includes 2 servers and a Pro licence 5, with packs of 10 more: a new server beyond that is refused with a plain message, servers already enrolled keep running, and the portal warns from 90 %. A Pro install waiting for its licence says so.
+- **The edition in the portal:** the header and Settings show the edition, the servers used against the limit, and how long the licence is valid.
+## 1.2.16 - 2026-12-03
+- **Servers and accounts:** move a job to another server or account, and delete or reorder its tasks. Each server has its own page with its run-as accounts, script folders and jobs. Add a gMSA there: the page shows the exact steps for the domain controller and the server, and the server checks that the account works before any job may use it. ScheduleIT never grants the batch logon right itself.
+- **Run in Azure:** once a rights profile is set up for the install, a job can run an approved package in Azure, on a shared runner for its rights profile. Profiles start read-only and are shown in plain words, with an estimate of the monthly runs. The approval screen shows what a package will run with.
+- **From a script to a schedule:** create a job from an approved package; edit a package's settings as a form; convert a script into a draft package; try a package with a dry run that shows what it would change; a Developer role that saves versions but never approves; one test run by the author before approval, in Azure with no rights, once a rights profile is set up for the install.
+- **Schedule rules:** repeating maintenance windows (weekly, or after Patch Tuesday) that skip or catch up runs, named holiday calendars, alert recipients per group, "finish by" deadlines with a LATE alert, and "wait for" other jobs.
+- **Fixes:** Add server has a Copy button for the install command; a paused or silent server's runs no longer show as missed; alert mails open the run; run options reach a package in Azure; a server job's chain can start an Azure job; the notice after an update says whether it was a security update of the Microsoft base image (no feature changes) or a feature update to a new version; a new install's SQL server name follows the naming standard; built on the latest Microsoft .NET 10 base images.
+## 1.2.15 - 2026-12-02
+- **A New job form that guides you:** choose the server, what runs (an approved package and version, or a script on the server), who it runs as and when, from lists. Only the fields for your choice are shown, the id is made from the name, and SYSTEM vs a gMSA is explained. If something is wrong the form stays open and says what to fix; the new job then opens so you can activate it.
+- **Clearer states:** a run that is still to come shows how the job did last time, next to its next time. Grey now only means switched off; every state has its own icon. A Needs attention list at the top of Today shows what failed or was missed, with the log and Run again, and the tiles filter the board.
+- **Find and change jobs faster:** filter jobs by server, account, type, group and status, sort by any column, show them by group or as one list, and download them as CSV. The actions bar appears only when jobs are ticked and stays below the list. Edit a task's script, type, arguments and error handling, or add a task that runs an approved package.
+- **The Security page shows where you stand:** the Microsoft base image each part runs on, its .NET version and whether it was up to date at the last check, and every security patch so far.
+- **Look inside packages:** browse every file of a package version, compare it with the version that runs today, see what changed that matters for security, and which jobs use it.
+- **A function library:** Help lists the functions a script can call, with parameters and an example to copy, plus the functions of every approved library package.
+- **Fixes:** ticking a group takes only the jobs shown; a schedule with no day ticked is refused; what you type in a job's panel is kept while the page refreshes; History shows job names; Run again works for Azure jobs.
+## 1.2.14 - 2026-12-01
+- **A new header:** the header now shows which environment and ring you are on, a health light, the package versions waiting for approval, and one search box for jobs, servers and packages.
+- **Light, dark or automatic:** pick a theme in the header. Automatic follows your computer's setting, and the choice is remembered in your browser.
+- **Menu areas:** the menu is grouped into areas (Jobs, Packages, Servers, Health, Security, Settings, Help), each with at most a few tabs. On a narrow screen the areas open as menus.
+- **More room:** pages use the full width of the window, a status bar at the bottom shows what is running, what failed today and what waits for approval, and input fields are white so they are easy to see.
+## 1.2.13 - 2026-11-30
+- **Faster, checked releases:** each change is now checked by what it actually changes. A wording fix needs one review, a code change two; every change runs every test, which stops at the first failure. A new release is applied within minutes instead of at the next 15-minute check.
+- **Wrong text caught at once:** text customers read is checked for internal names, ids and placeholders when it is saved, and such a fix can ship on its own straight away.
+- **Job scripts locked more tightly:** a job that loads a whole folder of scripts is now locked to every file in it. An added, removed or changed file stops the job until an administrator approves it again.
+- **Fixes:** the blue "New" mark on Help comes back after a failed first load; a job secret is reported as your configuration only when the key vault itself refused it; the server agent never updates itself across a major version.
+## 1.2.12 - 2026-11-30
+- **Run problems explained for support:** every run problem ScheduleIT reports now has a code with a plain explanation and the steps to take, so Invardia support can answer straight away. A job that ran too long, was stopped or found something is no longer passed to the ScheduleIT team as a product fault; a failed or refused job and a job ScheduleIT itself could not start still are.
+
+## 1.2.11 - 2026-11-30
+- **Help area:** a new **Help** menu with a guide to every page and a glossary (**Help + glossary**), the product documentation (**Documentation**) and **What's new**: each version's new features and fixes, newest first, for every version ScheduleIT has shipped. A blue "New" mark shows after an update until you open What's new. Clicking the version in the header opens it too.
+- **Support requests:** problems Invardia support reports about ScheduleIT are now picked up automatically when they arrive, also outside working hours. Only the hand-over is automatic; the fix is still done by hand.
+
+## 1.2.10 - 2026-11-30
+- **API retirement watch:** the weekly watch is now a backend job of ScheduleIT's own install only. It is no longer in the job list and never runs in a customer install.
+
+## 1.2.9 - 2026-11-30
+- **Invardia events:** the events job runs the docs check once per run, however many daily notices wait, and is woken only by a wake it can actually read.
+
+## 1.2.8 - 2026-11-30
+- **Invardia events:** a new system job reads ScheduleIT's support events from Invardia. It runs the daily docs check when Invardia asks, notes release and fleet notices, and leaves anything that needs action for Invardia to follow up.
+
+## 1.2.7 - 2026-11-30
+- **Forced updates:** when a forced update waits but the install's updater has stopped running, the install now says so to Invardia at once instead of staying silent.
+
+## 1.2.6 - 2026-11-30
+- **Updates:** the install reports its own update ring to Invardia, and a damaged update record no longer stops the watcher. Also the release for the live forced-update test.
+
+## 1.2.5 - 2026-11-29
+- **Update now and forced updates:** when Invardia raises "update now", the install pulls the release at once. A FORCED update first stops the running jobs (and never installs over one that will not stop), installs the version, and reports the result straight away.
+
+## 1.2.4 - 2026-11-29
+- **Updates through Invardia:** each install names its own update ring when it asks Invardia for a release (the first live pull of 1.2.3 was refused without it).
+
+## 1.2.3 - 2026-11-29
+- **Updates through Invardia:** ScheduleIT releases now come through Invardia's signed update channel, like the other products. Each install checks every 15 minutes, verifies Invardia's signature and the package, and the cloud jobs and server agents check the signature again before they install.
+
+## 1.2.2 - 2026-11-29
+- **Servers:** the server agent can follow a test channel (a canary) before every server gets a release, and reports the exact package it runs. Released to every server at once (owner 2026-11-29: "release"); the agent code is the reviewed 1.2.1 code.
+
+## 1.2.1 - 2026-11-29
+- **Security** is now an area of its own in the top menu; the security image release overview is its tab **Release timeline**.
+- **Packages:** each package shows one plain status - what runs now, and what a newer version waits for (for example "waits for approval").
+- **Jobs:** a job's details no longer show where it came from; a cloud job says its script comes from the released job code.
+- **Security:** job scripts are no longer kept inside the job image; a cloud job runs only the released, checked job code.
+- The weekly API retirement watch is switched off in the job list: it moves to Invardia's backend, where it runs once for the product rather than in every install.
+
+## 1.2.0 - 2026-11-29
+ScheduleIT 1.2: everything below down to 1.1.0.3, released from 2026-11-27 to 2026-11-29. From 1.2.0 on, every release carries its own version (framework PUB-8).
+
+### 2026-11-29
+- **Libraries are part of the job's approval:** approving a job approves the library versions it uses at that moment.
+  A newer library version reaches the job when you approve the job again. A library version that still needs input
+  no longer stops the jobs that use it: they run with the newest ready one.
+- **Security:** your own libraries now run with the same restrictions as the job (ConstrainedLanguage). Only
+  ScheduleIT's own managed libraries run in full mode.
+- **A guided approval:** the approve dialog shows which jobs will run the version, what it still needs, and every
+  warning to tick off. The ticks are recorded with the approval. What a version still needs is now shown before it is
+  approved, too.
+- **Security image release overview:** a new portal page shows, for each security image patch, when Microsoft's new
+  image was detected, when the patch started, when it was built and when it went live, with the time between steps.
+  Only recorded times are shown. The patch job can only add these records.
+
+### 2026-11-28 (1.2.0)
+- **The first live package run in a container:** the read-only proof package ran in Azure as approved, with rights
+  profile "none", as the separate unprivileged user, in ConstrainedLanguage.
+- **Packages from a private GitHub repo:**
+  - developers work in branches and pull requests, and every pull request builds and checks each changed package;
+  - a merge delivers the changed packages to ScheduleIT, where each becomes a new version that is checked and waits for
+    the MFA approval;
+  - no secret is involved, and GitHub can only drop packages into an inbox: it can't read, approve or run anything;
+  - opening the Packages page collects new pushes.
+- **One source per package:** every package is managed in one place, which is the portal, your GitHub repo or
+  ScheduleIT. The Packages list shows where. A GitHub or ScheduleIT-managed package is read-only in the portal, and a
+  version from anywhere else is refused with the reason.
+- **A guide for AI coding assistants** in the package repo: the package rules and every library function a package may
+  call, generated from the source.
+- **Security:**
+  - a server can now only write run logs, and only reads releases and its configuration, so nothing running on a
+    server can replace the agent that every server installs;
+  - releases are published by the deploy identity alone.
+- **Known findings can be accepted per job,** for a set time with a reason, and are then logged as accepted instead
+  of being reported every day.
+
+### 2026-11-27 (1.2.0)
+- **Script packages (first part):** a new **Packages** page. Write a script in the portal, upload a .ps1, or upload a
+  whole package as a .zip. Each saved version is checked automatically. A second SuperAdmin approves it with MFA, and
+  the approval is bound to exactly that version. Saved versions and approvals can never be changed afterwards.
+- **Packages on servers:** a job can run an approved package on a server that has opted in. The package is checked
+  again on every run, and its code runs in PowerShell's ConstrainedLanguage mode.
+- **Packages in a container:** a package can run in Azure as well, with rights profile "none". It runs as a separate,
+  unprivileged user that can never reach the container's identity, and every deploy and security patch proves that first.
+- **The first live package run:** a read-only proof package ran on the server as approved, in ConstrainedLanguage.
+- **Package variables and "needs input":** fill in the values a package declares, including shared customer values,
+  lists and Key Vault secret references. A version that still needs a value waits; the servers keep running the newest
+  ready one.
+- **Unattended security image patches:** an Azure job rebuilds the images on Microsoft's newest base and Ubuntu's
+  security updates when a security patch is due, swaps only the image, proves it, and otherwise puts the previous images
+  back. The cloud jobs and the portal now run on images rebuilt this way (same application, Ubuntu updates applied).
+- The registry keeps only the images that run.
+- **Log viewer:** a job's latest run opened from Today or from the job's run list now switches by itself to a run you
+  start (or one the schedule starts) and follows it live - no need to close and reopen it. An older run stays put.
+
+## 1.1.0.3 - 2026-11-26
+- **1.1.0.3 (image patch):** the portal runs on Microsoft's newest .NET 10 runtime image (security update). No
+  functional change.
+- **Status report to Invardia:** it now names the installed version, the last finished run (when, how long, result) and,
+  while jobs run, when each is expected to end.
+
+## 2026-11-25
+- Cloud run now from the portal is carried out by the event-triggered worker again (it had fallen back to the
+  15-minute check).
+
+## 2026-11-24
+- **Log viewer:** opened on a job's last log, it switches to a new run of that job when one starts and follows it live.
+- **Cloud run now / stop** from the portal are carried out by an event-triggered worker instead of waiting for the next
+  background check; the background checks run every 15 minutes instead of every minute.
+
+## 2026-11-23
+- **1.1.0.2 (image patch):** rebuilt on Microsoft's next .NET 10 SDK image the same evening (security update). No
+  functional change.
+- **1.1.0.1 (image patch):** the cloud job image and the portal build on Microsoft's newest .NET 10 SDK image
+  (security update). No functional change.
+- **Agent 9845306:** each server's status shows its job-list version again after the agent restarts. The command-line
+  view names the database it reads.
+
+## 2026-11-21
+- Documentation brought up to date: status overview, owner decisions in the design, current layout.
+
+## 2026-11-20
+- **Site lines in every hand-over:** ScheduleIT's text on invardia.com is corrected with each release. It supports
+  replacing text, removing a list item and adding one, and is checked before it is handed over.
+- **Windows test lane:** the allowed-folder guard (a job may only run a script from an approved folder) is now tested
+  on Windows too.
+- **Storage retirement tool:** a read-only readiness report for the old storage tables. It removes them only after 30
+  clean days on the database and no earlier than 2026-12-20.
+- **Setup health at the support backend:** ScheduleIT reports its setup steps and controls once a day and on every
+  change. Job identities' rights are proven from use: every identity needs a good run each day, and a refused right
+  turns the check red.
+- **Onboarding:** the setup steps and controls catalogue was handed over to the support backend, so support sees the
+  same checks as the Health page.
+- **Database:** jobs, schedules, run history, audit and settings moved to a managed SQL database with no passwords;
+  every version of the job list is kept, and updates apply schema changes without an admin.
+- **Cloud jobs:** a script change takes effect at the next run without an image rebuild, and every schedule type
+  works (days of the month, first / last workday, Danish holidays skipped).
+- **Portal:** Health page, run trend (last 30 runs) and the full run record. Today's board shows a rerun in the slot
+  it replaced.
+- **Daily documentation check** against the running release.
+- **Mail:** a daily check proves the mail right is limited to ScheduleIT's own mailbox.
+- Server installer 1.1.2.
+
+## 2026-11-19 - 1.1.0
+- **All scheduled jobs moved off VisualCron**, one at a time between two runs, each switch read back and reversible.
+- Local jobs through Windows Task Scheduler (system account or a group managed service account), cloud jobs as Azure
+  Container Apps jobs, each with its own identity.
+- Portal and CLI: groups, run now / stop / (de)activate one, several or a group, rerun failed, schedules with the next
+  5 runs, add / clone / remove jobs and tasks; every change checked, versioned and audited.
+- Only approved scripts run (the script and every file it loads are pinned by SHA-256).
+- Servers: add with a one-time code, pause, resume, remove; agents update themselves.
+- Job rules, maintenance windows, a secure remote trigger, the Users page with roles.
+- Watcher mails (failed, silent, missed, agent down), findings mailed while the job stays green.
+- Connected to the Invardia support backend: hourly health report and a record of every run.
+- Support scripts published at invardia.com/support/sit (admin cmdlets 1.1.0, server installer 1.1.1).

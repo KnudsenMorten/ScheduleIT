@@ -1,0 +1,34 @@
+{
+  "version": "1.2.26",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Safer user roles and clearer messages.",
+  "new": [
+    {
+      "title": "Installs finish on the first run",
+      "text": "Installing in a new subscription no longer stops on a database permission line or while Microsoft Entra is still creating the admin group."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Every user entry is shown",
+      "text": "The Users list shows every entry. Two entries with the same address are marked duplicate, so you can remove the wrong one."
+    },
+    {
+      "title": "Roles go to the right person",
+      "text": "When you add a person, ScheduleIT first asks your directory who has that address, so an old address never gives someone else a role."
+    },
+    {
+      "title": "Clearer message when adding a server",
+      "text": "If a server's proof of identity is refused, the message says what to check next, and the reason is kept in the audit trail."
+    },
+    {
+      "title": "Image updates judged on their own",
+      "text": "A security image update is no longer marked failed because of a warning left from an earlier update."
+    },
+    {
+      "title": "Install report handed over at once",
+      "text": "An installation Invardia sets up for you through its support app hands its install report to Invardia the moment it ends, including each right the support app used."
+    }
+  ]
+}

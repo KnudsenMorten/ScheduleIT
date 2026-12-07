@@ -1,0 +1,29 @@
+{
+  "version": "1.1.0",
+  "date": "2026-11-19",
+  "type": "feature",
+  "summary": "All your scheduled jobs now run in ScheduleIT instead of VisualCron.",
+  "new": [
+    {
+      "title": "Every scheduled job moved off VisualCron",
+      "text": "Each job was switched between two of its runs and read back, so no job ran twice or was missed."
+    },
+    {
+      "title": "Jobs on your servers and in Azure",
+      "text": "Server jobs run through Windows Task Scheduler. Cloud jobs run in Azure, each with its own identity."
+    },
+    {
+      "title": "Manage jobs in the portal",
+      "text": "Group, run, stop, activate and schedule one job, several or a whole group. Every change is checked, versioned and audited."
+    },
+    {
+      "title": "Only approved scripts run",
+      "text": "A job runs only the exact script, and the files it loads, that were approved."
+    },
+    {
+      "title": "Servers, rules and alerts",
+      "text": "Add servers with a one-time code, set maintenance windows and job rules, and get a mail when a job fails or goes silent."
+    }
+  ],
+  "fixes": []
+}

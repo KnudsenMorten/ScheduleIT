@@ -1,0 +1,39 @@
+{
+  "version": "1.2.20",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Every command ends in an outcome you can see, the database audit covers what changed it, and updates follow the ring Invardia has on record.",
+  "new": [
+    {
+      "title": "Every command ends in an outcome",
+      "text": "Run now, Stop and the other commands show as waiting, taken up, done, refused with the reason, or lost. Open commands stay in the bar for up to 7 days, and a job's page lists its waiting and refused commands."
+    },
+    {
+      "title": "The same checks on the command line",
+      "text": "scheduleit job run and job stop refuse what the server would refuse before sending it, with the portal's reasons, and follow the command until the server answers."
+    },
+    {
+      "title": "A fuller database audit",
+      "text": "The database audit records sign-ins, changes to roles, permissions, tables and the audit itself, leaving out only ScheduleIT's own high-volume service identities. It is applied when ScheduleIT is installed or redeployed.",
+      "action": "Run the ScheduleIT installer again for your installation to apply the fuller database audit; updates alone do not change it."
+    },
+    {
+      "title": "Updates follow your recorded ring",
+      "text": "Your installation asks Invardia which update ring it is on and follows that ring. If Invardia has none on record, it keeps its own."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Commands taken up by Azure jobs",
+      "text": "A command picked up by an Azure job is no longer shown as refused, and a rerun of failed jobs from the command line goes to each job's own server."
+    },
+    {
+      "title": "Alert mail checks",
+      "text": "A mail check that cannot reach Microsoft waits like any other result instead of trying every five minutes, and the security mail names the mailbox that was checked."
+    },
+    {
+      "title": "Job list on the command line",
+      "text": "scheduleit job list works again."
+    }
+  ]
+}

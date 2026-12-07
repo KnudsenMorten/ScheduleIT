@@ -1,0 +1,29 @@
+{
+  "version": "1.2.18",
+  "date": "2026-12-04",
+  "type": "feature",
+  "summary": "Install ScheduleIT in your own Azure subscription with two lines; the licence arrives by itself.",
+  "new": [
+    {
+      "title": "Install in your own Azure",
+      "text": "One installer, two lines: your tenant id and subscription id. It checks the signed release, then builds storage, Azure SQL, the portal with its Microsoft sign-in and the cloud jobs in your subscription."
+    },
+    {
+      "title": "The licence arrives by itself",
+      "text": "A Pro installation asks Invardia for its licence and, once approved, gets its install key and its updates. Nothing is pasted into the product."
+    },
+    {
+      "title": "Names and regions",
+      "text": "New installations get Azure names that cannot clash, and the installer checks your region before it creates anything. The database may live in another region."
+    },
+    {
+      "title": "Support only as you allow it",
+      "text": "Your own admin group administers the database. Invardia's support app may read, and gets admin rights only during a support session you allow, for at most 8 hours. The installer ends with a report of what it created."
+    },
+    {
+      "title": "The portal on demand",
+      "text": "By default the portal starts when someone opens it and costs nothing while nobody uses it. Choose 24x7 in the installer or in Settings; a change in Settings takes effect at the next install or redeploy."
+    }
+  ],
+  "fixes": []
+}

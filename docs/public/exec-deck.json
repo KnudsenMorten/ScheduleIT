@@ -1,0 +1,82 @@
+{
+  "$comment": "EXEC-DECK content for ScheduleIT (Invardia REQUIREMENTS ch 1 EXEC-DECK; framework SIT-PUBLIC-1). Same shape as data/exec-decks/<product>.json of the other products. Refreshed for ScheduleIT 1.2.28 (2026-12-06): facts only from docs/FEATURES.md and RELEASENOTES.md of that release, worded to match the catalogue entry. Prices, edition names, limits and links come from the catalogue at build time. Screenshots: the names the product-pages hand-over delivers (synthetic data, captured on the test runner). Source: docs/public/exec-deck.json in the ScheduleIT repo.",
+  "product": "scheduleit",
+  "version": "1.0",
+  "audience": "Business and IT leaders (CEO, CIO, CISO) deciding on ScheduleIT.",
+  "title": {
+    "headline": "Your admin scripts, scheduled and in plain sight.",
+    "sub": "Every job on your servers and in Azure in one portal, every script approved before it runs, every run logged and alerted on.",
+    "shot": "/screenshots/scheduleit/today-board-1.png",
+    "notes": "ScheduleIT is a job scheduler for IT teams that run PowerShell and other admin scripts. It runs each job on your Windows servers or in Azure, as the right identity, on the schedule you set, and everything is managed from one web portal."
+  },
+  "problem": {
+    "title": "Scheduled scripts nobody can see",
+    "statement": "Admin scripts run the quiet work of IT: backups, clean-ups, reports. They usually sit in desktop schedulers and server task lists, with stored passwords and no one watching.",
+    "costs": [
+      { "icon": "eye", "title": "Nobody sees the runs", "text": "Scripts run on many servers. A failed, silent or missed run is found when someone misses the result." },
+      { "icon": "key", "title": "Passwords in scheduled tasks", "text": "Jobs often run with stored passwords that are rarely changed and hard to audit." },
+      { "icon": "alert", "title": "Any change can run", "text": "A script edited on a server runs at its next start, with no review and no record of who changed it." }
+    ],
+    "notes": "ScheduleIT replaces older desktop schedulers with something an IT admin can see, trust and hand over: one portal, approved scripts only, no passwords."
+  },
+  "outcomes": {
+    "title": "Every job seen, approved and alerted on",
+    "items": [
+      { "icon": "list", "title": "One portal for every job", "text": "Create, run, stop and follow jobs on your Windows servers and in Azure from one web portal." },
+      { "icon": "check", "title": "Only approved scripts run", "text": "A changed script is held until an administrator approves it again." },
+      { "icon": "chart", "title": "See every run", "text": "A live Today board, live logs and the full run history with trends." },
+      { "icon": "mail", "title": "Alerts that matter", "text": "Mail when a job fails, goes silent or is missed, and findings mailed while the job stays green." }
+    ],
+    "notes": "A job that ran fine but found something a person must fix stays green and sends a findings mail, so red always means the job itself did not work."
+  },
+  "how": {
+    "title": "From install to every run in sight",
+    "band": "Inside your own Azure subscription",
+    "steps": [
+      { "title": "Install", "text": "ScheduleIT runs in your own Azure subscription: the web portal and cloud jobs in Azure Container Apps." },
+      { "title": "Add servers, or none", "text": "Add a Windows server from the portal with a one-time code and a small agent runs on it. An installation that runs only in Azure needs no server." },
+      { "title": "Create jobs", "text": "Where it runs, what runs, as whom and when, in a guided form." },
+      { "title": "Watch", "text": "The Today board, live logs, history and alerts show every run." }
+    ],
+    "worksWith": ["Windows Server", "Windows Task Scheduler", "PowerShell 7", "Windows PowerShell 5.1", "Python", "Azure CLI", "Azure Container Apps", "Azure Key Vault"],
+    "notes": "Jobs on a server run through Windows Task Scheduler as the system account or a group managed service account. Cloud jobs run in Azure Container Apps, each with its own identity holding only the rights it needs."
+  },
+  "screens": {
+    "title": "What your teams see",
+    "shots": ["/screenshots/scheduleit/new-job-form-1.png", "/screenshots/scheduleit/packages-approval-1.png"],
+    "notes": "Left: the New job form - where it runs, what, as whom and when. Right: a script package version waiting for a second administrator's approval. Screenshots use synthetic demo data."
+  },
+  "editions": {
+    "title": "Start free, grow into Pro",
+    "points": {
+      "community": ["Free: a complete scheduler on up to 2 of your own Windows servers", "Jobs, schedules, groups, retries and chains", "The Today board, live logs, history and mail alerts", "The same security as Pro"],
+      "pro-single-tenant": ["Script packages with versions and two-person approval", "Jobs in Azure, each with its own identity and only the rights it needs", "Advanced alerting and run with options", "5 Windows servers included; extra servers in packs of 10; jobs in Azure are not counted"]
+    },
+    "notes": "Security is never the upsell: script approval, no stored passwords, package isolation, roles and audit, automatic security updates and signed releases are in both editions. The free Community edition installs today, with the same installer as Pro and no license. Pro counts only the Windows servers that run jobs; jobs in Azure are not counted."
+  },
+  "trust": {
+    "title": "Security in every edition",
+    "items": [
+      { "icon": "cloud", "title": "Runs in your own Azure", "text": "The portal, the job list and the run history stay in your own subscription." },
+      { "icon": "key", "title": "No stored passwords", "text": "Jobs sign in with managed identities, certificates or group managed service accounts. Secrets are only Key Vault references." },
+      { "icon": "check", "title": "Approved scripts only", "text": "Every script is approved before it runs, and a package version by a second administrator." },
+      { "icon": "lock", "title": "Package isolation", "text": "Package code runs restricted, as a separate user that can never use the job's own identity." },
+      { "icon": "users", "title": "Roles and audit", "text": "Reader, Operator and SuperAdmin, with every change recorded." },
+      { "icon": "refresh", "title": "Signed, automatic updates", "text": "Signed releases and automatic security image updates, shown on the Security page." }
+    ],
+    "notes": "Microsoft Entra sign-in to the portal. REST and .NET only, no PowerShell modules."
+  },
+  "proof": {
+    "title": "Why you can rely on it",
+    "points": [
+      { "icon": "play", "title": "Runs real work every day", "text": "ScheduleIT runs Invardia's own scheduled jobs every day, on servers and in Azure." },
+      { "icon": "shield", "title": "Security is never the upsell", "text": "Every security feature is in the free Community edition too." },
+      { "icon": "star", "title": "Microsoft standards only", "text": "Microsoft Entra sign-in, managed identities, and REST and .NET only - no PowerShell modules." }
+    ],
+    "notes": "The founder is a Triple Microsoft MVP and stands behind every release."
+  },
+  "start": {
+    "title": "How to start",
+    "notes": "A simple path: an online demo, then a quote for Pro, or the free Community edition, installed in your own Azure."
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "version": "1.2.30",
+  "date": "2026-12-07",
+  "type": "fix-only",
+  "summary": "Jobs started by a queue keep their trigger when ScheduleIT changes them.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Queue-started jobs keep their trigger",
+      "text": "Every change ScheduleIT makes to a job or the portal in Azure now uses an API version that keeps the identity of a queue trigger, and a deploy reads each trigger back."
+    }
+  ]
+}

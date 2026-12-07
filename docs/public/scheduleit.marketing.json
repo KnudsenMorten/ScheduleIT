@@ -1,0 +1,200 @@
+{
+  "product": "scheduleit",
+  "text": {
+    "tagline": "Schedule and run your admin scripts on your servers and in Azure, safely and in plain sight.",
+    "teaserTitle": "Schedule your admin scripts. See every run.",
+    "description": "ScheduleIT is a job scheduler for IT teams that run PowerShell and other admin scripts. It runs each job on your Windows servers or in Azure, as the right identity, on the schedule you set. Every script is approved before it runs. Every run is logged and alerted on. Everything is managed from one web portal. It replaces older desktop schedulers with something an IT admin can see, trust and hand over.",
+    "highlights": [
+      "One portal for every job, on your servers and in Azure.",
+      "Only approved scripts run: a changed script is held until it is approved again.",
+      "No passwords: jobs sign in with managed identities, certificates or gMSAs.",
+      "A live Today board, live logs, and the full run history with trends.",
+      "Alerts that matter: failed, silent, missed or late, and findings mailed without failing the job.",
+      "Script packages with versions, two-person approval and a function library.",
+      "Security updates applied automatically, with a security overview in the portal.",
+      "Rules a scheduler needs: maintenance windows, holiday calendars, chains, retries and dependencies."
+    ],
+    "deploy": "Runs in your own Azure subscription. A web portal and cloud jobs run in Azure Container Apps. A small agent runs on each Windows server you enroll; an installation that runs only in Azure needs no server."
+  },
+  "marketing": {
+    "headline": "Your admin scripts, scheduled and in plain sight.",
+    "lead": "ScheduleIT runs your PowerShell and other admin scripts on your Windows servers or in Azure, as the right identity, on the schedule you set. Every script is approved before it runs, every run is logged and alerted on, and everything is managed from one web portal.",
+    "points": [
+      "One portal for every job, on your servers and in Azure",
+      "Only approved scripts run",
+      "No passwords: managed identities, certificates or gMSAs",
+      "A live Today board, live logs and the full run history"
+    ],
+    "stats": [],
+    "benefits": [
+      {
+        "title": "One portal for every job",
+        "text": "Jobs on your Windows servers and in Azure are created, run, stopped and followed from one web portal - something an IT admin can see, trust and hand over."
+      },
+      {
+        "title": "Only approved scripts run",
+        "text": "Every script is approved before it runs. A changed script is held until it is approved again, and a package version is approved by a second administrator."
+      },
+      {
+        "title": "No passwords",
+        "text": "Jobs sign in with managed identities, certificates or group managed service accounts. Secrets are only Key Vault references."
+      },
+      {
+        "title": "See every run",
+        "text": "A live Today board, live logs and the full run history with duration, exit code, CPU, memory and a trend of recent runs."
+      },
+      {
+        "title": "Alerts that matter",
+        "text": "Mail when a job fails, goes silent or is missed - and findings a person must fix are mailed while the job stays green."
+      },
+      {
+        "title": "Security is never the upsell",
+        "text": "Script approval, no stored passwords, roles and audit, automatic security updates with a Security page, and signed releases are in every edition."
+      }
+    ],
+    "how": [
+      "Install: ScheduleIT runs in your own Azure subscription - the web portal and cloud jobs in Azure Container Apps.",
+      "Add servers, or none: add a Windows server from the portal with a one-time code and a small agent runs on it; an installation that runs only in Azure needs no server.",
+      "Create jobs: where it runs, what, as whom and when - in a guided form.",
+      "Watch: the Today board, live logs, history and alerts show every run."
+    ],
+    "worksWith": [
+      "Windows Server",
+      "Windows Task Scheduler",
+      "PowerShell 7",
+      "Windows PowerShell 5.1",
+      "Python",
+      "Azure CLI",
+      "Azure Container Apps",
+      "Azure Key Vault"
+    ],
+    "gallery": [
+      {
+        "file": "today-board-1.png",
+        "caption": "The Today board: every run of the day, with what needs attention first"
+      },
+      {
+        "file": "new-job-form-1.png",
+        "caption": "The New job form: where it runs, what, as whom and when"
+      },
+      {
+        "file": "packages-approval-1.png",
+        "caption": "A script package version waiting for a second administrator's approval"
+      },
+      {
+        "file": "run-log-1.png",
+        "caption": "A run's live log"
+      }
+    ]
+  },
+  "editionFeatures": {
+    "community": {
+      "items": [
+        "Free: a complete scheduler on up to 2 of your own Windows servers, installed in your own Azure",
+        "Jobs in PowerShell 7, Windows PowerShell 5.1, Python, batch and programs",
+        "Daily, weekly, interval and monthly schedules; groups; retries and chains",
+        "The Today board, live logs and the run history with trends",
+        "Mail alerts for failed, silent and missed runs",
+        "Script approval, no stored passwords, roles, audit and security updates - the same as Pro"
+      ],
+      "groups": [
+        {
+          "title": "Jobs and schedules",
+          "items": [
+            "Daily, weekly, every N minutes, days of the month, first or last workday, manual",
+            "Groups; run, stop, activate and deactivate one job, many jobs or a whole group",
+            "Retries; chains on success or failure; Danish public holidays and extra days off",
+            "Maintenance windows for everything, a group or a server",
+            "A guided New job form (where it runs, what, as whom, when); edit tasks; filter, sort and export jobs"
+          ]
+        },
+        {
+          "title": "Where jobs run",
+          "items": [
+            "On your Windows servers through Windows Task Scheduler",
+            "Run types PowerShell 7, Windows PowerShell 5.1, Python, batch and programs",
+            "Run as the system account or a group managed service account (gMSA)",
+            "Add a server from the portal with a one-time code"
+          ]
+        },
+        {
+          "title": "Monitoring and alerts",
+          "items": [
+            "The Today board with planned, running, done, failed and missed; a Needs attention list",
+            "Live logs, run history with duration, exit code, CPU and memory, and a trend of recent runs",
+            "Mail alerts for failed, silent and missed runs",
+            "A Health page with every setup check",
+            "Every run problem has a code with a plain explanation"
+          ]
+        },
+        {
+          "title": "Security and operations - in both editions",
+          "items": [
+            "Only approved scripts run: a changed script is refused until it is approved again",
+            "No stored passwords or secrets: managed identities, certificates or gMSAs",
+            "Package isolation",
+            "Roles Reader, Operator and SuperAdmin; every change is audited",
+            "Automatic security image updates, and a Security page with base images, patch status and patch history",
+            "Signed releases, applied within minutes; What's new in the portal",
+            "Light, dark or automatic theme"
+          ]
+        }
+      ]
+    },
+    "pro-single-tenant": {
+      "items": [
+        "Everything in Community, plus:",
+        "Script packages with versions, automatic checks and two-person approval",
+        "Settings and shared values per package, a function library, and a dry run before a package really runs",
+        "Jobs in Azure Container Apps, with a read-only rights profile you choose",
+        "Advanced scheduling: repeating maintenance windows, named holiday calendars, \"finish by\" and \"wait for\"",
+        "Daily digest, quiet hours, findings mail, slow-run alerts and run with options",
+        "5 Windows servers included; extra servers in packs of 10; jobs in Azure are not counted"
+      ],
+      "groups": [
+        {
+          "title": "Script packages",
+          "items": [
+            "Write or upload scripts in the portal, as versioned packages and libraries",
+            "Every version is checked automatically, then approved by a second administrator",
+            "Settings and shared values a package asks for; secrets only as Key Vault references",
+            "Browse a package's files, compare versions, see which jobs use a package",
+            "A function library in Help with examples to copy",
+            "Convert an existing script into a draft package; a dry run shows what a package would change",
+            "A Developer role that saves versions but never approves; one test run by the author before approval"
+          ]
+        },
+        {
+          "title": "Run in Azure",
+          "items": [
+            "Run an approved package in Azure, in a shared runner per rights profile",
+            "Rights profiles in plain words: none, Microsoft Graph read, Intune read, Azure read, mail from one mailbox",
+            "Azure CLI as a run type"
+          ]
+        },
+        {
+          "title": "Advanced alerting",
+          "items": [
+            "A daily digest and quiet hours",
+            "Slow-run alerts",
+            "Findings a person must fix are mailed while the job stays green"
+          ]
+        },
+        {
+          "title": "Advanced scheduling",
+          "items": [
+            "Repeating maintenance windows (weekly, or after Patch Tuesday) that skip or catch up runs, with a preview",
+            "Named holiday calendars and alert recipients per group",
+            "\"Finish by\" deadlines with a LATE alert, and \"wait for\" other jobs",
+            "Run with options (allowed parameter values per job)"
+          ]
+        }
+      ]
+    }
+  },
+  "comingNext": [
+    "The Community scripts published on GitHub",
+    "A 60-day Pro trial in your own Azure"
+  ],
+  "featureNote": "Security is never the upsell: script approval before a script runs, no stored passwords, package isolation, roles and audit, automatic security updates with the Security page, and signed releases are in both editions. The free Community edition is a complete scheduler on up to 2 of your own Windows servers, installed in your own Azure subscription with the same installer as Pro - no license needed. Pro adds script packages, jobs in Azure, advanced scheduling, run with options and advanced alerting. Pro includes 5 servers; extra servers come in packs of 10. Only the Windows servers that run jobs count - jobs in Azure are not counted."
+}

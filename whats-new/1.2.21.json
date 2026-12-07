@@ -1,0 +1,40 @@
+{
+  "version": "1.2.21",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "One Settings page, people found by name, a full audit trail, and the portal availability choice applied within about 15 minutes.",
+  "new": [
+    {
+      "title": "One Settings page",
+      "text": "Every setting is on one page with quick links per area. Each save is read back and shown on its card, with the reason when it did not land."
+    },
+    {
+      "title": "Numbers and times your way",
+      "text": "Choose how numbers are shown, with a default for everyone that an administrator sets. The status bar names the time zone that times are shown in."
+    },
+    {
+      "title": "Find people by name",
+      "text": "Type part of a name and pick the person. A name ScheduleIT does not know yet is looked up in your directory in about a minute, once the directory read permission is granted.",
+      "action": "To look people up in your directory, grant the directory read permission when Invardia asks; until then the people ScheduleIT knows and a typed sign-in address work."
+    },
+    {
+      "title": "A full audit trail",
+      "text": "Every change records who, from where, the outcome and the value before and after; it cannot be changed and is kept 13 months. Only SuperAdmins see it, no longer Readers or Operators, and they can search, export and print it."
+    },
+    {
+      "title": "Portal availability applied within about 15 minutes",
+      "text": "Switching the portal between 24x7 and on demand in Settings takes effect within about 15 minutes, without a redeploy, once ScheduleIT's update job has its right on the web app.",
+      "action": "For an installation from before 1.2.21, run the installer again once so that a change of Portal availability in Settings applies within about 15 minutes instead of at the next redeploy."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Long runs are never cut short",
+      "text": "Every ScheduleIT job in Azure may run for up to 7 days, the most Azure allows, and a job that hangs is stopped by its own time limit. It applies when ScheduleIT is installed or redeployed."
+    },
+    {
+      "title": "Support sessions in the database audit",
+      "text": "When a support session ends at its time limit, that is now always recorded in the database audit. Like the other database audit settings, it applies when ScheduleIT is installed or redeployed."
+    }
+  ]
+}

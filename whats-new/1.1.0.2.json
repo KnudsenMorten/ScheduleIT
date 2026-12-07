@@ -1,0 +1,13 @@
+{
+  "version": "1.1.0.2",
+  "date": "2026-11-23",
+  "type": "security",
+  "summary": "ScheduleIT runs on Microsoft's next base image with its security updates.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Security update of the base image",
+      "text": "Rebuilt on Microsoft's next .NET 10 image the same evening. No functional change."
+    }
+  ]
+}

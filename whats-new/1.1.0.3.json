@@ -1,0 +1,26 @@
+{
+  "version": "1.1.0.3",
+  "date": "2026-11-26",
+  "type": "security",
+  "summary": "The portal runs on Microsoft's newest runtime image, and run now reacts faster.",
+  "new": [
+    {
+      "title": "Run now and stop react at once",
+      "text": "Run now and stop for cloud jobs happen within moments instead of at the next background check."
+    },
+    {
+      "title": "Log viewer follows a new run",
+      "text": "Opened on a job's last log, the viewer switches to a new run of that job and follows it live."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Security update of the portal image",
+      "text": "The portal runs on Microsoft's newest .NET 10 runtime image. No functional change."
+    },
+    {
+      "title": "Smaller fixes and improvements",
+      "text": "The status report to Invardia names the installed version and the last finished run."
+    }
+  ]
+}

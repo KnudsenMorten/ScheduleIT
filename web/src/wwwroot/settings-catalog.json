@@ -1,0 +1,191 @@
+{
+  "schema": 1,
+  "product": "scheduleit",
+  "version": "1.2.30",
+  "builtUtc": "2026-12-05T00:00:00Z",
+  "docBase": "https://invardia.com/docs/sit/settings/",
+  "note": "Framework 12.9 SETTING-INFO-1: the ONE source of the More info panels and switch-on confirmations in the ScheduleIT portal, in Invardia's settings catalogue shape (schema 1). ScheduleIT is internal only: the portal shows the text inline and links no invardia.com page until PublicDocs is switched on (app.js).",
+  "settings": [
+    {
+      "key": "alertLevel",
+      "label": "Alert level",
+      "where": "Settings > Mail & notifications > Alert level",
+      "route": "/api/settings/alertlevel",
+      "type": "enum",
+      "default": "Standard",
+      "info": {
+        "what": "Decides how much alert mail ScheduleIT sends: Critical only, Standard or Everything - for the whole installation, and if you like a different level for a job group.",
+        "enabled": "Everything: you also get warnings, such as a run that took much longer than usual. Standard (the default): failed, timed-out and refused runs, a server that stopped reporting, security, and also missed and late runs, findings and the daily summary.",
+        "disabled": "Critical only: only failed, timed-out, refused or blocked runs, a run that stopped, a server that stopped reporting, a run result that never arrived, and security. Missed and late runs, findings and warnings are listed under Health but not mailed.",
+        "risk": "A lower level only sends fewer mails: every alert is still recorded and listed under Health. Critical alerts are always sent. Each problem sends one mail, at most one reminder a day while it lasts, and one mail when it is resolved. Reversible at any time; ScheduleIT uses a change within 5 minutes.",
+        "requires": "The SuperAdmin role. Available in every edition.",
+        "recommended": "Default: Standard. Recommended: Standard, with Critical only for a job group whose missed or late runs nobody needs to hear about.",
+        "docUrl": "https://invardia.com/docs/sit/settings/alertLevel/"
+      }
+    },
+    {
+      "key": "webAppAlwaysOn",
+      "label": "Portal availability",
+      "where": "Settings > Web app > Portal availability (also Get Started)",
+      "route": "/api/settings/webapp",
+      "type": "boolean",
+      "default": "Off: on demand",
+      "info": {
+        "what": "Decides whether this portal starts when someone opens it (on demand) or keeps one copy running all the time (24x7).",
+        "enabled": "24x7: every page opens at once, also after a quiet night. One copy of the portal runs all the time, which costs more in Azure.",
+        "disabled": "On demand: the portal starts on the first visit after a quiet period, which takes some seconds, and costs nothing while nobody uses it.",
+        "risk": "No effect on your jobs, alerts or servers: they run the same either way. Reversible at any time. A change takes effect within about 15 minutes, not at once: ScheduleIT's update job applies it on its next regular check, once it has its right on the web app. An installation from before 1.2.21: run the installer again once to give it that right; until then the change applies at the next redeploy.",
+        "requires": "The SuperAdmin role. Available in every edition.",
+        "recommended": "Default: on demand. Recommended: on demand, unless people open the portal many times a day and the start-up wait bothers them.",
+        "docUrl": "https://invardia.com/docs/sit/settings/webAppAlwaysOn/"
+      }
+    },
+    {
+      "key": "numberFormatDefault",
+      "label": "Number format (default for everyone)",
+      "where": "Settings > Web app > Number format (default for everyone)",
+      "route": "/api/settings/numberformat",
+      "type": "enum",
+      "default": "auto: from each browser's language",
+      "info": {
+        "what": "Decides how numbers are written on screen - the thousands and decimal separators, for example 1.234,5 or 1,234.5 - for everyone who has not picked their own format under Numbers at the bottom of the page.",
+        "enabled": "A chosen format (Danish, English US, English UK, German, Swedish or Norwegian): everyone who has not picked their own format reads numbers that way, whatever language their browser uses.",
+        "disabled": "Automatic: each browser's language decides. An English browser on a Danish PC writes 1,234.5, which a Danish reader can misread.",
+        "risk": "Display only: no stored value, export or job changes. Each person can still pick their own format, which wins. Reversible at any time; it applies the next time a page is opened.",
+        "requires": "The SuperAdmin role. Available in every edition.",
+        "recommended": "Default: automatic. Recommended: the format most of your readers use, for example Danish for a Danish organisation, when many of them use an English browser.",
+        "docUrl": "https://invardia.com/docs/sit/settings/numberFormatDefault/"
+      }
+    },    {
+      "key": "alertMail",
+      "label": "Alert mail: sender and recipients",
+      "where": "Settings > Mail & notifications > Alert mail (also Get Started)",
+      "route": "/api/settings/alerts",
+      "type": "text",
+      "default": "The values given at install",
+      "info": {
+        "what": "The shared mailbox ScheduleIT sends its alerts from, and who gets every alert.",
+        "enabled": "With a sender and recipients: every alert (a failed, late, missed or silent job or server) is mailed to the recipients from the next check, within 5 minutes.",
+        "disabled": "Without a sender: ScheduleIT keeps checking and reporting to Invardia, but mails nobody - failures are only seen in the portal.",
+        "risk": "Alerts name jobs, servers and error text: send them only to people who may see that. The sender must be the one mailbox Exchange lets ScheduleIT send from; another mailbox needs an Exchange admin first, or the mails are refused.",
+        "requires": "The SuperAdmin role, and the shared mailbox allowed for ScheduleIT in Exchange (set at install). Every edition.",
+        "recommended": "Default: the values given at install. Recommended: a team address or shared mailbox as recipient, not one person.",
+        "docUrl": "https://invardia.com/docs/sit/settings/alertMail/"
+      }
+    },
+    {
+      "key": "alertRecipientsPerGroup",
+      "label": "Alert recipients per group",
+      "where": "Settings > Mail & notifications > Alert recipients per group (also Get Started)",
+      "route": "/api/commands",
+      "type": "list",
+      "default": "None",
+      "edition": "pro",
+      "info": {
+        "what": "Extra addresses that get every alert about a job in one group of jobs, besides the standard recipients and the job's own.",
+        "enabled": "With addresses: every alert about a job in that group (a failure, a late or missed run, a finding) also goes to them, from the next alert on.",
+        "disabled": "Empty: alerts about the group go only to the standard recipients and to the addresses set on the job itself.",
+        "risk": "Alerts name jobs, servers and error text: send them only to people who may see that. Reversible: clear the field to stop it.",
+        "requires": "The SuperAdmin role, ScheduleIT Pro (advanced alerting), and every server on ScheduleIT 1.2.16 or newer.",
+        "recommended": "Default: none. Recommended: the team that owns the jobs of the group, as a shared mailbox or a group address.",
+        "docUrl": "https://invardia.com/docs/sit/settings/alertRecipientsPerGroup/"
+      }
+    },
+    {
+      "key": "serverOnDemand",
+      "label": "On-demand test server",
+      "where": "Servers > a server > Overview",
+      "route": "/api/hosts/{name}/ondemand",
+      "type": "boolean",
+      "default": "Off: always on",
+      "confirmOn": true,
+      "confirmOff": false,
+      "confirm": {
+        "on": {
+          "tone": "lessSafe",
+          "title": "Mark this server as an on-demand test server?",
+          "body": "While it is offline it shows as a test server that is offline until needed, and NO silent-server alert is sent for it.",
+          "note": "Use it only for a server that is switched off on purpose - never for a server that runs production jobs."
+        }
+      },
+      "info": {
+        "what": "Marks a server that is switched off on purpose between uses, such as a test server.",
+        "enabled": "While it is offline it shows as \"test server - offline until needed\" and is NOT counted as silent: no silent-server alert is sent for it, from the next check on.",
+        "disabled": "Always on (the default): the server counts as silent, with an alert, when its agent stops reporting.",
+        "risk": "Switching it on turns off the silent-server alert for that server: a production server marked this way can stop without anyone being told. Use it only for a server that is switched off on purpose. Reversible: make it always on again.",
+        "requires": "The SuperAdmin role. Every change is in the audit log.",
+        "recommended": "Default: always on. Recommended: always on for every server that runs production jobs.",
+        "docUrl": "https://invardia.com/docs/sit/settings/serverOnDemand/"
+      }
+    },
+    {
+      "key": "maintenanceWindows",
+      "label": "Maintenance windows",
+      "where": "Settings > Schedules & what runs > Maintenance windows (also Servers)",
+      "route": "/api/commands",
+      "type": "list",
+      "default": "None",
+      "info": {
+        "what": "Periods when scheduled runs of everything, a group or a server are held on purpose - once, every week, or every month after Patch Tuesday (Copenhagen time).",
+        "enabled": "During a window, scheduled, chained, retried and caught-up starts are held and the watcher stays quiet about them. Skip drops the held runs; Catch up runs each held job once when the window ends. Run now still works.",
+        "disabled": "Without a window every job runs on its schedule; a run that cannot start is reported as usual.",
+        "risk": "Jobs do not run during a window, also important ones: choose the scope with care. A window ends by itself; an ended one-off window disappears. Reversible: remove the window.",
+        "requires": "The Operator role for one-off windows; SuperAdmin for repeating ones. Repeating and catch-up windows are ScheduleIT Pro, and every server on 1.2.16 or newer.",
+        "recommended": "Default: none. Recommended: a repeating window for the patch night of the servers, set to Catch up for jobs that must run once a day.",
+        "docUrl": "https://invardia.com/docs/sit/settings/maintenanceWindows/"
+      }
+    },
+    {
+      "key": "calendars",
+      "label": "Calendars",
+      "where": "Settings > Schedules & what runs > Calendars",
+      "route": "/api/commands",
+      "type": "list",
+      "default": "None (each job: no days off)",
+      "edition": "pro",
+      "info": {
+        "what": "A named list of days off - Danish public holidays and extra days - that many jobs share. A job picks one under its Rules.",
+        "enabled": "On a day off, the scheduled runs of the jobs that use the calendar are skipped; first and last workday schedules move with it.",
+        "disabled": "Without a calendar a job runs on every day its schedule names.",
+        "risk": "A wrong day off silently skips runs on that day: check the extra days. A calendar still used by a job cannot be removed. Reversible.",
+        "requires": "The SuperAdmin role, ScheduleIT Pro, and every server on ScheduleIT 1.2.16 or newer.",
+        "recommended": "Default: none. Recommended: one calendar per country or business unit, shared by its jobs.",
+        "docUrl": "https://invardia.com/docs/sit/settings/calendars/"
+      }
+    },
+    {
+      "key": "userRoles",
+      "label": "Users and roles",
+      "where": "Settings > Users & roles > Users and roles (also Get Started)",
+      "route": "/api/roles",
+      "type": "list",
+      "default": "The admin who installed ScheduleIT is SuperAdmin",
+      "info": {
+        "what": "Who may use ScheduleIT, and with which role: Reader, Developer, Operator or SuperAdmin.",
+        "enabled": "A person with a role can sign in to the portal and do what the role allows, from their next page load.",
+        "disabled": "A person without a role cannot use the portal, even when the sign-in itself works.",
+        "risk": "A SuperAdmin can change jobs, servers, packages and users: give it to few people, but to at least two. People must also be allowed to sign in to ScheduleIT in Entra ID. Every change is in the audit log; reversible.",
+        "requires": "The SuperAdmin role. The Developer role is ScheduleIT Pro.",
+        "recommended": "Default: the installing admin as SuperAdmin. Recommended: two SuperAdmins, Operators for the people who run jobs, Readers for the rest.",
+        "docUrl": "https://invardia.com/docs/sit/settings/userRoles/"
+      }
+    },
+    {
+      "key": "mailScopeProbe",
+      "label": "Mail check mailbox",
+      "where": "Settings > Mail & notifications > Alert mail (also Get Started)",
+      "route": "/api/settings/mailprobe",
+      "type": "text",
+      "default": "Not set (or the value given at install)",
+      "info": {
+        "what": "One mailbox of your organisation that ScheduleIT may NOT send from. The mail check tries to send as it (the message has no recipient, so nothing is ever delivered) and expects Exchange to refuse - that proves ScheduleIT can send only from its own mailbox.",
+        "enabled": "Set: the mail check runs at once and then once a day. A new alert sender can be saved once the check has passed, and it is used only after the next check passed for it too.",
+        "disabled": "Not set: the mail check cannot prove the mail right is limited (not verified), and a new alert sender cannot be saved; going back to the sender that was checked before is always allowed.",
+        "risk": "None for your data: no mail is ever delivered. Choose a mailbox that is neither the alert sender nor a recipient - the portal refuses both. Reversible at any time.",
+        "requires": "The SuperAdmin role. A mailbox that exists in your organisation.",
+        "recommended": "Default: not set. Recommended: a mailbox that ScheduleIT has no reason ever to send from, such as a team's shared mailbox.",
+        "docUrl": "https://invardia.com/docs/sit/settings/mailScopeProbe/"
+      }
+    }
+  ]
+}

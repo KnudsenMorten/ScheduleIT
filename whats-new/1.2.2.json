@@ -1,0 +1,13 @@
+{
+  "version": "1.2.2",
+  "date": "2026-11-29",
+  "type": "feature",
+  "summary": "Server agents can try a release on one server first.",
+  "new": [
+    {
+      "title": "A test channel for server agents",
+      "text": "One server can take a release before the others, and each server reports the exact package it runs."
+    }
+  ],
+  "fixes": []
+}

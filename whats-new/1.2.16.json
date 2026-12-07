@@ -1,0 +1,46 @@
+{
+  "version": "1.2.16",
+  "date": "2026-12-03",
+  "type": "feature",
+  "summary": "Manage servers and accounts, run packages in Azure, turn scripts into schedules, and set richer schedule rules.",
+  "new": [
+    {
+      "title": "Move jobs and set up gMSAs per server",
+      "text": "Move a job to another server or account, and delete or reorder its tasks. Each server's page lists its accounts; add a gMSA with the exact steps shown, and the server checks it before jobs use it."
+    },
+    {
+      "title": "Run packages in Azure",
+      "text": "Once a rights profile is set up for the install, a job can run an approved package in Azure, read-only, with an estimate of the monthly runs. The approval screen shows what it will run with."
+    },
+    {
+      "title": "From a script to a schedule",
+      "text": "Create a job from an approved package, edit a package's settings as a form, and convert a script into a draft package that shows what it needs. A Developer role saves versions but never approves."
+    },
+    {
+      "title": "Try before it changes anything",
+      "text": "A dry run shows what a package would change without changing it. Once a rights profile is set up, the author can test-run a checked version once before approval, in Azure with no rights."
+    },
+    {
+      "title": "Richer schedule rules",
+      "text": "Repeating maintenance windows that skip or catch up runs, holiday calendars, alert recipients per group, finish-by deadlines with a LATE alert, and waiting for other jobs."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Paused servers are not shown as missed",
+      "text": "Runs on a paused or silent server now say so instead of showing as missed."
+    },
+    {
+      "title": "Alert mails open the run",
+      "text": "A link in the alert mail opens that run's log in the portal."
+    },
+    {
+      "title": "Run options reach packages in Azure",
+      "text": "Values chosen in Run with options now reach a package that runs in Azure."
+    },
+    {
+      "title": "Clearer update notice",
+      "text": "The notice after an update says whether it was a security update of the Microsoft base image, with no feature changes, or a feature update to a new version."
+    }
+  ]
+}

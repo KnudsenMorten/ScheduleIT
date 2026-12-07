@@ -1,0 +1,22 @@
+{
+  "version": "1.2.11",
+  "date": "2026-11-30",
+  "type": "feature",
+  "summary": "Find help, the documentation and each update's changes in one place.",
+  "new": [
+    {
+      "title": "A Help area in the top menu",
+      "text": "Help holds a short guide to every page, a glossary of the words ScheduleIT uses, and the product documentation."
+    },
+    {
+      "title": "What's new for every version",
+      "text": "Help > What's new shows each version's new features and fixes, newest first. A blue New mark shows after an update until you open it."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Support requests are picked up sooner",
+      "text": "When Invardia support reports a problem with ScheduleIT, it is taken on within minutes, also outside working hours. The fix itself follows as before."
+    }
+  ]
+}

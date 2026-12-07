@@ -1,0 +1,13 @@
+{
+  "version": "1.2.4",
+  "date": "2026-11-29",
+  "type": "fix-only",
+  "summary": "Your install receives the signed releases meant for it.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Updates reach your install",
+      "text": "Your install names its update ring when it asks for a release, so it gets the right one."
+    }
+  ]
+}

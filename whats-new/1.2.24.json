@@ -1,0 +1,26 @@
+{
+  "version": "1.2.24",
+  "date": "2026-12-05",
+  "type": "security",
+  "summary": "Sign-in tokens are checked with Microsoft's own library, and people are kept by their Entra object id.",
+  "new": [
+    {
+      "title": "Sign-in checked with Microsoft's library",
+      "text": "Every sign-in token the portal accepts is now checked with Microsoft's own token library, the same way as Invardia's other products."
+    },
+    {
+      "title": "Users kept by their object id",
+      "text": "Each person's role is kept under their Entra object id, which never changes. People added earlier move over at their next sign-in; the move is in the audit trail."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Alerts that never go quiet",
+      "text": "A mail-check alert keeps its daily reminder until a check proves the fix, closes when its runner is removed, and a refused job list stays open while its server is silent."
+    },
+    {
+      "title": "Clearer image update records",
+      "text": "A security image update that is recorded again keeps its clean-up totals, and a missing total is now a warning."
+    }
+  ]
+}

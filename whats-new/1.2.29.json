@@ -1,0 +1,50 @@
+{
+  "version": "1.2.29",
+  "date": "2026-12-06",
+  "type": "feature",
+  "summary": "ScheduleIT Community and the free 60-day Pro trial install with the same installer as Pro, and alert mails come only for problems that recur.",
+  "new": [
+    {
+      "title": "ScheduleIT Community installs",
+      "text": "The installer now installs ScheduleIT Community with -Edition Community: free, no licence, and its updates come from the signed Community channel on ring 2 or 3."
+    },
+    {
+      "title": "The free 60-day Pro trial",
+      "text": "-Edition Trial installs Pro and asks Invardia for the trial licence by itself. The portal shows when the trial ends and how many days are left, and says so when it has ended."
+    },
+    {
+      "title": "A mail only for a problem that recurs",
+      "text": "A failed run or a missed start mails after 3 in a row (a job that runs daily or less often: the first). A silent run mails after 60 minutes. Below that the alert is still recorded."
+    },
+    {
+      "title": "Installer 1.0.7 keeps your update ring",
+      "text": "Run without -UpdateRing, the installer takes the ring Invardia has on record for your tenant, so a second run never moves an installation to another ring. The install report says where the ring came from."
+    },
+    {
+      "title": "Support can take a one-run subscription right",
+      "text": "Where you gave the Invardia Support app User Access Administrator above the subscription, an install through Invardia can grant it Contributor for that run only, removed at the end and listed in the install report."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A restart no longer leaves a run Running",
+      "text": "When the agent starts again, a run the restart cut off is closed as failed with the reason, recorded in the audit trail and reported. It sends no failure mail."
+    },
+    {
+      "title": "An open AD Connect wizard is no failure",
+      "text": "The AD Connect sync jobs end as a warning with the reason while the wizard is open, and fail only if it stays open for more than 2 hours."
+    },
+    {
+      "title": "Update and licence fixes",
+      "text": "A new installation key is used at once, a licence still being signed is waited for, a refused licence request is asked again after 1 hour, and the update job no longer warns about jobs you do not have."
+    },
+    {
+      "title": "Installs in slow regions and at once",
+      "text": "The installer waits up to 45 minutes while Azure creates the Container Apps environment, and each deploy uses its own temporary files, so two installations of one release can run at the same time."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Jobs list headers no longer cover rows; New job in Azure lines up; the status report names the edition; Get-SitAudit 1.1.2 shows the audit trail; the database audit sends no empty filter; new Community and trial docs pages."
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "version": "1.2.19",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Get Started: set up ScheduleIT one step at a time, with lists you can search and nothing that happens silently.",
+  "new": [
+    {
+      "title": "Get Started",
+      "text": "The first item in the menu walks through the setup one step at a time: administrators, alerts, your first server, portal availability, Azure job rights, licence and support access. Each step saves exactly as its normal page does."
+    },
+    {
+      "title": "What is still open",
+      "text": "A progress bar and one chip per step show what is done, required or optional. Numbers on Get Started, Packages and Jobs count what waits for you, and a daily mail reminds you of open required steps."
+    },
+    {
+      "title": "Lists you can search",
+      "text": "Fields with a known set of values - people, mail addresses, groups, servers, accounts, packages and versions, schedule kinds, calendars - are lists you type into to search. Where a new value makes sense you can still type it."
+    },
+    {
+      "title": "Nothing happens silently",
+      "text": "Run now on a paused server or Stop on a job that is not running is refused at the click, with the reason. A bar at the top follows every change until the server answers and shows each refusal."
+    },
+    {
+      "title": "More info per setting",
+      "text": "A More info button next to a setting explains what it does when on or off, the risk, what it needs and the recommended value. Alert mails open the run with a blue button."
+    }
+  ],
+  "fixes": []
+}

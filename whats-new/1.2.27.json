@@ -1,0 +1,13 @@
+{
+  "version": "1.2.27",
+  "date": "2026-12-05",
+  "type": "fix-only",
+  "summary": "The cloud jobs deploy again.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Cloud jobs deploy again",
+      "text": "A new installation, or a redeploy of the cloud jobs, no longer stops while building the script package runner."
+    }
+  ]
+}

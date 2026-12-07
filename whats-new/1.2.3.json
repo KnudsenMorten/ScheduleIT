@@ -1,0 +1,13 @@
+{
+  "version": "1.2.3",
+  "date": "2026-11-29",
+  "type": "security",
+  "summary": "Updates now come only as releases signed by Invardia.",
+  "new": [
+    {
+      "title": "Signed updates through Invardia",
+      "text": "Your install checks for a release every 15 minutes and installs only a release Invardia has signed. The signature is checked again before installing."
+    }
+  ],
+  "fixes": []
+}

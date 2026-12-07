@@ -1,0 +1,25 @@
+{
+  "version": "1.2.14",
+  "date": "2026-12-01",
+  "type": "feature",
+  "summary": "A clearer header, a dark theme and a menu grouped into areas.",
+  "new": [
+    {
+      "title": "See your environment and health at a glance",
+      "text": "The header shows your environment and ring, a health light, the package versions waiting for approval, and one search box for jobs, servers and packages."
+    },
+    {
+      "title": "Light, dark or automatic theme",
+      "text": "Pick a theme in the header. Automatic follows your computer's setting. Your choice is remembered in this browser."
+    },
+    {
+      "title": "The menu is grouped into areas",
+      "text": "Jobs, Packages, Servers, Health, Security, Settings and Help each hold their own tabs. On a narrow screen they open as menus."
+    },
+    {
+      "title": "More room and a status bar",
+      "text": "Pages use the full window width. A status bar shows what is running, what failed today and what waits for approval."
+    }
+  ],
+  "fixes": []
+}

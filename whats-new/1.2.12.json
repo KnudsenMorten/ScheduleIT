@@ -1,0 +1,18 @@
+{
+  "version": "1.2.12",
+  "date": "2026-11-30",
+  "type": "feature",
+  "summary": "Support can explain any run problem at once, with the steps to fix it.",
+  "new": [
+    {
+      "title": "Every run problem has a plain explanation",
+      "text": "Each problem a run can report now has a code with a short explanation and the steps to take. Invardia support uses it to answer you straight away."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Fewer false alarms to the ScheduleIT team",
+      "text": "A job that ran too long, was stopped or found something is no longer treated as a ScheduleIT fault. A failed or refused job, or one ScheduleIT could not start, still is."
+    }
+  ]
+}

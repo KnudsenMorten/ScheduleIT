@@ -1,0 +1,21 @@
+{
+  "version": "1.2.25",
+  "date": "2026-12-05",
+  "type": "fix-only",
+  "summary": "Fixes and clearer texts after 1.2.24.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Azure runs name their version",
+      "text": "Runs in Azure now record the ScheduleIT version that ran them, as runs on your servers already do."
+    },
+    {
+      "title": "Status report keeps the last run",
+      "text": "If Invardia refuses the hourly status report and ScheduleIT sends a shorter one, the shorter one still includes the last finished run. The log now says why the first report was refused."
+    },
+    {
+      "title": "Package mailbox alert closes",
+      "text": "When the package mailbox's sender is no longer installed, its open alert now closes without a mail. Installations set up earlier get this after the installer runs again."
+    }
+  ]
+}

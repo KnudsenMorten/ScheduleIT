@@ -1,0 +1,44 @@
+{
+  "version": "1.2.22",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Alert mails that explain the problem, one mail per problem, an alert level you choose, and the database audit kept on every update.",
+  "new": [
+    {
+      "title": "Alert mails that explain",
+      "text": "Each alert mail says what happened, the likely cause, what ScheduleIT already did and the one thing to do next. A button opens the run or the job."
+    },
+    {
+      "title": "One mail per problem",
+      "text": "A problem sends one mail, at most one reminder a day while it lasts, and one mail when it is resolved. It no longer mails every hour."
+    },
+    {
+      "title": "Choose your alert level",
+      "text": "Pick Critical only, Standard or Everything in Settings, for the whole installation or per job group. Critical alerts always arrive, and Health lists every alert, also those not mailed.",
+      "action": "Open Settings, Mail and notifications, and choose an alert level if Standard is not right for you."
+    },
+    {
+      "title": "Database audit kept on every update",
+      "text": "ScheduleIT's update job now checks the database audit every 15 minutes and puts it back when it differs. Every sign-in and every change of rights is recorded for everyone; the audit is kept 90 days.",
+      "action": "For an installation from before 1.2.22, run the installer again once so that the update job gets its rights on the database server and the jobs."
+    },
+    {
+      "title": "Package mailbox checked every day",
+      "text": "The identity that sends mail for script packages proves once a day, with a test that is never delivered, that it can send only from the mailbox you chose. If not, you get a security mail."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Run limit kept on every update",
+      "text": "The update job now keeps its own jobs at the 7-day run limit on every update. Other jobs get it when ScheduleIT is installed or redeployed."
+    },
+    {
+      "title": "No missed alerts outside a job's hours",
+      "text": "A job that runs every few minutes within set hours is no longer reported as missed outside those hours."
+    },
+    {
+      "title": "Run results are no longer lost",
+      "text": "When a finished run cannot report back at once, ScheduleIT keeps trying and its alerts still go out. If it still has not arrived after about 90 minutes, you get one alert."
+    }
+  ]
+}

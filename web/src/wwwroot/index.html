@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScheduleIT</title>
+<link rel="icon" href="/img/favicon.ico">
+<!-- the theme is set BEFORE first paint (BRAND-2.5): a plain script, not deferred (the CSP allows only same-site scripts) -->
+<script src="/theme.js"></script>
+<link rel="stylesheet" href="/whatsnew/whats-new.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<!-- header + menu areas + tabs (BRAND-2.2 / 2.9 / 2.13): one sticky block; its height is --chrome-h for what sticks below -->
+<div id="chrome" class="chrome">
+<header class="top">
+  <img class="logo" src="/img/logo-reversed.png" alt=""><span class="sr-only">Invardia ScheduleIT</span><span id="ver" class="ver" title="ScheduleIT version - click for What's new"></span>
+  <div class="hdr-right">
+    <div class="hsearch"><input id="gsearch" type="search" placeholder="Search jobs, servers, packages…" autocomplete="off" aria-label="Search"><div id="gresults" class="gresults hidden"></div></div>
+    <div class="hgrp hgrp-env"><span class="cap">Environment</span><span class="val" id="h-env">…</span></div>
+    <div class="hgrp" id="h-edition-grp"><span class="cap">Edition</span><span class="val" id="h-edition">…</span></div>
+    <a class="hgrp" id="h-health-link" data-goto="health"><span class="cap">Health</span><span class="val"><span id="h-dot" class="dot"></span><span id="h-health">…</span></span></a>
+    <a class="hgrp" id="h-pending-link" data-goto="packages" title="Package versions waiting for a second SuperAdmin's approval"><span class="cap">Pending</span><span class="val" id="h-pending">…</span></a>
+    <label class="hgrp"><span class="cap">Theme</span><select id="theme" class="hsel" aria-label="Theme"><option value="auto">Auto</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+    <div class="who"><span id="who-name">…</span><span id="who-role" class="chip"></span><a href="/.auth/logout" class="signout">Sign out</a></div>
+  </div>
+</header>
+<!-- the AREAS (at most 4 tabs each). Wide screens: an area row plus the area's tabs; narrow: grouped menus (tap to open) -->
+<nav id="nav" class="areabar" aria-label="Areas">
+  <!-- Get Started (framework WIZARD-1): the FIRST item, always in the menu; the badge = required setup steps still open (PENDING-1) -->
+  <a data-view="getstarted">Get Started<span id="gs-badge" class="gs-badge hidden" title="Required setup steps still open"></span></a>
+  <div class="area" data-area="jobs"><a class="area-btn">Jobs<span class="cnt-badge hidden" data-cnt="jobs" title="Runs that failed today"></span></a><div class="area-menu"><span class="mcap">Jobs</span><a data-view="today">Today<span class="cnt-badge hidden" data-cnt="today" title="Runs that failed today"></span></a><a data-view="jobs">Jobs</a><a data-view="history">History</a></div></div>
+  <a data-view="packages">Packages<span class="cnt-badge hidden" data-cnt="packages" title="Package versions waiting for approval"></span></a>
+  <a data-view="agents">Servers</a>
+  <a data-view="health">Health</a>
+  <div class="area" data-area="security"><a class="area-btn">Security</a><div class="area-menu"><span class="mcap">Security</span><a data-view="secrel">Release timeline</a><a class="admin-only" data-view="audit">Audit</a></div></div>
+  <!-- Settings (framework SETTINGS-PAGE-1): ONE page; its areas are the quick links on the page itself, not tabs -->
+  <a class="admin-only" data-view="settings">Settings</a>
+  <a data-view="help">Help<span class="wn-new-badge hidden" data-wn-badge>New</span></a>
+</nav>
+<nav id="subtabs" class="tabbar hidden" aria-label="Tabs"></nav>
+</div>
+<div id="newver" class="newver hidden"></div>
+<main>
+  <!-- the 60-day trial (SITE-PARITY-1 row 4, 1.2.29): its end date and days left, then that it ended (edition.js) - only for a trial licence -->
+  <div id="trial-banner" class="warnbox trial-banner hidden" role="status" aria-live="polite"></div>
+  <!-- NO-SILENT-ACTION-1: commands still waiting for a server, and those refused or failed (app.js drawCmdStrip) -->
+  <div id="cmd-strip" class="cmd-strip hidden" role="status" aria-live="polite"></div>
+  <!-- multi-select action bar: shared by Today and Jobs (tick jobs or a whole group, or right-click a job) -->
+  <div class="actionbar hidden" id="actionbar" role="toolbar" aria-label="Actions for the ticked jobs">
+    <span id="sel-count">Tick jobs or a group to act on several at once</span>
+    <button data-act="run" class="op-only">▶ Run now</button>
+    <button data-act="stop" class="op-only">■ Stop</button>
+    <button data-act="enable" class="op-only">✓ Activate</button>
+    <button data-act="disable" class="op-only">⏸ Deactivate</button>
+    <button data-act="schedule" class="op-only">🕑 Schedule…</button>
+    <button data-act="group" class="op-only">⧉ Move to group…</button>
+    <button data-act="clone" class="op-only">⎘ Clone…</button>
+    <button data-act="rehash" class="admin-only">⟳ Re-approve scripts</button>
+    <button data-act="remove" class="danger admin-only">🗑 Delete</button>
+    <button data-act="clear" class="ghost">Clear</button>
+  </div>
+  <!-- GET STARTED (framework WIZARD-1): one page, the step in the address (#getstarted?step=<key>); each step's real
+       fields, saved through the same save as the step's normal page (app.js, GET STARTED) -->
+  <section id="view-getstarted" class="view hidden">
+    <h2 class="gs-title">Get started</h2>
+    <div class="gs-progress"><span id="gs-count">Loading…</span><span id="gs-open" class="muted"></span></div>
+    <div class="gs-bar" id="gs-bar" role="progressbar" aria-label="Setup steps done" aria-valuemin="0"><div id="gs-fill"></div></div>
+    <nav class="gs-rail" id="gs-rail" aria-label="Setup steps"></nav>
+    <div class="gs-card" id="gs-card"></div>
+  </section>
+
+  <!-- TODAY -->
+  <section id="view-today" class="view">
+    <div class="tiles" id="today-tiles" role="group" aria-label="Filter today's runs"></div>
+    <div id="today-attn"></div>
+    <div class="bar">
+      <input id="today-search" class="search" placeholder="Filter jobs…">
+      <label class="tog"><input type="checkbox" id="today-hideok"> Hide succeeded</label>
+      <span class="grow"></span><span class="muted" id="today-updated"></span>
+    </div>
+    <div id="today-groups"></div>
+  </section>
+
+  <!-- JOBS -->
+  <section id="view-jobs" class="view hidden">
+    <div class="bar">
+      <input id="jobs-search" class="search" placeholder="Search jobs…">
+      <select id="jobs-status"><option value="">All</option><option value="active">Active</option><option value="inactive">Inactive</option><option value="failed">Last run failed</option><option value="running">Running</option></select>
+      <select id="jobs-where" aria-label="Where it runs"><option value="">On a server or in Azure</option><option value="server">On a server</option><option value="cloud">In Azure</option></select>
+      <select id="jobs-group" aria-label="Group" data-ss></select><select id="jobs-host" aria-label="Server" data-ss></select><select id="jobs-runas" aria-label="Run as" data-ss></select>
+      <select id="jobs-type" aria-label="Type"><option value="">Scripts and packages</option><option value="script">Scripts</option><option value="package">Packages</option></select>
+      <label class="tog"><input type="checkbox" id="jobs-bygroup" checked> By group</label>
+      <span class="grow"></span>
+      <button id="btn-csv" class="ghost" title="Download the jobs shown as CSV">CSV</button><button id="btn-expand" class="ghost">Expand all</button><button id="btn-collapse" class="ghost">Collapse all</button>
+      <button id="btn-add" class="primary admin-only">+ New job</button>
+    </div>
+    <div id="jobs-groups"></div>
+  </section>
+
+  <!-- HISTORY -->
+  <section id="view-history" class="view hidden">
+    <div class="bar">
+      <select id="hist-job" data-ss data-ss-ph="Search jobs"><option value="">All jobs</option></select>
+      <select id="hist-status"><option value="">Any status</option><option>Succeeded</option><option>Failed</option><option>TimedOut</option><option>Refused</option><option>Blocked</option><option>Stopped</option><option>Running</option></select>
+      <select id="hist-days"><option value="1">24 h</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="90">90 days</option></select>
+      <button id="hist-load" class="primary">Show</button>
+      <span class="grow"></span><span class="muted" id="hist-count"></span>
+    </div>
+    <div id="hist-chart" class="chart"></div>
+    <table class="grid" id="hist-table"></table>
+  </section>
+
+  <!-- AUDIT -->
+  <section id="view-audit" class="view hidden">
+    <div class="bar">
+      <input id="audit-search" class="search" placeholder="Search actor, action, target, outcome, change…">
+      <select id="audit-months" title="Time window"><option value="1">Last month</option><option value="3">Last 3 months</option><option value="6">Last 6 months</option><option value="13" selected>Last 13 months</option><option value="0">All</option></select>
+      <label class="muted">From <input id="audit-from" type="date"></label><label class="muted">To <input id="audit-to" type="date"></label>
+      <select id="audit-category" title="Category"><option value="">All categories</option></select>
+      <select id="audit-outcome" title="Outcome"><option value="">All outcomes</option><option value="ok">ok</option><option value="error">error</option><option value="refused">refused</option><option value="held">held</option></select>
+      <span class="grow"></span><span class="muted" id="audit-count"></span>
+      <button id="audit-csv" class="ghost" title="The whole filtered result as a CSV file (recorded in the audit)">Export CSV</button>
+      <button id="audit-print" class="ghost" title="A print-friendly page of the whole filtered result, with the filter, who printed it and when (recorded in the audit)">Print as evidence</button>
+    </div>
+    <table class="grid" id="audit-table"></table>
+    <div class="bar"><span class="grow"></span><button id="audit-prev" class="ghost">Previous</button><span class="muted" id="audit-page"></span><button id="audit-next" class="ghost">Next</button></div>
+    <div id="audit-printout" class="hidden"></div>
+  </section>
+
+  <!-- HEALTH: the SAME setup checks the watcher reports to Invardia (one source), + database and agents -->
+  <section id="view-health" class="view hidden">
+    <div class="bar"><h3 style="margin:0">Health</h3><span class="muted" id="health-at"></span><span class="grow"></span><button id="health-refresh" class="ghost">Refresh</button></div>
+    <div class="tiles" id="health-tiles"></div>
+    <table class="grid" id="health-table"></table>
+    <!-- ALERT-MAIL-1 (1.2.22): every alert, mailed or only recorded at a lower alert level, and those resolved in the last 7 days -->
+    <h4 style="margin:16px 0 6px">Alerts</h4>
+    <table class="grid" id="health-alerts"></table>
+  </section>
+
+  <!-- SECURITY IMAGE RELEASE OVERVIEW (framework SEC-RELEASE-TIMELINE-1) -->
+  <section id="view-secrel" class="view hidden">
+    <!-- framework BRAND-2.13: the top menu holds AREAS; this is the Security area, its tab "Release timeline" -->
+    
+    <div class="bar"><h3 style="margin:0">Security image release overview</h3><span class="grow"></span><button id="secrel-refresh" class="ghost">Refresh</button></div>
+    <div class="card" id="secrel-base"><h4>Base images</h4><p class="muted">Loading...</p></div>
+    <h4 style="margin:16px 0 6px">Patch history</h4>
+    <p class="muted" style="margin-top:0">Each security image patch of this install: when Microsoft's new image was detected, when the patch started, when it was built and when it went live, with the time between steps. Only recorded times are shown: a step without one says "not recorded". The patches from before the timeline was recorded are listed from the release history.</p>
+    <p id="secrel-since" class="muted"></p>
+    <table class="grid" id="secrel-table"></table>
+  </section>
+
+  <!-- AGENTS -->
+  <section id="view-agents" class="view hidden">
+    <div class="bar"><h3 style="margin:0">Servers running the ScheduleIT agent</h3><span class="grow"></span><button id="btn-addhost" class="primary admin-only">+ Add server</button></div>
+    <p class="muted" style="margin-top:0">Azure VMs and Azure Arc-enabled servers. Each server signs in with its own managed identity - no passwords. <b>Pause</b> stops every schedule and run-now on a server without deleting anything; <b>Remove</b> takes ScheduleIT off it (move or delete its jobs first). Open a server for its run-as accounts (gMSA), script folders and jobs.</p>
+    <div class="group"><table class="grid" id="agents-table"></table></div>
+    <div class="card hidden srv-panel" id="srv-panel" style="margin-top:16px"></div>
+    <div class="card" style="margin-top:16px"><h3>🛠 Maintenance windows <button type="button" class="ghost info-btn" data-info="maintenanceWindows" aria-expanded="false">More info</button></h3>
+      <p class="muted">From - to (Copenhagen time), scheduled, chained and retried runs of everything / a group / a server are skipped and the watcher stays quiet about them. Run-now still works. At most 14 days; ended windows disappear by themselves.</p>
+      <table class="grid" id="mw-table"></table>
+      <div class="bar op-only" style="margin-top:10px">
+        <select id="mw-scope"><option value="all">Everything</option><option value="group">Group</option><option value="host">Server</option></select>
+        <select id="mw-name" class="hidden" data-ss></select>
+        <input id="mw-from" type="datetime-local"><span>to</span><input id="mw-to" type="datetime-local">
+        <input id="mw-reason" placeholder="Reason, e.g. Windows patching" style="flex:1">
+        <button id="mw-add" class="primary">Add window</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- PACKAGES (script library: upload / edit, validated, approved by a second SuperAdmin) -->
+  <section id="view-packages" class="view hidden">
+    <div class="card">
+      <h3>Script packages</h3>
+      <p class="muted">A package is a script (or a library of functions) with its manifest. Every saved version is checked automatically. A second SuperAdmin approves it with MFA before any server can run it. A saved version never changes: an edit is a new version.</p>
+      <div class="bar"><button id="pk-new" class="primary dev-only">＋ New package</button><button id="pk-upload" class="dev-only">⇪ Upload .ps1 or .zip</button><button id="pk-convert" class="dev-only">⇄ Convert a script…</button><input type="file" id="pk-file" accept=".ps1,.zip" class="hidden"><span class="grow"></span><span id="pk-mode" class="muted"></span><button id="pk-refresh" class="ghost">⟳</button></div>
+      <table class="grid" id="pk-table"></table>
+    </div>
+    <div class="card hidden" id="pk-detail"></div>
+    <div class="card" id="pk-shared"></div>
+  </section>
+
+  <!-- HELP (framework BRAND-2.13 point 5 + WHATS-NEW-1 + ADMIN-UX-1 point 9): four tabs, the BRAND-2.13 maximum -->
+  <section id="view-help" class="view hidden">
+    <div class="tabs" id="help-tabs"><a data-htab="guide" class="active">Help + glossary</a><a data-htab="docs">Documentation</a><a data-htab="functions">Function library</a><a data-htab="whatsnew">What's new<span class="wn-new-badge hidden" data-wn-badge>New</span></a></div>
+    <div id="help-guide" class="helppane">
+      <div class="card text">
+        <h3>Using ScheduleIT</h3>
+        <ul>
+          <li><b>Get Started</b> walks through the setup one step at a time: administrators, alerts, your first server and more. The number on it counts the required steps still open.</li>
+          <li><b>Today</b> shows every run planned for today, as it happens. Tick jobs or a whole group, or right-click a job, to act on several at once.</li>
+          <li><b>Jobs</b> lists every job by group. Open a job to see its schedule, tasks, rules and runs, and to change them.</li>
+          <li><b>History</b> shows past runs with a filter on job, result and period. Open a run to read its full log.</li>
+          <li><b>Packages</b> holds your scripts. A new version runs only after a second SuperAdmin approves it.</li>
+          <li><b>Audit</b> (SuperAdmins) lists every change: who, what, on what, the outcome and the change itself. Search it, filter it by time, category and outcome, export the filtered result as CSV or print it as evidence; both are recorded in the audit too. It keeps at least 13 months.</li>
+          <li><b>Servers</b> lists the servers that run jobs, and the maintenance windows.</li>
+          <li><b>Health</b> shows the setup checks, the database, the servers and every alert: open ones (also those your alert level did not mail) and those resolved in the last 7 days.</li>
+          <li><b>Security</b> shows when each security update of the images went live.</li>
+          <li><b>Settings</b> (SuperAdmin) is one page with a quick link per area: Mail &amp; notifications (the alert mail, the extra recipients per group, and the alert level: how much alert mail you get), Schedules &amp; what runs (the repeating maintenance windows and the named calendars), Licence &amp; updates, Users &amp; roles (who may use ScheduleIT, and with which role) and Web app (the portal's availability and the number format for everyone). A job's own schedule and rules are set on the job.</li>
+          <li><b>Numbers</b> at the bottom right: how numbers are written for you (for example 1.234,5 or 1,234.5), kept in this browser; until you choose, the default for everyone set under Settings &gt; Web app applies. Times are shown in your browser's time zone, which is named next to it; schedules are always Copenhagen time.</li>
+        </ul>
+      </div>
+      <div class="card text">
+        <h3>Glossary</h3>
+        <dl class="gloss">
+          <dt>Job</dt><dd>A scheduled piece of work: one or more tasks with a schedule and rules.</dd>
+          <dt>Group</dt><dd>A folder of jobs. You can act on a whole group at once.</dd>
+          <dt>Task</dt><dd>One step of a job, usually a script. Tasks run in order.</dd>
+          <dt>Cloud job</dt><dd>A job that runs in Azure, with its own identity.</dd>
+          <dt>Server job</dt><dd>A job that runs on one of your servers, through Windows Task Scheduler.</dd>
+          <dt>Agent</dt><dd>The ScheduleIT service on a server. It carries out the jobs and the changes for that server.</dd>
+          <dt>Package</dt><dd>A script, or a library of functions, with its settings. Every saved version is checked and needs approval.</dd>
+          <dt>Approval</dt><dd>A second SuperAdmin's yes, with MFA, for exactly one package version.</dd>
+          <dt>Needs input</dt><dd>A package version that still lacks a value it declares. The jobs keep running the newest ready version.</dd>
+          <dt>Rules</dt><dd>What a job may do: retries, time limit, what counts as a finding, and who is mailed.</dd>
+          <dt>Maintenance window</dt><dd>A period when scheduled runs are skipped on purpose. Run now still works. It can repeat every week or every month after Patch Tuesday.</dd>
+          <dt>Catch-up</dt><dd>A maintenance window that runs each held job once when it ends, instead of skipping it.</dd>
+          <dt>Calendar</dt><dd>The days a job treats as days off: Danish public holidays and extra days. A named calendar is shared by many jobs.</dd>
+          <dt>Wait for</dt><dd>A job that starts only after other jobs have succeeded or finished, waiting up to the minutes you give.</dd>
+          <dt>Finish by</dt><dd>The time a job's run should have finished successfully; a LATE alert is sent when it has not.</dd>
+          <dt>Run now</dt><dd>Start a job at once, outside its schedule.</dd>
+          <dt>Activate / Deactivate</dt><dd>Turn a job's schedule on or off. A deactivated job keeps its settings.</dd>
+          <dt>Succeeded / Failed</dt><dd>The run finished well, or it reported an error.</dd>
+          <dt>TimedOut</dt><dd>The run went past its time limit and was stopped.</dd>
+          <dt>Refused</dt><dd>The run did not start, for example because the script is not approved.</dd>
+          <dt>Stopped</dt><dd>Someone stopped the run.</dd>
+          <dt>Blocked</dt><dd>The run did not start: a job it waits for had not succeeded or finished in time. It counts as failed.</dd>
+          <dt>Finding</dt><dd>Something a job reports as worth a look, even though the run itself succeeded.</dd>
+          <dt>Reader / Operator / SuperAdmin</dt><dd>The roles. A Reader sees jobs, runs, servers and packages; the audit trail is for SuperAdmins only. An Operator also runs, stops, activates and changes jobs, their schedules and rules, and the maintenance windows. A SuperAdmin also adds and deletes jobs and servers, approves packages, manages users and reads the audit trail.</dd>
+          <dt>Ring</dt><dd>When your install receives a new release: ring 0 first, then the later rings.</dd>
+        </dl>
+      </div>
+    </div>
+    <div id="help-docs" class="helppane hidden">
+      <div class="card text"><div class="tabs" id="doc-list"></div><div id="doc-body" class="md"></div></div>
+    </div>
+    <!-- what a package may call: ScheduleIT.Common (/functions.json, generated from the module) and the approved libraries -->
+    <div id="help-functions" class="helppane hidden">
+      <div class="bar"><input id="fl-search" type="search" class="search" placeholder="Search functions, parameters, libraries…" autocomplete="off" aria-label="Search the function library"><span class="muted" id="fl-count"></span></div>
+      <div id="fl-root" class="md"></div>
+    </div>
+    <div id="help-whatsnew" class="helppane hidden"><div id="wn-root"></div></div>
+  </section>
+
+  <!-- SETTINGS (framework SETTINGS-PAGE-1; SI's and PIM's model): ONE page. The quick-link bar on top has one link per
+       settings area, in a FIXED order (portal-core.js SETTINGS_AREAS, SI's category order), with its count of cards, and
+       Show all; one area at a time (remembered per browser) or all of them, where the link of the area in view is marked
+       while scrolling. Every card saves through its own endpoint and shows the value as stored (NO-SILENT-ACTION-1). -->
+  <section id="view-settings" class="view hidden">
+    <p class="muted set-lede">Change a value and press Save on its card: the card says what was stored, or why not. A job's own schedule, rules and alerts are set on the job itself (Jobs, open a job).</p>
+    <nav id="set-catbar" class="set-catbar" aria-label="Settings areas"></nav>
+
+    <section class="set-cat" id="set-mail" data-cat="mail" data-label="Mail &amp; notifications" aria-labelledby="h-set-mail">
+      <h2 id="h-set-mail" class="set-cat-h">Mail &amp; notifications</h2>
+      <!-- the alert sender and the standard recipients (1.2.19, Invardia ruling): portal settings; Get Started writes the same -->
+      <div class="card" id="am-card"><h3>✉ Alert mail</h3><div id="am-body" class="muted">Loading…</div></div>
+      <div class="card" id="sr-grp-card">
+        <h3>🔔 Alert recipients per group</h3>
+        <p class="muted">Alerts about a job also go to its group's addresses, besides the standard recipients and the job's own.</p>
+        <p><button type="button" class="ghost info-btn" data-info="alertRecipientsPerGroup" aria-expanded="false">More info</button></p>
+        <table class="grid" id="sr-groups"></table>
+      </div>
+      <!-- ALERT-MAIL-1 (1.2.22): how much alert mail; a lower level filters the mail, never the record (Health > Alerts) -->
+      <div class="card" id="al-card">
+        <h3>📣 Alert level <button type="button" class="ghost info-btn" data-info="alertLevel" aria-expanded="false">More info</button></h3>
+        <p class="muted"><b>Critical only</b>: failed, timed-out or refused runs, a server that stopped reporting, a run result that never arrived, and security. <b>Standard</b> (the default): also missed and late runs, findings and the daily summary. <b>Everything</b>: also warnings, such as a run that took much longer than usual. Critical alerts are always sent. Each problem sends one mail, at most one reminder a day, and one mail when it is resolved. Every alert is listed under Health, also the ones not mailed.</p>
+        <div class="bar"><span id="al-now" class="muted">Loading…</span><span class="grow"></span><select id="al-choice" data-ss data-ss-ph="Search levels" aria-label="Alert level for this installation"><option value="critical">Critical only</option><option value="standard">Standard</option><option value="everything">Everything</option></select><button id="al-save" class="primary">Save</button><span class="set-msg" role="status" aria-live="polite"></span></div>
+        <table class="grid" id="al-groups"></table>
+      </div>
+    </section>
+
+    <section class="set-cat" id="set-schedules" data-cat="schedules" data-label="Schedules &amp; what runs" aria-labelledby="h-set-schedules">
+      <h2 id="h-set-schedules" class="set-cat-h">Schedules &amp; what runs</h2>
+      <p class="warnbox hidden" id="sr-depth"></p>
+      <div class="card" id="sr-win-card">
+        <h3>🛠 Maintenance windows <button type="button" class="ghost info-btn" data-info="maintenanceWindows" aria-expanded="false">More info</button></h3>
+        <p class="muted">Once, every week, or every month after Patch Tuesday (Copenhagen time). Scheduled, chained, retried and caught-up starts of everything, a group or a server are held; run now still works. <b>Skip</b> drops the held runs; <b>Catch up</b> runs each held job once when the window ends.</p>
+        <div class="bar"><span class="grow"></span><button id="sr-add-window" class="primary">+ Add window</button></div>
+        <table class="grid" id="sr-windows"></table>
+      </div>
+      <div class="card" id="sr-prev-card">
+        <h3>Next 14 days: runs the windows hold</h3>
+        <p class="muted">Every planned run of an active job that falls in a window, per job and window.</p>
+        <table class="grid" id="sr-preview"></table>
+      </div>
+      <div class="card" id="sr-cal-card">
+        <h3>📅 Calendars <button type="button" class="ghost info-btn" data-info="calendars" aria-expanded="false">More info</button></h3>
+        <p class="muted">A named calendar holds the days off that many jobs share: Danish public holidays, and extra days. A job picks one under Rules; on a day off its scheduled runs are skipped. Times are always Copenhagen time.</p>
+        <div class="bar"><span class="grow"></span><button id="sr-add-cal" class="primary">+ New calendar</button></div>
+        <table class="grid" id="sr-cals"></table>
+      </div>
+    </section>
+
+    <section class="set-cat" id="set-licence" data-cat="licence" data-label="Licence &amp; updates" aria-labelledby="h-set-licence">
+      <h2 id="h-set-licence" class="set-cat-h">Licence &amp; updates</h2>
+      <!-- EDITIONS-1 (edition.js): the edition, its validity and the servers against the licence's limit -->
+      <div class="card" id="ed-card"><h3>Edition and licence</h3><div id="ed-body" class="muted">Loading…</div></div>
+    </section>
+
+    <section class="set-cat" id="set-access" data-cat="access" data-label="Users &amp; roles" aria-labelledby="h-set-access">
+      <h2 id="h-set-access" class="set-cat-h">Users &amp; roles</h2>
+      <div class="card" id="roles-card">
+        <h3>Users and roles <button type="button" class="ghost info-btn" data-info="userRoles" aria-expanded="false">More info</button></h3>
+        <p class="muted">Who may use ScheduleIT. <b>Reader</b>: see jobs, runs, servers and packages (not the audit trail, which is for SuperAdmins only). <b>Developer</b>: see what a Reader sees, save new package versions and test-run their own version before it is approved; never approves, runs or changes jobs. <b>Operator</b>: run, stop, activate, schedule, clone. <b>SuperAdmin</b>: also add, delete and re-approve jobs, approve packages, manage users, and read the audit trail. People must also be assigned to the ScheduleIT enterprise application in Entra ID to sign in.</p>
+        <div class="bar"><select id="role-upn" data-ss="new" data-ss-remote="/api/directory/people" data-ss-ph="Type a name to search, or a sign-in address" aria-label="Person"><option value=""></option></select><select id="role-role" data-ss data-ss-ph="Search roles" aria-label="Role"><option>Reader</option><option>Developer</option><option>Operator</option><option>SuperAdmin</option></select><button id="role-save" class="primary">Save</button><span class="set-msg" role="status" aria-live="polite"></span></div>
+        <table class="grid" id="roles-table"></table>
+      </div>
+    </section>
+
+    <section class="set-cat" id="set-webapp" data-cat="webapp" data-label="Web app" aria-labelledby="h-set-webapp">
+      <h2 id="h-set-webapp" class="set-cat-h">Web app</h2>
+      <!-- WEBAPP-ONDEMAND-1: on demand (the default) or 24x7 -->
+      <div class="card" id="wa-card">
+        <h3>Portal availability</h3>
+        <p class="muted"><b>On demand</b> (the default): the portal starts on the first visit after a quiet period, which takes some seconds, and costs nothing while nobody uses it. <b>24x7</b>: one copy always runs, so every page opens at once, at a higher Azure cost. Your jobs run the same either way.</p>
+        <div class="bar"><span id="wa-now" class="muted">Loading…</span><span class="grow"></span><select id="wa-choice" aria-label="Availability"><option value="false">On demand</option><option value="true">24x7</option></select><button id="wa-save" class="primary">Save</button><span class="set-msg" role="status" aria-live="polite"></span></div>
+        <p class="muted">A change takes effect within about 15 minutes, not at once, once ScheduleIT's update job has its right on the web app. An installation from before 1.2.21: run the installer again once to give it that right.</p>
+        <p id="wa-state" class="warnbox hidden" role="status"></p>
+      </div>
+      <!-- BRAND-2.6 (1.2.21): the install's number format for everyone who has not chosen their own (sit.settings NumberFormatDefault) -->
+      <div class="card" id="nf-card">
+        <h3>Number format (default for everyone) <button type="button" class="ghost info-btn" data-info="numberFormatDefault" aria-expanded="false">More info</button></h3>
+        <p class="muted">How numbers are written for everyone who has not picked their own format under Numbers at the bottom of the page. Automatic follows each browser's language, so an English browser on a Danish PC writes 1,234.5. Exports keep plain numbers.</p>
+        <div class="bar"><span id="nf-now" class="muted">Loading…</span><span class="grow"></span><select id="nf-choice" data-ss data-ss-ph="Search formats" aria-label="Number format for everyone"></select><button id="nf-save" class="primary">Save</button><span class="set-msg" role="status" aria-live="polite"></span></div>
+      </div>
+    </section>
+  </section>
+</main>
+
+<!-- job drawer -->
+<aside id="drawer" class="drawer hidden">
+  <div class="drawer-head"><div><div class="muted" id="dr-group"></div><h2 id="dr-title"></h2><div id="dr-id" class="mono muted"></div></div><button class="ghost" id="dr-close">✕</button></div>
+  <div class="tabs" id="dr-tabs"><a data-tab="overview" class="active">Overview</a><a data-tab="schedule">Schedule</a><a data-tab="tasks">Tasks</a><a data-tab="policy">Rules</a><a data-tab="runs">Runs</a></div>
+  <div id="dr-body"></div>
+</aside>
+
+<!-- run viewer -->
+<div id="viewer" class="modal hidden">
+  <div class="modal-box wide">
+    <div class="vhead">
+      <div class="vstat" id="v-stat"></div>
+      <div class="vinfo"><h3 id="v-title"></h3><div class="muted" id="v-sub"></div></div>
+      <span class="grow"></span><button class="ghost" id="v-close">✕</button>
+    </div>
+    <div class="bar">
+      <div class="seg" id="v-stream"><a data-s="all" class="active">All</a><a data-s="out">Output</a><a data-s="err">Errors / stderr</a><a data-s="tasks">Tasks</a><a data-s="plan">Planned changes</a><a data-s="trend">Trend</a><a data-s="json">JSON</a></div>
+      <input id="v-find" class="search" placeholder="Find…"><button id="v-next" class="ghost">Next</button><span class="muted" id="v-hits"></span>
+      <input id="v-goto" class="num" placeholder="Line"><span class="grow"></span>
+      <label class="tog"><input type="checkbox" id="v-follow" checked> Follow live</label>
+      <button id="v-copy" class="ghost">Copy</button><button id="v-export" class="ghost">Export</button>
+      <button id="v-rerun" class="op-only">▶ Run again</button><button id="v-stop" class="op-only danger">■ Stop</button>
+    </div>
+    <div class="log" id="v-log"></div>
+  </div>
+</div>
+
+<!-- generic dialog -->
+<div id="dialog" class="modal hidden"><div class="modal-box"><h3 id="dlg-title"></h3><div id="dlg-body"></div><div id="dlg-err" class="errbox hidden" role="alert"></div><div class="dlg-foot"><span class="grow"></span><button class="ghost" id="dlg-cancel">Cancel</button><button class="primary" id="dlg-ok">OK</button></div></div></div>
+
+<div id="ctxmenu" class="ctx hidden"></div>
+<div id="toasts"></div>
+<!-- status bar (BRAND-2.3): counts left, the refresh time and version right; then the viewer's own Number format (BRAND-2.6,
+     kept in this browser - Invardia's footer choice) and the time zone the times are shown in (BRAND-2.10) -->
+<footer id="status" class="status"><span id="st-counts"></span><span class="grow"></span><span id="st-right" class="muted"></span>
+  <span class="st-pref" title="How numbers are written for you, kept in this browser only. Exports keep plain numbers."><span>Numbers</span><select id="numfmt" data-ss data-ss-ph="Search formats" aria-label="Number format"></select></span>
+  <span id="st-tz" class="muted"></span></footer>
+<script src="/portal-core.js"></script>
+<script src="/app.js"></script>
+<script src="/edition.js"></script>
+<script type="module" src="/help.js"></script>
+</body>
+</html>

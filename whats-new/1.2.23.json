@@ -1,0 +1,23 @@
+{
+  "version": "1.2.23",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Security updates of the images are now applied inside your own installation, and old images are removed safely.",
+  "new": [
+    {
+      "title": "Security image updates in your installation",
+      "text": "Your installation now applies security updates of its images itself, shortly after they reach your update ring. It first checks that the update really comes from Invardia, then switches over without stopping a running job.",
+      "action": "Run the installer again once so that your installation gets the job that applies these updates."
+    },
+    {
+      "title": "Old images removed safely",
+      "text": "After a proven update only the images in use are kept. ScheduleIT first says what stays and what goes, and every step is recorded in the audit trail."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Remote trigger switched off",
+      "text": "Another system can no longer start a job over the internet; the job page shows the remote trigger as off. A safer replacement is being designed."
+    }
+  ]
+}

@@ -1,0 +1,1280 @@
+#Requires -Version 7.2
+<#
+  Invoke-SitImagePatch.ps1 -- the entry of the job caj-sit-imagepatch (framework SEC-PATCH-PIPELINE-1, owner yes 2026-11-27;
+  design (A) decided by Invardia 2026-11-27: ScheduleIT's agreed design + EPS's shared parts). EVENT trigger (owner 2026-11-27
+  "dont run except when needed"; framework pt 8 "The wake"): Invardia puts a wake on the queue imgpatch-scheduleit when its
+  Security Inspection opens the image-patch task, then every 15 min while it is open / claimed. Each run first takes every
+  wake off the queue (the body is never read), then does one step. Linux, as
+  the managed identity id-sit-imagepatch (rights: deploy/sit-identity-rights.json role 'image-patch'). No secret, no
+  certificate, no git, no repository, no session.
+
+  State lives on the patched resources as tags (each value set explicitly, so it reads the same whether ARM merges or
+  replaces tags): sit-patch-task = the task id, sit-patch-state = proof | released | rolledback, sit-patch-repos = the
+  images in this patch, sit-patch-prev / -new = the image before / after, -olddigest / -newdigest / -base, -at, -commit.
+  A resource is LIVE (in proof) when its state is 'proof' and it runs sit-patch-new.
+
+  One run:
+    1. tokens from the managed identity: Invardia (the Back Office app, role Invardia.Publisher.scheduleit) and ARM.
+    2. the task: the one a live patch belongs to; else one this job already holds; else the oldest-due open one
+       (image-patch, product scheduleit); claimed once with the constant holder caj-sit-imagepatch (CLAIM-ONCE). A live
+       patch whose task is no longer this job's is rolled back.
+    3. a live patch: every resource of every image in the patch must be live (else: an incomplete swap = red). Proof:
+       caj-sit-watcher + caj-sit-updater green on the new image and none failed on it; the portal's "nothing old
+       answers". Green: close the task (evidence), open the merge-forward task, mark 'released'. Red (a failure, no green
+       within 25 min, an incomplete swap, something old answers): put EVERY resource of the patch back, read back, a
+       board task to ScheduleIT (loud, never silent), close cancelled. The run waits for the proof itself (every minute).
+       A task this job already finished (tags 'released' / 'rolledback') is only closed again, never re-planned.
+    4. no live patch: each running image's base layers vs Microsoft's newest (anonymous MCR, linux/amd64); never onto an
+       older .NET (DOTNET_VERSION). Nothing moved within 60 min of the task = wait (MCR may lag), after that "nothing to
+       release" (the next start closes it). Moved: rebuild WITHOUT SOURCE in ACR (FROM the running image BY DIGEST as the payload, the new base by
+       digest, OS updates on the sdk image, COPY /app - byte-for-byte the gated commit), then PATCH only the image + tags,
+       each resource re-read first (changed meanwhile = stop, nothing touched). Any failure in the swap, or a red portal,
+       puts every touched resource back (loud). Running executions keep their image. Right after the builds: the registry
+       keeps only what runs: after the build the running + the new image, after the release the new only, after a rollback the restored only (owner 2026-11-16 / 2026-11-27).
+    Any other failure: a board task (deduplicated per task) with the first error line and the ACR log; after 24 h the
+    task is closed cancelled. Everything has to fit the run's 3480 s budget (the replica may run 604800 s since
+    JOB-RUN-LIMIT; the script's own hard stop ends the process at the budget + 60 s): a build starts only in the first 3 min
+    and a swap only with the whole proof's time left.
+  The Dockerfile digests + VERSION follow from a session (merge forward: the task this job opens).
+  A CUSTOMER install (SIT_PATCH_MODE=customer; 1.2.23, Invardia ruling 2026-12-05): its own caj-sit-imagepatch, its own
+  identity (built-in roles on its own registry / caj-sit-* / ca-sit-web only), Event-triggered on its own queue. Its updater's
+  wake carries the image-only release (<base>.N) it pulled from its ring; this job verifies Invardia's signature with the
+  PINNED key BEFORE it reads or changes anything (Test-SitPatchWake) - only that signed release drives it - takes the archive
+  by the release's link and accepts it only with the signed SHA-256, reads image-only.json and the bases the release names
+  (Get-SitReleaseBaseDigests), then rebuilds / swaps / proves / rolls back exactly as above on those bases. No Invardia
+  board: every outcome is a line here and the release record on caj-sit-updater's tags (Set-SitReleaseRecord), which the
+  updater audits and reports. After a proven release: the IMAGE-PRUNE clean-up (Invoke-SitImagePrune) in both modes.
+  Exit 0 = nothing to do / done / waiting; 4 = rolled back or stopped (a task says why); 1 = any other failure.
+
+  -Library defines the functions only (the Pester suite; no call leaves the process).
+#>
+[CmdletBinding()]
+param([switch]$Library)
+$ErrorActionPreference = 'Stop'
+$script:Holder = 'caj-sit-imagepatch'
+$script:Product = 'scheduleit'
+$script:ProofMinutes = 25   # watcher every 5 min, updater every 15 min (5 min timeout): both have run on the new image within 25 min
+$script:Required = @('caj-sit-watcher', 'caj-sit-updater')
+# The runtime of each image, the same lines as cloud/Dockerfile and web/Dockerfile (tests/ScheduleIT.ImagePatch.Tests.ps1
+# fails when they drift). 'os' = an OS-update layer (the sdk image has apt; the chiseled aspnet image has none).
+$script:Images = [ordered]@{
+    'sit-jobs' = @{ base = 'dotnet/sdk'; tag = '10.0-noble'; os = $true
+        runtime = @('ENV POWERSHELL_TELEMETRY_OPTOUT=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 TZ=Europe/Copenhagen', 'WORKDIR /app',
+            'COPY --from=payload /app /app', 'USER app', 'ENTRYPOINT ["pwsh", "-NoProfile", "-NonInteractive", "-File", "/app/runner/Invoke-SitCloudJob.ps1"]') }
+    # the script-package runner (cloud/Dockerfile.pkgrun): sit-jobs' runtime WITHOUT 'USER app' - it starts as root to drop to
+    # uid 65534 for the package (part 3 isolation). Patched, kept and rolled back exactly like sit-jobs.
+    'sit-pkgrun' = @{ base = 'dotnet/sdk'; tag = '10.0-noble'; os = $true
+        runtime = @('ENV POWERSHELL_TELEMETRY_OPTOUT=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 TZ=Europe/Copenhagen', 'WORKDIR /app',
+            'COPY --from=payload /app /app', 'ENTRYPOINT ["pwsh", "-NoProfile", "-NonInteractive", "-File", "/app/runner/Invoke-SitCloudJob.ps1"]') }
+    'sit-web' = @{ base = 'dotnet/aspnet'; tag = '10.0-noble-chiseled-extra'; os = $false
+        runtime = @('ENV TZ=Europe/Copenhagen ASPNETCORE_ENVIRONMENT=Production SIT_WEB_PORT=8080', 'WORKDIR /app',
+            'COPY --from=payload /app /app', 'USER app', 'EXPOSE 8080', 'ENTRYPOINT ["dotnet", "SitWeb.dll"]') }
+}
+
+function Say([string]$m) { Write-Host "[$([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'))] $m" }
+
+# ---------------------------------------------------------------- pure helpers (tested)
+function Split-SitImage([string]$Image) {
+    # '<registry>/<repo>:<tag>' -> registry, repo, tag
+    if ($Image -notmatch '^(?<reg>[a-z0-9.-]+)/(?<repo>[a-z0-9._/-]+):(?<tag>[A-Za-z0-9._-]+)$') { throw "image '$Image' is not <registry>/<repo>:<tag>" }
+    [pscustomobject]@{ Registry = $Matches.reg; Repo = $Matches.repo; Tag = $Matches.tag }
+}
+function Get-SitPayloadCommit([string]$Tag) { ($Tag -split '-p\d{12}$')[0] }   # sit-jobs:1565df5-p202611271015 -> 1565df5
+function New-SitPatchTag([string]$Tag, [datetime]$NowUtc) { "$(Get-SitPayloadCommit $Tag)-p$($NowUtc.ToString('yyyyMMddHHmm'))" }
+function Test-SitTaskId([string]$Id) { $Id -match '^[A-Za-z0-9-]{1,64}$' }
+function Test-SitBaseCurrent([string[]]$BaseLayers, [string[]]$ImageLayers) {
+    # the image is built on that base when the base's layers are the image's first layers, in order. Pass the
+    # UNCOMPRESSED ids (config rootfs.diff_ids): compressed manifest digests differ after a rebuild in ACR.
+    if (-not $BaseLayers.Count -or $ImageLayers.Count -lt $BaseLayers.Count) { return $false }
+    for ($i = 0; $i -lt $BaseLayers.Count; $i++) { if ($BaseLayers[$i] -ne $ImageLayers[$i]) { return $false } }
+    $true
+}
+function Get-SitOsPending([string]$Log) {
+    # the count of pending Ubuntu SECURITY updates from the OS check's log (its marker line SITOSSEC=<n>); $null = no answer
+    # whole lines only: the run log may echo the command text itself
+    if ("$Log" -match '(?m)^\s*SITOSERR\s*$') { return $null }
+    $m = [regex]::Matches("$Log", '(?m)^\s*SITOSSEC=(\d+)\s*$')
+    if ($m.Count) { [int]$m[$m.Count - 1].Groups[1].Value } else { $null }
+}
+function Get-SitPatchReason([bool]$BaseCurrent, $OsPending) {
+    # why an image is rebuilt: 'base moved' (Microsoft's base), 'OS security updates only' (same base, Ubuntu security
+    # updates pending), or $null = nothing to release (Invardia 2026-11-27: the three outcomes)
+    if (-not $BaseCurrent) { return 'base moved' }
+    if ($null -ne $OsPending -and [int]$OsPending -gt 0) { return 'OS security updates only' }
+    $null
+}
+function Get-SitDotnetVersion([object[]]$Env) {
+    # the base's .NET runtime from an image config's Env (inherited by every image built on it); $null when absent
+    $v = @($Env | Where-Object { "$_" -like 'DOTNET_VERSION=*' } | ForEach-Object { ("$_" -split '=', 2)[1] }) | Select-Object -First 1
+    if ($v -match '^\d+\.\d+\.\d+') { [version]($Matches[0]) } else { $null }
+}
+function New-SitPatchDockerfile([string]$Repo, [string]$PayloadImage, [string]$BaseDigest) {
+    $d = $script:Images[$Repo]; if (-not $d) { throw "no runtime for '$Repo'" }
+    if ($BaseDigest -notmatch '^sha256:[0-9a-f]{64}$') { throw "base digest '$BaseDigest' is not sha256:<64 hex>" }
+    if ($PayloadImage -notmatch '^[a-z0-9.-]+/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$') { throw "payload '$PayloadImage' must be <registry>/<repo>@sha256:<digest>" }
+    $l = [System.Collections.Generic.List[string]]::new()
+    $l.Add("# caj-sit-imagepatch: rebuilt without source - the new Microsoft base + the running image's /app (payload $PayloadImage)")
+    $l.Add("FROM $PayloadImage AS payload")
+    $l.Add("FROM mcr.microsoft.com/$($d.base):$($d.tag)@$BaseDigest")
+    if ($d.os) {
+        $l.Add('USER root')
+        $l.Add('RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends -o Dpkg::Options::=--force-confold && rm -rf /var/lib/apt/lists/*')
+    }
+    foreach ($x in $d.runtime) { $l.Add($x) }
+    ($l -join "`n") + "`n"
+}
+function Select-SitPatchTask([object[]]$Tasks, [string]$Held, [string]$PreferId) {
+    # a live patch's own task first; else one this job already holds (CLAIM-ONCE); else the oldest-due open one
+    $mine = @($Tasks | Where-Object { "$($_.kind)" -eq 'image-patch' -and "$($_.product)" -eq $script:Product -and (Test-SitTaskId "$($_.taskId)") })
+    $ours = @($mine | Where-Object { "$($_.status)" -eq 'claimed' -and "$($_.claimedBy)" -in $Held, $script:Holder })   # ($Held is a [string] parameter)
+    if ($PreferId) { return @($mine | Where-Object { "$($_.taskId)" -eq $PreferId -and ("$($_.status)" -eq 'open' -or $_ -in $ours) }) | Select-Object -First 1 }
+    $due = { [datetime]"$($_.dueAt ?? $_.createdAt)" }
+    if ($ours) { return @($ours | Sort-Object $due)[0] }
+    @($mine | Where-Object { "$($_.status)" -eq 'open' } | Sort-Object $due) | Select-Object -First 1
+}
+function Get-SitPatchState([System.Collections.IDictionary]$Resources) {
+    # $Resources: name -> @{ Kind; Image; Tags (hashtable) }. -> the live patch (its task, resources, images) and the tasks
+    # this job already finished (released / rolledback)
+    $live = @($Resources.Keys | Where-Object { $t = $Resources[$_].Tags; $t['sit-patch-state'] -eq 'proof' -and $t['sit-patch-task'] -and $Resources[$_].Image -eq $t['sit-patch-new'] })
+    $stale = @($Resources.Keys | Where-Object { $t = $Resources[$_].Tags; $t['sit-patch-state'] -eq 'proof' -and $_ -notin $live })
+    $tasks = @($live | ForEach-Object { $Resources[$_].Tags['sit-patch-task'] } | Select-Object -Unique)
+    $done = @{}; foreach ($n in $Resources.Keys) { $t = $Resources[$n].Tags; if ($t['sit-patch-state'] -in 'released', 'rolledback' -and $t['sit-patch-task']) { $done[$t['sit-patch-task']] = $t['sit-patch-state'] } }
+    $repos = @($live | ForEach-Object { "$($Resources[$_].Tags['sit-patch-repos'])" -split ',' } | Where-Object { $_ } | Select-Object -Unique)
+    [pscustomobject]@{ Live = $live; Stale = $stale; Tasks = $tasks; Repos = $repos; Done = $done }
+}
+function Get-SitSwapGaps([System.Collections.IDictionary]$Resources, [string[]]$Live, [string[]]$Repos, [string]$TaskId) {
+    # every resource that runs an image of this patch, or was touched by this task (sit-patch-prev), must be live;
+    # -> the ones that are not
+    @($Resources.Keys | Where-Object {
+            $n = $_; $img = $Resources[$n].Image; $repo = try { (Split-SitImage $img).Repo } catch { '' }
+            $prevRepo = if ($Resources[$n].Tags['sit-patch-task'] -eq $TaskId) { try { (Split-SitImage "$($Resources[$n].Tags['sit-patch-prev'])").Repo } catch { '' } } else { '' }
+            ($repo -in $Repos -or $prevRepo -in $Repos) -and $n -notin $Live })
+}
+function Get-SitJobProof {
+    # $Executions: name -> executions (properties.status / startTime / template.containers[0].image); $NewImage per job.
+    # red = a failed execution on the new image, or no green on every required job within ProofMinutes; green = every
+    # required job has a Succeeded execution on its new image; else wait.
+    param([hashtable]$Executions, [hashtable]$NewImage, [string[]]$Required, [datetime]$PatchedUtc, [datetime]$NowUtc)
+    $green = [ordered]@{}; $failed = @()
+    foreach ($j in $NewImage.Keys) {
+        # on the new image: the execution's own template says so; an execution without that detail counts when it started
+        # after the swap
+        $on = @(@($Executions[$j]) | Where-Object { $_ } | Where-Object { $cs = @($_.properties.template.containers | Where-Object { $_ }); $img = if ($cs) { "$($cs[0].image)" } else { '' }
+                if ($img) { $img -eq $NewImage[$j] } else { $_.properties.startTime -and ([datetime]$_.properties.startTime).ToUniversalTime() -ge $PatchedUtc.ToUniversalTime() } })
+        $f = @($on | Where-Object { "$($_.properties.status)" -in 'Failed', 'Degraded' })
+        if ($f) { $failed += "$j $($f[0].name) $($f[0].properties.status)" }
+        $ok = @($on | Where-Object { "$($_.properties.status)" -eq 'Succeeded' } | Sort-Object { [datetime]$_.properties.startTime })
+        if ($ok) { $green[$j] = $ok[0].name }
+    }
+    if ($failed) { return [pscustomobject]@{ State = 'red'; Why = "failed on the new image: $($failed -join ', ')"; Green = $green } }
+    $need = @($Required | Where-Object { $NewImage.Contains($_) })
+    if (@($need | Where-Object { -not $green.Contains($_) }).Count -eq 0) { return [pscustomobject]@{ State = 'green'; Why = ''; Green = $green } }
+    if (($NowUtc.ToUniversalTime() - $PatchedUtc.ToUniversalTime()).TotalMinutes -ge $script:ProofMinutes) {
+        return [pscustomobject]@{ State = 'red'; Why = "no green execution within $($script:ProofMinutes) min on: $((@($need | Where-Object { -not $green.Contains($_) })) -join ', ')"; Green = $green }
+    }
+    [pscustomobject]@{ State = 'wait'; Why = ''; Green = $green }
+}
+function Get-SitPatchSummary([System.Collections.IDictionary]$Resources, [string[]]$Names) {
+    # one line per image of the patch (not per resource): commit, old -> new with both digests, the base, the resources
+    $by = [ordered]@{}
+    foreach ($n in $Names) { $t = $Resources[$n].Tags; $k = "$($t['sit-patch-new'])"; if (-not $by.Contains($k)) { $by[$k] = [System.Collections.Generic.List[string]]::new() }; $by[$k].Add($n) }
+    @(foreach ($k in $by.Keys) {
+            $t = $Resources[$by[$k][0]].Tags
+            "$((Split-SitImage $k).Repo) ($($t['sit-patch-reason'])) commit $($t['sit-patch-commit']): $($t['sit-patch-prev'])@$($t['sit-patch-olddigest']) -> $k@$($t['sit-patch-newdigest']), base $($t['sit-patch-base']) on $($by[$k] -join ', ')"
+        }) -join '; '
+}
+function Get-SitPurgeFilter([string]$Repo, [string[]]$Tags, [string[]]$Keep) {
+    # an acr purge filter that matches EXACTLY the tags to delete (every tag but $Keep); $null when none. Tags are plain
+    # ([A-Za-z0-9._-]); anything else is refused rather than put into a regex. Never deletes when a kept tag is missing.
+    foreach ($t in @($Tags) + @($Keep)) { if ("$t" -notmatch '^[A-Za-z0-9._-]{1,128}$') { throw "tag '$t' is not a plain tag" } }
+    if (@($Keep | Where-Object { $_ -notin $Tags }).Count) { throw "$Repo`: a tag to keep ($(@($Keep | Where-Object { $_ -notin $Tags }) -join ', ')) is not in the registry - nothing deleted" }
+    $del = @($Tags | Where-Object { $_ -notin $Keep } | Sort-Object -Unique)
+    if (-not $del) { return $null }
+    "^$([regex]::Escape($Repo))`$:^($(@($del | ForEach-Object { [regex]::Escape($_) }) -join '|'))$"
+}
+function Get-SitKeepRunning([System.Collections.IDictionary]$Res, [string[]]$Names, [string]$TagKey) {
+    # repository -> the tags those resources run (TagKey '' = their current image, else that sit-patch-* tag's image)
+    $k = [ordered]@{}
+    foreach ($n in $Names) {
+        $img = if ($TagKey) { "$($Res[$n].Tags[$TagKey])" } else { $Res[$n].Image }
+        try { $i = Split-SitImage $img } catch { continue }
+        if (-not $k.Contains($i.Repo)) { $k[$i.Repo] = [System.Collections.Generic.List[string]]::new() }
+        if ($i.Tag -notin $k[$i.Repo]) { $k[$i.Repo].Add($i.Tag) }
+    }
+    $k
+}
+function Get-SitCheckEvidence([string]$Text) { if ($Text.Length -gt 2000) { $Text.Substring(0, 1997) + '...' } else { $Text } }
+function Get-SitJwtClaims([string]$Token) {
+    $p = $Token.Split('.')[1].Replace('-', '+').Replace('_', '/'); $p += '=' * ((4 - $p.Length % 4) % 4)
+    [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json
+}
+function ConvertFrom-SitContent($Content) { if ($Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Content) } else { "$Content" } }
+# the wake (framework SEC-PATCH-PIPELINE-1 pt 8): a Get Messages reply -> MessageId + PopReceipt only; the body is NEVER read
+function Get-SitQueueMessages([string]$Xml) {
+    $Xml = $Xml.TrimStart([char]0xFEFF).Trim()
+    if (-not $Xml) { return @() }
+    $d = [xml]$Xml
+    @(foreach ($m in @($d.QueueMessagesList.QueueMessage | Where-Object { $_ })) {
+        if ("$($m.MessageId)" -and "$($m.PopReceipt)") { [pscustomobject]@{ MessageId = "$($m.MessageId)"; PopReceipt = "$($m.PopReceipt)" } } })
+}
+# builds within the task's first hour on every wake; after that only in the first 15 min of each 2-hour window (a build that
+# keeps failing then costs 12 tries a day, not 96 - Invardia wakes every 15 min while the task is open)
+function Test-SitBuildSlot([double]$AgeMinutes) { $AgeMinutes -lt 60 -or ($AgeMinutes % 120) -lt 15 }
+function Get-SitReleaseStepRow([string]$TaskId, [string]$Step, $AtUtc, [string]$Detail = '') {
+    # one row of the Security image release overview (sit.security_releases); $null when the time is missing or bad, so
+    # a step without a recorded time is never written with a guessed one (SEC-RELEASE-TIMELINE-1: "not recorded")
+    if ($Step -notin 'detected', 'started', 'built', 'live', 'rolledback', 'nothing' -or -not (Test-SitTaskId $TaskId)) { return $null }
+    $t = $null
+    if ($AtUtc -is [datetime]) { $t = $AtUtc.ToUniversalTime() }
+    elseif ("$AtUtc") { $p = [datetime]::MinValue; if ([datetime]::TryParse("$AtUtc", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$p)) { $t = $p } }
+    if (-not $t -or $t.Year -lt 2020) { return $null }
+    $d = ($Detail -replace '[\x00-\x1f]', ' ').Trim(); if ($d.Length -gt 1000) { $d = $d.Substring(0, 997) + '...' }
+    @{ t = $TaskId; s = $Step; a = [datetime]::SpecifyKind($t, 'Utc'); d = $(if ($d) { $d } else { $null }) }
+}
+function Get-SitWakeDeleteUri([string]$QueueUri, [string]$MessageId, [string]$PopReceipt) {
+    "$QueueUri/messages/$([uri]::EscapeDataString($MessageId))?popreceipt=$([uri]::EscapeDataString($PopReceipt))"
+}
+
+# ---------------------------------------------------------------- the CUSTOMER install's patch (1.2.23, pure, tested)
+# Invardia ruling 2026-12-05: a customer install has its OWN caj-sit-imagepatch, woken by its updater with the SIGNED
+# image-only release (<base>.N) the updater pulled from its ring. The job verifies Invardia's signature ITSELF (the pinned
+# update key in ScheduleIT.Common, never read from the message or the release) BEFORE it touches anything; only a verified
+# release drives it. The message's other fields (the download link, the prune switch) drive nothing on their own: the link
+# must deliver exactly the bytes the signed manifest names, and the switch can only turn the clean-up off.
+# The Dockerfile (in the release's cloud part, repo/<path>) that names each image's base, by digest
+$script:ImageDockerfiles = [ordered]@{ 'sit-jobs' = 'cloud/Dockerfile'; 'sit-pkgrun' = 'cloud/Dockerfile.pkgrun'; 'sit-web' = 'web/Dockerfile' }
+function Get-SitPatchTaskId([string]$Version) {
+    # the release's id on the resources' sit-patch-task tag (dots are not task-id characters): 1.2.23.1 -> rel-1-2-23-1
+    if ($Version -notmatch '^\d{1,6}(\.\d{1,6}){3}$') { throw "'$Version' is not an image-only release version (<base>.N, four parts)" }
+    'rel-' + ($Version -replace '\.', '-')
+}
+function ConvertFrom-SitPatchTaskId([string]$TaskId) {
+    # rel-1-2-23-1 -> 1.2.23.1 (pure); '' for anything else
+    if ("$TaskId" -match '^rel-(\d{1,6})-(\d{1,6})-(\d{1,6})-(\d{1,6})$') { "$($Matches[1]).$($Matches[2]).$($Matches[3]).$($Matches[4])" } else { '' }
+}
+function Resolve-SitReleasePruneTag([string]$TaskId, $Report, [AllowEmptyString()][string]$Existing = '', [switch]$Keep) {
+    # the sit-patch-prune tag to write with a release record (pure). This run's own totals win. A record written AGAIN for a
+    # release done before (-Keep: the replay rule's "done", or the resources' tags say done) keeps the totals already on the
+    # job for THAT release - never back to 'pending' (1.2.23 review LOW: the updater would wait 65 min and close without them)
+    if ($Report) { return (ConvertTo-SitReleasePruneTag $TaskId $Report) }
+    if ($Keep -and "$Existing" -like "v=$TaskId;*") { return "$Existing" }
+    ConvertTo-SitReleasePruneTag $TaskId $null
+}
+function ConvertTo-SitReleasePruneTag([string]$TaskId, $Report) {
+    # the sit-patch-prune tag FOR ONE RELEASE (product review round 2, F1): 'v=<rel-id>;pending' until that release's clean-up
+    # has its totals, then 'v=<rel-id>;' + the totals - the updater closes a release only on totals of THAT release (pure)
+    $p = "v=$TaskId;"
+    if (-not $Report) { return "${p}pending" }
+    $s = $p + (ConvertTo-SitPruneTag $Report)
+    if ($s.Length -gt 256) { $s = $p + "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted);more" }
+    $s
+}
+function Test-SitPatchWake {
+    <# One message of the customer's wake queue -> the verified image-only release, or a throw that says why it is refused.
+       The body is base64 JSON { kind: 'image-patch-release', manifestB64, signature, keyId, downloadUrl, prune, at } (the
+       updater's New-SitPatchWakeMessage). -Verify is Test-SitSignedManifest (ScheduleIT.Common: the PINNED key, product
+       scheduleit, kind code); the version must be four parts (<base>.N). Nothing here trusts a field the signature does not
+       cover: the download link is only https, and its bytes are checked against the signed SHA-256 later. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Body, [Parameter(Mandatory)][scriptblock]$Verify, [string]$AllowedHost = 'invardia.com')
+    $j = try { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Body.Trim())) | ConvertFrom-Json } catch { throw 'the message is not base64 JSON' }
+    if ("$($j.kind)" -ne 'image-patch-release') { throw "the message kind is '$($j.kind)', not image-patch-release" }
+    foreach ($k in 'manifestB64', 'signature', 'keyId', 'downloadUrl') { if (-not "$($j.$k)") { throw "the message has no $k" } }
+    $m = try { & $Verify "$($j.manifestB64)" "$($j.signature)" "$($j.keyId)" } catch { throw "Invardia's signature does not verify: $(("$($_.Exception.Message)" -split "`n")[0])" }
+    if (-not $m) { throw "Invardia's signature does not verify" }
+    $v = "$($m.version)"
+    $id = Get-SitPatchTaskId $v   # throws on a three-part (normal) release: never an image patch
+    if (-not (Test-SitDownloadUrl "$($j.downloadUrl)" $AllowedHost)) { throw "the download link is not under https://$AllowedHost (security review LOW-2)" }
+    [pscustomobject]@{ TaskId = $id; Version = $v; Sequence = [long]$m.sequence; Ring = "$($m.ring)"; Manifest = $m; DownloadUrl = "$($j.downloadUrl)"
+        Prune = "$($j.prune)"; At = "$($j.at)" }
+}
+function Test-SitDownloadUrl([string]$Url, [string]$AllowedHost = 'invardia.com') {
+    # the release's download link (security review of 75e54db, LOW-2): a path on Invardia's release API, or https on that one
+    # host - never another host the message could name (pure)
+    if ($Url -match '^/[^\s/][^\s]*$') { return $true }
+    $u = $null; if (-not [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u)) { return $false }
+    $u.Scheme -eq 'https' -and $u.Host -eq $AllowedHost -and $u.Port -eq 443 -and -not $u.UserInfo
+}
+function Test-SitWakeFresh([string]$At, [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxAgeMinutes = 30) {
+    # the wake's own time (security review of 75e54db, LOW-1): at most 30 min old, at most 5 min ahead; no time = stale (pure)
+    $p = [datetime]::MinValue
+    if (-not [datetime]::TryParse("$At", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$p)) { return $false }
+    $age = ($NowUtc.ToUniversalTime() - $p).TotalMinutes
+    $age -le $MaxAgeMinutes -and $age -ge -5
+}
+function Get-SitReplayVerdict {
+    <# The replay rule (framework UPDATE-1.2; security review of 75e54db, LOW-1), pure: the release this install's image patch
+       last recorded (caj-sit-updater's sit-patch-release-version / -seq / state) against the signed wake:
+         refuse  a LOWER signed sequence, or a version that is not a later patch of the same base (Test-SitImagePatchFrom:
+                 1.2.23.1 after 1.2.23.2 is a downgrade; a patch of other code), or the SAME release already released or
+                 rolled back (only a 'failed' or 'running' one is taken again);
+         go      nothing recorded yet, a newer line, or a later patch. -> @{ Go; Why; Done (the same release, finished) } #>
+    param([string]$LastVersion = '', [long]$LastSequence = 0, [string]$LastState = '', [Parameter(Mandatory)]$Wake, [string]$LastTaskId = '')
+    if ($LastSequence -gt 0 -and [long]$Wake.Sequence -lt $LastSequence) { return @{ Go = $false; Done = $false; Why = "signed sequence $($Wake.Sequence) is lower than the last applied $LastSequence (a replay)" } }
+    if (-not $LastVersion) { return @{ Go = $true; Done = $false; Why = 'nothing recorded yet' } }
+    if ($LastVersion -eq "$($Wake.Version)") {
+        # "done" only from a record whose release id AND version are this release's (product review round 2, F2)
+        if ($LastState -in 'released', 'rolledback' -and (-not $LastTaskId -or $LastTaskId -eq "$($Wake.TaskId)")) { return @{ Go = $false; Done = $true; Why = "$LastVersion is already $LastState on this install" } }
+        return @{ Go = $true; Done = $false; Why = "$LastVersion again (last $LastState)" }
+    }
+    $from = (("$($Wake.Version)" -split '\.')[0..2]) -join '.'
+    if ($LastVersion -match '^\d+\.\d+\.\d+(\.\d+)?$' -and ([version](((($LastVersion -split '\.')[0..2]) -join '.')) -lt [version]$from)) { return @{ Go = $true; Done = $false; Why = "a newer line than the last applied $LastVersion" } }
+    if (Test-SitImagePatchFrom -Ran $LastVersion -From $from -Target "$($Wake.Version)") { return @{ Go = $true; Done = $false; Why = "a later patch than $LastVersion" } }
+    @{ Go = $false; Done = $false; Why = "$($Wake.Version) is not a later patch of what this install last applied ($LastVersion) - refused (a downgrade or other code)" }
+}
+function Test-SitOwnRegistryHost([string]$RegistryHost, [string]$AcrName) {
+    # the registry this job sends a token to (security review of 75e54db, LOW-4): ONLY this install's own acrsit<token>
+    # registry, the one its rights name (SIT_ACR) - never another host (pure)
+    "$AcrName" -cmatch '^acrsit([0-9a-f]{6}|[0-9a-f]{12})$' -and "$RegistryHost" -ceq "$AcrName.azurecr.io"
+}
+function Select-SitPatchWake([object[]]$Verified) {
+    # several verified wakes (a pile-up): the newest release (highest signed sequence) drives the run; $null = none
+    @($Verified | Where-Object { $_ } | Sort-Object { [long]$_.Sequence } -Descending) | Select-Object -First 1
+}
+function Test-SitImageOnlyDoc {
+    <# image-only.json from INSIDE the signed archive (the release tool writes it; EPS's marker shape): imageOnly true, the
+       signed version, fromVersion = the release it patches (the first three parts), imageDiff. -> fromVersion, or a throw #>
+    param([Parameter(Mandatory)]$Doc, [Parameter(Mandatory)][string]$Version)
+    if ($Doc.imageOnly -ne $true) { throw 'image-only.json does not say imageOnly: true' }
+    if ("$($Doc.version)" -ne $Version) { throw "image-only.json names $($Doc.version), the signed release is $Version" }
+    $base = ($Version -split '\.')[0..2] -join '.'
+    if ("$($Doc.fromVersion)" -ne $base) { throw "image-only.json patches $($Doc.fromVersion), not $base (the release's own base)" }
+    if (-not $Doc.PSObject.Properties['imageDiff']) { throw 'image-only.json has no imageDiff' }
+    $base
+}
+function Get-SitReleaseBaseDigests {
+    <# The base each image is built on, as the RELEASE names it (SEC-PATCH-PIPELINE-1 point 1: "base + versions exactly as the
+       release names them"): $Texts = path -> Dockerfile text (cloud/Dockerfile, cloud/Dockerfile.pkgrun, web/Dockerfile).
+       The LAST stage's FROM must be mcr.microsoft.com/<the image's base>:<its tag>@sha256:<64 hex> - another image, tag or a
+       FROM without a digest is refused. -> repo -> digest #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Texts)
+    $out = [ordered]@{}
+    foreach ($repo in $script:ImageDockerfiles.Keys) {
+        $p = $script:ImageDockerfiles[$repo]
+        if (-not $Texts.Contains($p)) { throw "the release has no $p" }
+        $from = @("$($Texts[$p])" -split "`r?`n" | Where-Object { $_ -match '^\s*FROM\s' }) | Select-Object -Last 1
+        $d = $script:Images[$repo]
+        $rx = '^\s*FROM\s+mcr\.microsoft\.com/' + [regex]::Escape($d.base) + ':' + [regex]::Escape($d.tag) + '@(sha256:[0-9a-f]{64})(\s|$)'
+        if ("$from" -notmatch $rx) { throw "$p`: its last stage is not FROM mcr.microsoft.com/$($d.base):$($d.tag)@sha256:<digest> ('$from')" }
+        $out[$repo] = $Matches[1]
+    }
+    $out
+}
+function Test-SitPruneOn([AllowEmptyString()][string]$Message, [AllowEmptyString()][string]$EnvValue) {
+    # SIT_Updater_ImagePrune (framework IMAGE-PRUNE point 1): default ON; only an explicit 'off' (the message the updater
+    # read from the install's configuration, else the job's env) turns it off. Anything else = on.
+    $v = if ("$Message".Trim()) { "$Message" } else { "$EnvValue" }
+    "$v".Trim().ToLowerInvariant() -notin 'off', 'false', '0', 'no'
+}
+function Get-SitPrunePlan {
+    <# IMAGE-PRUNE point 2 + 5 for ONE repository (pure). $Manifests: @{ digest; tags[] } of every manifest in it; $KeepTags:
+       the tags that RUN now (current only, owner FINAL 2026-11-16); $Children: the digests a kept image needs (index children,
+       referrers: Defender's attestations and their signatures). -> before / kept / children / delete (digests) + the line
+       said BEFORE any delete. A repository with nothing kept is emptied (owner 2026-11-16: an abandoned repository's old
+       image is what Defender maps onto the live app). #>
+    param([Parameter(Mandatory)][string]$Repo, [AllowEmptyCollection()][object[]]$Manifests = @(), [AllowEmptyCollection()][string[]]$KeepTags = @(), [AllowEmptyCollection()][string[]]$Children = @())
+    $all = @($Manifests | Where-Object { $_ -and "$($_.digest)" })
+    $kept = @($all | Where-Object { @(@($_.tags) | Where-Object { "$_" -in $KeepTags }).Count })
+    $keptD = @($kept | ForEach-Object { "$($_.digest)" })
+    $child = @($all | Where-Object { "$($_.digest)" -notin $keptD -and "$($_.digest)" -in $Children })
+    $childD = @($child | ForEach-Object { "$($_.digest)" })
+    $del = @($all | Where-Object { "$($_.digest)" -notin $keptD -and "$($_.digest)" -notin $childD } | ForEach-Object { "$($_.digest)" })
+    $missing = @($KeepTags | Where-Object { $t = $_; -not @($all | Where-Object { "$t" -in @($_.tags) }).Count })
+    [pscustomobject]@{ Repo = $Repo; Before = $all.Count; Kept = $kept.Count; Children = $child.Count; Delete = $del; KeptDigests = @($keptD + $childD)
+        DeleteTags = @($all | Where-Object { "$($_.digest)" -in $del } | ForEach-Object { @($_.tags) } | Where-Object { $_ } | Sort-Object -Unique)
+        Missing = $missing
+        Line = "$Repo`: $($all.Count) images, $($kept.Count) kept$(if ($child.Count) { " (+ $($child.Count) child / referrer manifest(s) of a kept image)" }), $($del.Count) to delete" }
+}
+function Get-SitPruneAfter {
+    # the read-back of one repository after the deletes (pure): -> deleted / left + the line said at once, WARNING when a kept
+    # image is missing (point 5)
+    param([Parameter(Mandatory)]$Plan, [AllowEmptyCollection()][object[]]$After = @(), [string]$Failed = '')
+    $left = @($After | Where-Object { $_ -and "$($_.digest)" })
+    $leftD = @($left | ForEach-Object { "$($_.digest)" })
+    $gone = @($Plan.KeptDigests | Where-Object { $_ -notin $leftD })
+    $deleted = [math]::Max(0, $Plan.Before - $left.Count)
+    [pscustomobject]@{ Repo = $Plan.Repo; Deleted = $deleted; Left = $left.Count; LostKept = $gone
+        Line = "$($Plan.Repo): $deleted deleted, $($left.Count) left$(if ($Failed) { " - FAILED: $Failed" })$(if ($gone) { " - WARNING: $($gone.Count) kept image(s) missing in the read-back ($($gone -join ', '))" })" }
+}
+function New-SitImagePruneReport {
+    <# the imagePrune key of the update report (IMAGE-PRUNE point 5; the wire shape Invardia reads from PIM and SI:
+       { done, deleted, atUtc, version, repos: [ { repo, before, kept, children, deleted, left, failed } ] }) (pure) #>
+    param([bool]$Done, [AllowEmptyCollection()][object[]]$Plans = @(), [AllowEmptyCollection()][object[]]$Afters = @(), [string]$Version = '', [datetime]$AtUtc = [datetime]::UtcNow, [string]$Why = '')
+    $repos = @(foreach ($p in $Plans) {
+        $a = @($Afters | Where-Object { $_.Repo -eq $p.Repo })[0]
+        [ordered]@{ repo = $p.Repo; before = $p.Before; kept = $p.Kept; children = $p.Children; deleted = $(if ($a) { $a.Deleted } else { 0 }); left = $(if ($a) { $a.Left } else { $p.Before }); failed = [bool]($a -and $a.LostKept.Count) }
+    })
+    $r = [ordered]@{ done = $Done; deleted = [int](@($repos | ForEach-Object { $_.deleted }) | Measure-Object -Sum).Sum; atUtc = $AtUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); version = $Version; repos = $repos }
+    if ($Why) { $r.why = $Why }
+    $r
+}
+function ConvertTo-SitPruneTag($Report) {
+    # the report on ONE resource tag (<= 256 characters), read by the updater (ScheduleIT.ImagePatch.ps1 ConvertFrom-SitPruneTag):
+    # d=<done 1|0>;x=<deleted>;<repo>=<before>/<kept>/<children>/<deleted>/<left>[!];...  ('!' = a kept image missing)
+    $s = "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted)"
+    foreach ($r in @($Report.repos)) { $s += ";$($r.repo)=$($r.before)/$($r.kept)/$($r.children)/$($r.deleted)/$($r.left)$(if ($r.failed) { '!' })" }
+    if ($s.Length -gt 256) { $s = "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted);more" }
+    $s
+}
+function Merge-SitKeepSet {
+    # THE keep set (pure; security review of 75e54db, M1): repository -> tags = what runs now + the intended tags + the
+    # extra images (SIT_PATCH_KEEP / SIT_SELF_IMAGE) of THIS registry; an extra that is not <registry>/<repo>:<tag> is ignored
+    param([System.Collections.IDictionary]$Running = [ordered]@{}, [System.Collections.IDictionary]$Intended = [ordered]@{}, [string[]]$Extra = @(), [Parameter(Mandatory)][string]$AcrHost)
+    $k = [ordered]@{}
+    $add = { param($r, $tg) if (-not $r -or -not $tg) { return }; if (-not $k.Contains($r)) { $k[$r] = [System.Collections.Generic.List[string]]::new() }; if ("$tg" -notin $k[$r]) { $k[$r].Add("$tg") } }
+    foreach ($src in $Running, $Intended) { foreach ($r in @($src.Keys)) { foreach ($tg in @($src[$r])) { & $add $r $tg } } }
+    foreach ($img in @($Extra | Where-Object { $_ })) { try { $i = Split-SitImage "$img"; if ($i.Registry -eq $AcrHost) { & $add $i.Repo $i.Tag } } catch { } }
+    $k
+}
+function Get-SitPurgeRuns {
+    <# The acr purge commands for the plans (pure; security review LOW-3): --untagged ONLY for repositories whose kept images
+       have no child or referrer (else acr purge --untagged deletes them); in the others only their other TAGS are deleted
+       and their untagged manifests stay (counted in KeptUntagged). -Manifests: { param($repo) manifests } ; -KeepTags: the
+       keep set. -> @{ Commands; KeptUntagged (repo -> count) } #>
+    param([object[]]$Plans = @(), [Parameter(Mandatory)][scriptblock]$Manifests, [System.Collections.IDictionary]$KeepTags = @{})
+    $plain = [System.Collections.Generic.List[string]]::new(); $tagsOnly = [System.Collections.Generic.List[string]]::new(); $kept = [ordered]@{}
+    foreach ($p in @($Plans | Where-Object { $_ -and @($_.Delete).Count })) {
+        $ms = @(& $Manifests $p.Repo)
+        $kt = @($KeepTags[$p.Repo] | Where-Object { $_ })
+        $kAll = @(@($kt) + @($ms | Where-Object { "$($_.digest)" -in $p.KeptDigests } | ForEach-Object { @($_.tags) }) | Where-Object { $_ } | Sort-Object -Unique)
+        $f = if (@($p.DeleteTags).Count) { Get-SitPurgeFilter $p.Repo @($ms | ForEach-Object { @($_.tags) } | Where-Object { $_ }) $kAll } else { $null }
+        if ([int]$p.Children -gt 0) {
+            if ($f) { $tagsOnly.Add("--filter '$f'") }
+            $u = @($ms | Where-Object { -not @($_.tags).Count -and "$($_.digest)" -in @($p.Delete) }).Count
+            if ($u) { $kept[$p.Repo] = $u }
+        } else {
+            if (-not $f) { $f = "^$([regex]::Escape($p.Repo))`$:^$" }   # untagged only: a filter on the repository, no tag
+            $plain.Add("--filter '$f'")
+        }
+    }
+    $cmds = @()
+    if ($plain.Count) { $cmds += "acr purge $($plain -join ' ') --ago 0d --untagged" }
+    if ($tagsOnly.Count) { $cmds += "acr purge $($tagsOnly -join ' ') --ago 0d" }
+    @{ Commands = $cmds; KeptUntagged = $kept }
+}
+function Step-SitPruneBeat {
+    # IMAGE-PRUNE point 4: the run says it is alive at least once a minute during the clean-up (each registry call and each
+    # poll); rate-limited, and a failing beat never stops the clean-up. -> $true when it beat
+    param([Parameter(Mandatory)][hashtable]$State, [string]$What = '', [datetime]$NowUtc = [datetime]::UtcNow, [int]$EverySeconds = 50)
+    if ($State.ContainsKey('last') -and ($NowUtc - [datetime]$State.last).TotalSeconds -lt $EverySeconds) { return $false }
+    $State.last = $NowUtc; $State.beats = 1 + [int]$State['beats']
+    try { Say "image prune: alive ($What)" } catch { }
+    $true
+}
+
+function Start-SitHardStop {
+    <# Framework JOB-RUN-LIMIT §12.24 (1.2.21 review F2 M3): this job runs WITHOUT the runner's watchdog, and its replica
+       limit is Azure's 7 days (604800 s), so a hung run would block every later security patch (maxExecutions 1) for up to
+       7 days. Its own hard stop: a .NET System.Threading.Timer whose callback is compiled C# (Add-Type) - it fires on a
+       thread-pool thread, which is a BACKGROUND thread, so it never holds open a process that ends on its own (the 1.2.21
+       gate found that a PowerShell runspace watchdog did: an `exit 0` waited for it). At -At it writes one line and ends
+       the process with Environment.Exit(-Code). Returns { Timer } - .Timer.Dispose() cancels it (used by the tests only). #>
+    param([Parameter(Mandatory)][datetime]$At, [string]$Why = 'the run outlasted its time', [int]$Code = 1)
+    if (-not ('SitHardStop' -as [type])) {
+        Add-Type -TypeDefinition @"
+public static class SitHardStop {
+    public static System.Threading.Timer Arm(long dueMs, string why, int code) {
+        return new System.Threading.Timer(_ => {
+            System.Console.Out.WriteLine("[" + System.DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss") + "] [ERROR] HARD STOP: " + why + " - the process ends now (exit " + code + ")");
+            System.Console.Out.Flush();
+            System.Environment.Exit(code);
+        }, null, dueMs, System.Threading.Timeout.Infinite);
+    }
+}
+"@
+    }
+    $ms = [long][Math]::Max(0, ($At.ToUniversalTime() - [datetime]::UtcNow).TotalMilliseconds)
+    [pscustomobject]@{ Timer = [SitHardStop]::Arm($ms, $Why, $Code) }
+}
+if ($Library) { return }
+
+# ---------------------------------------------------------------- the run
+Import-Module '/app/ScheduleIT.Common/ScheduleIT.Common.psm1' -Force
+$started = [datetime]::UtcNow
+# the run's time: 3480 s, as when the replica was killed at 3600 s. Since JOB-RUN-LIMIT the replica may run 604800 s
+# (Deploy-SitImagePatchJob.ps1), so the run ends ITSELF: the hard stop below at $budgetEnd + 60 s (3540 s, still under the
+# old 3600 s) - every step already plans within $budgetEnd; the hard stop only ends a run that hangs.
+$budgetEnd = $started.AddSeconds(3480)
+$hardStop = Start-SitHardStop -At $budgetEnd.AddSeconds(60) -Why "caj-sit-imagepatch ran past its time ($budgetEnd UTC + 60 s; JOB-RUN-LIMIT) - a hung run never blocks the next security patch"
+$mi = @{ Kind = 'MI'; ClientId = $env:AZURE_CLIENT_ID }
+$arm = 'https://management.azure.com'
+$inv = $env:SIT_INVARDIA_URL ?? 'https://invardia.com'
+$audience = $env:SIT_INVARDIA_AUDIENCE ?? 'api://a5a57537-c847-482b-8878-9a229cbca61b'
+$rgId = $env:SIT_RG_ID; $acrName = $env:SIT_ACR; $acrHost = "$acrName.azurecr.io"; $acrId = "$rgId/providers/Microsoft.ContainerRegistry/registries/$acrName"
+$jobNames = @("$env:SIT_PATCH_JOBS" -split ',' | Where-Object { $_ }); $appName = $env:SIT_PATCH_APP
+$script:AcrLog = ''; $script:WebProof = ''
+# internal = the vendor's install (Invardia's task + wake, as before); customer = a customer install (1.2.23): its updater's
+# wake carries the signed image-only release, there is no Invardia board, task or app role - every outcome is said in this
+# log and on the patched resources' sit-patch-* tags, which the updater reads, audits and reports
+$script:Mode = if ("$env:SIT_PATCH_MODE" -eq 'customer') { 'customer' } else { 'internal' }
+# images the clean-up must keep although this job may not patch them: SIT_PATCH_KEEP (what the out-of-scope jobs run,
+# e.g. caj-sit-support at a customer; written by the deploy) and the patch job's own image (SIT_SELF_IMAGE)
+$script:KeepExtra = @(@("$env:SIT_PATCH_KEEP" -split ',') + @("$env:SIT_SELF_IMAGE") | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+$script:ReadGaps = [System.Collections.Generic.List[string]]::new()   # in-scope resources that could not be read: no image is deleted then
+$script:PruneSwitch = ''   # the message's SIT_Updater_ImagePrune (customer); empty = the job's env, default on
+$script:PruneReport = $null; $script:PatchVersion = ''
+
+function Invoke-Inv([string]$Method, [string]$Path, $Body) {
+    $h = @{ Authorization = "Bearer $(Get-SitAccessToken -Resource $audience -Auth $mi)"; Accept = 'application/json' }
+    $p = @{ Method = $Method; Uri = "$inv$Path"; Headers = $h; SkipHttpErrorCheck = $true; TimeoutSec = 120 }
+    if ($null -ne $Body) { $p.Body = ($Body | ConvertTo-Json -Depth 8 -Compress); $p.ContentType = 'application/json; charset=utf-8' }
+    $r = Invoke-WebRequest @p
+    [pscustomobject]@{ Status = [int]$r.StatusCode; Body = $(try { $c = ConvertFrom-SitContent $r.Content; if ($c) { $c | ConvertFrom-Json } } catch { $null }) }
+}
+function Add-ReleaseStep([string]$TaskId, [string]$Step, $AtUtc, [string]$Detail = '') {
+    # INSERT only (role sit_imagepatch: no SELECT, no other table; owner decision c0921405). Never fails the patch: a
+    # step that cannot be written is said in the log and shows "not recorded" on the page.
+    $row = Get-SitReleaseStepRow $TaskId $Step $AtUtc $Detail
+    if ($script:Mode -eq 'customer') { Say "release step: $Step $(if ($row) { $row.a.ToString('yyyy-MM-ddTHH:mm:ssZ') }) $Detail (a customer install records it on the resources' tags; the updater audits it)"; return }
+    if (-not $row) { Say "release step '$Step' not recorded: no usable time ('$AtUtc')"; return }
+    if (-not $env:SIT_SQL) { Say "release step '$Step' not recorded: SIT_SQL is not set"; return }
+    try {
+        # ONE attempt: a slow or failing SQL never eats the patch's time (review 2026-11-29: the retries could take ~3 min)
+        Invoke-SitSql -NonQuery -Auth $mi -Retries 1 -Parameters $row -Query 'INSERT sit.security_releases (TaskId, Step, AtUtc, Detail) VALUES (@t, @s, @a, @d)' | Out-Null
+        Say "release step recorded: $Step $($row.a.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+    } catch { Say "release step '$Step' not recorded: $((("$($_.Exception.Message)") -split "`n")[0])" }
+}
+function Close-Task([string]$Id, [string]$Evidence, [switch]$Cancelled) {
+    # a customer install has no Invardia board: the outcome is this line + the resources' tags (the updater audits them)
+    if ($script:Mode -eq 'customer') { Say "OUTCOME $Id$(if ($Cancelled) { ' (not released)' }): $Evidence"; return }
+    $b = [ordered]@{ evidence = (Get-SitCheckEvidence $Evidence); holder = $script:Holder }; if ($Cancelled) { $b.cancelled = $true }
+    $r = Invoke-Inv POST "/api/tasks/$Id/close" $b
+    if ($r.Status -ge 300) { throw "close $Id -> HTTP $($r.Status)" }
+    Say "task $Id closed$(if ($Cancelled) { ' (cancelled)' }): $Evidence"
+}
+function Open-Task([string]$Title, [string]$Evidence, [string]$Dedupe) {
+    # a customer install: never silent (NO-SILENT-ACTION-1) - an ACTION line in the job's log; the rollback / failure itself
+    # is on the resources' tags, which the updater turns into an audit row and a failed run
+    if ($script:Mode -eq 'customer') { Say "ACTION REQ: $Title - $Evidence"; return }
+    $b = [ordered]@{ kind = 'other'; title = $Title.Substring(0, [math]::Min(200, $Title.Length)); source = $script:Holder; product = $script:Product
+        ownerKind = 'product'; ownerName = $script:Product; due = [datetime]::UtcNow.AddHours(4).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        evidence = (Get-SitCheckEvidence $Evidence); dedupeKey = $Dedupe.ToLowerInvariant() }
+    $r = Invoke-Inv POST '/api/tasks' $b
+    if ($r.Status -ge 300 -and $r.Status -ne 409) { throw "open task '$Title' -> HTTP $($r.Status)" }
+    Say "board task: $Title (HTTP $($r.Status))"
+}
+function Get-AcrToken([string]$Repo) {
+    if (-not (Test-SitOwnRegistryHost $acrHost $acrName)) { throw "the registry '$acrHost' is not this install's own (SIT_ACR) - no token is sent to it" }
+    $armTok = Get-SitAccessToken -Resource 'Arm' -Auth $mi; $tid = (Get-SitJwtClaims $armTok).tid
+    $rt = (Invoke-RestMethod -Method POST -Uri "https://$acrHost/oauth2/exchange" -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'access_token'; service = $acrHost; tenant = $tid; access_token = $armTok }).refresh_token
+    (Invoke-RestMethod -Method POST -Uri "https://$acrHost/oauth2/token" -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'refresh_token'; service = $acrHost; scope = "repository:${Repo}:pull"; refresh_token = $rt }).access_token
+}
+$accept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+function Get-Manifest([string]$Base, [string]$Repo, [string]$Ref, [hashtable]$Headers = @{}) {
+    # -> the reference's digest (the index for a multi-arch tag), the linux/amd64 layers and its config Env
+    $h = @{ Accept = $accept } + $Headers
+    $r = Invoke-WebRequest -Uri "$Base/v2/$Repo/manifests/$Ref" -Headers $h -TimeoutSec 60
+    $digest = "$($r.Headers['Docker-Content-Digest'])"; $m = ConvertFrom-SitContent $r.Content | ConvertFrom-Json
+    if ($m.manifests) {
+        $a = @($m.manifests | Where-Object { $_.platform.os -eq 'linux' -and $_.platform.architecture -eq 'amd64' })[0]
+        if (-not $a) { throw "$Repo`:$Ref has no linux/amd64 manifest" }
+        $m = ConvertFrom-SitContent (Invoke-WebRequest -Uri "$Base/v2/$Repo/manifests/$($a.digest)" -Headers $h -TimeoutSec 60).Content | ConvertFrom-Json
+    }
+    if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "$Repo`:$Ref answered no digest" }
+    $cfg = ConvertFrom-SitContent (Invoke-WebRequest -Uri "$Base/v2/$Repo/blobs/$($m.config.digest)" -Headers $Headers -TimeoutSec 60).Content | ConvertFrom-Json
+    # DiffIds = the UNCOMPRESSED layer ids (config rootfs.diff_ids): an ACR build re-pushes the base layers with other
+    # compressed digests, so only these compare (first live run 2026-11-27: the compressed digests never matched)
+    [pscustomobject]@{ Digest = $digest; Layers = @($m.layers.digest); DiffIds = @($cfg.rootfs.diff_ids); Env = @($cfg.config.Env) }
+}
+function Get-Executions([string]$Job) { @((Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/jobs/$Job/executions?api-version=2024-03-01" -Auth $mi).value) }
+function Get-Resource([string]$Kind, [string]$Name) { Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/$Kind/$Name`?api-version=2025-01-01" -Auth $mi }
+function Read-All {
+    $r = [ordered]@{}
+    foreach ($j in $jobNames) { $r[$j] = @{ Kind = 'jobs' } }; if ($appName) { $r[$appName] = @{ Kind = 'containerApps' } }
+    foreach ($n in @($r.Keys)) {
+        # a resource in the scope that does not exist (yet) - e.g. a package job's container job before its identity exists -
+        # is not part of the platform: nothing to patch, never a reason to stop patching the others (review A 2026-11-27)
+        $x = try { Get-Resource $r[$n].Kind $n } catch {
+            if ("$_" -match 'HTTP 404|ResourceNotFound|NotFound') { Say "$n does not exist (yet) - not patched"; $r.Remove($n); continue }
+            # a resource that exists but this identity may not read yet (a new package job before the base deploy granted it) is
+            # skipped LOUDLY: a board task, and every other image is still patched (review A 2026-11-27)
+            if ("$_" -match 'HTTP 403|AuthorizationFailed') { $script:ReadGaps.Add($n); Say "$n cannot be read by caj-sit-imagepatch - not patched (re-run Deploy-ScheduleITBase)"; try { Open-Task "scheduleit image-patch: no right on $n" "caj-sit-imagepatch cannot read $n (403), so it is not patched. Re-run deploy/Deploy-ScheduleITBase.ps1 (the rights file grants it)." "image-patch-no-right:scheduleit:$n" } catch { Say "could not open the board task: $_" }; $r.Remove($n); continue }
+            throw
+        }
+        $r[$n].Image = "$($x.properties.template.containers[0].image)"
+        $t = @{}; if ($x.tags) { foreach ($p in $x.tags.PSObject.Properties) { $t[$p.Name] = "$($p.Value)" } }; $r[$n].Tags = $t
+    }
+    $r
+}
+function Set-Image([string]$Kind, [string]$Name, [string]$Image, [hashtable]$PatchTags, [string]$Expect) {
+    # PATCH only the image of the one container (the template is sent whole with only the image changed; configuration and
+    # its secrets are not sent, so they stay) + the sit-patch-* tags, each set explicitly. Read back: Succeeded on $Image.
+    # $Expect: the image it must still run (changed meanwhile = stop, nothing written).
+    $r = Get-Resource $Kind $Name
+    if ($Expect -and "$($r.properties.template.containers[0].image)" -ne $Expect) { throw "$Name changed meanwhile (runs $($r.properties.template.containers[0].image), expected $Expect) - nothing written" }
+    $t = $r.properties.template | ConvertTo-Json -Depth 20 | ConvertFrom-Json -AsHashtable
+    if (@($t.containers).Count -ne 1) { throw "$Name has $(@($t.containers).Count) containers - expected 1" }
+    $t.containers[0].image = $Image
+    $t.Remove('revisionSuffix')   # a repeated suffix would be refused; the platform names the new revision
+    $tags = @{}; if ($r.tags) { foreach ($p in $r.tags.PSObject.Properties) { $tags[$p.Name] = "$($p.Value)" } }
+    foreach ($k in $PatchTags.Keys) { $v = "$($PatchTags[$k])"; $tags[$k] = $v.Substring(0, [math]::Min(256, $v.Length)) }
+    Invoke-SitRest -Method PATCH -Uri "$arm$rgId/providers/Microsoft.App/$Kind/$Name`?api-version=2025-01-01" -Auth $mi -Body @{ tags = $tags; properties = @{ template = $t } } | Out-Null
+    for ($i = 0; $i -lt 18; $i++) {
+        Start-Sleep 5
+        $b = Get-Resource $Kind $Name; $st = "$($b.properties.provisioningState)"
+        if ($st -eq 'Failed') { throw "$Name provisioning Failed on $Image" }
+        if ("$($b.properties.template.containers[0].image)" -eq $Image -and $st -eq 'Succeeded') {
+            # ACA-WRITE-API-1 pt 3: every scale rule that had an identity before the PATCH still reads back with it (GET at 2025-01-01)
+            $exp = @{}; foreach ($x in @(Get-SitScaleRuleIdentity $r | Where-Object { $_.Identity })) { $exp[$x.Rule] = $x.Identity }
+            $lost = @(if ($exp.Count) { Test-SitScaleRuleIdentity -Resource $b -Expected $exp })
+            if ($lost.Count) { throw "$Name runs $Image, but its scale rule did not read back with its identity: $($lost -join '; ')" }
+            Say "$Name -> $Image (read back$(if ($exp.Count) { "; scale rule identity kept: $(@($exp.Keys) -join ', ')" }))"; return
+        }
+    }
+    throw "$Name does not read back Succeeded on $Image"
+}
+function Test-NothingOld([string]$Image) {
+    # SEC-PATCH-PIPELINE-1 point 6, the same check as deploy/Deploy-SitWeb.ps1 step 6, + the active revision runs $Image.
+    # -> $null when good, else the reason. Waits up to 3 min for Single mode to retire the previous revision.
+    $path = "$rgId/providers/Microsoft.App/containerApps/$appName"
+    for ($i = 0; ; $i++) {
+        $a = Invoke-SitRest -Uri "$arm$path`?api-version=2025-01-01" -Auth $mi
+        $revs = @((Invoke-SitRest -Uri "$arm$path/revisions?api-version=2024-03-01" -Auth $mi).value)
+        $active = @($revs | Where-Object { $_.properties.active })
+        $ok = $a.properties.configuration.activeRevisionsMode -eq 'Single' -and $active.Count -eq 1 -and $active[0].properties.trafficWeight -eq 100 -and
+            $active[0].name -eq $a.properties.latestReadyRevisionName -and "$($active[0].properties.template.containers[0].image)" -eq $Image
+        if ($ok -or $i -ge 18) { break }
+        Start-Sleep 10
+    }
+    if (-not $ok) { return "mode $($a.properties.configuration.activeRevisionsMode), active $(($active | ForEach-Object { "$($_.name) $($_.properties.trafficWeight) %" }) -join ', ') - expected Single, 1 at 100 % on $Image" }
+    $fqdn = "$($a.properties.configuration.ingress.fqdn)"; $domain = $fqdn -replace "^$appName\.", ''
+    $hc = [System.Net.Http.HttpClient]::new([System.Net.Http.HttpClientHandler]@{ AllowAutoRedirect = $false }); $hc.Timeout = [timespan]::FromSeconds(15)
+    try {
+        $code = 0; for ($i = 0; $i -lt 6; $i++) { $code = try { [int]$hc.GetAsync("https://$fqdn/api/me").GetAwaiter().GetResult().StatusCode } catch { 0 }; if ($code -in 302, 401) { break }; Start-Sleep 10 }
+        if ($code -notin 302, 401) { return "the portal answers HTTP $code on /api/me (expected 302/401 from the platform)" }
+        $old = @($revs | Where-Object { -not $_.properties.active } | Sort-Object { $_.properties.createdTime } -Descending | Select-Object -First 3)
+        foreach ($o in $old) {
+            $c = try { [int]$hc.GetAsync("https://$($o.name).$domain/").GetAwaiter().GetResult().StatusCode } catch { 0 }
+            if ($c -ne 404 -and $c -ne 0) { return "old revision $($o.name) still answers (HTTP $c)" }
+        }
+        $script:WebProof = "ca-sit-web $($active[0].name) Single, 1 active at 100 %, $($old.Count) old hostnames do not answer, /api/me $code"
+        $null
+    } finally { $hc.Dispose() }
+}
+function Invoke-AcrBuild([string]$Repo, [string]$Dockerfile, [string]$Tag) {
+    # this build's OWN folder (1.2.29: no fixed temp name), removed once the source is uploaded - also on a failure
+    $ctx = Join-Path ([IO.Path]::GetTempPath()) "sitpatch-$Repo-$Tag-$([guid]::NewGuid().ToString('N').Substring(0, 8))"; $tgz = "$ctx.tar.gz"
+    try {
+        New-Item -ItemType Directory -Force $ctx | Out-Null
+        Set-Content -LiteralPath (Join-Path $ctx 'Dockerfile') -Value $Dockerfile -NoNewline -Encoding utf8NoBOM
+        & tar -czf $tgz -C $ctx Dockerfile; if ($LASTEXITCODE) { throw 'tar failed' }
+        $up = Invoke-SitRest -Method POST -Uri "$arm$acrId/listBuildSourceUploadUrl?api-version=2019-06-01-preview" -Auth $mi
+        Invoke-WebRequest -Method PUT -Uri $up.uploadUrl -InFile $tgz -Headers @{ 'x-ms-blob-type' = 'BlockBlob' } | Out-Null
+    } finally { Remove-Item -LiteralPath $ctx, $tgz -Recurse -Force -ErrorAction SilentlyContinue }
+    $run = Invoke-SitRest -Method POST -Uri "$arm$acrId/scheduleRun?api-version=2019-06-01-preview" -Auth $mi -Body @{
+        type = 'DockerBuildRequest'; sourceLocation = $up.relativePath; dockerFilePath = 'Dockerfile'; imageNames = @("${Repo}:$Tag")
+        isPushEnabled = $true; noCache = $true; platform = @{ os = 'Linux'; architecture = 'amd64' }; timeout = 600 }
+    Say "ACR build $($run.properties.runId) for ${Repo}:$Tag"
+    $run.properties.runId
+}
+function Test-SitPkgIsolationImage([string]$ImageByDigest) {
+    # cloud/runner/Test-SitIsolation.ps1 inside the image, AS ROOT, in an ACR run: true only on 'RESULT ISOLATION OK'
+    # (no '$' in the task: ACR Tasks treats it as an alias)
+    try {
+        $yaml = "version: v1.1.0`nsteps:`n  - cmd: $ImageByDigest -NoProfile -NonInteractive -File /app/runner/Test-SitIsolation.ps1`n    entryPoint: pwsh`n    disableWorkingDirectoryOverride: true`n    timeout: 600`n"
+        $r = Invoke-SitRest -Method POST -Uri "$arm$acrId/scheduleRun?api-version=2019-06-01-preview" -Auth $mi -Body @{ type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux' }; timeout = 900 }
+        $id = $r.properties.runId
+        for ($i = 0; $i -lt 90; $i++) { Start-Sleep 10; $st = (Invoke-SitRest -Uri "$arm$acrId/runs/$id`?api-version=2019-06-01-preview" -Auth $mi).properties.status; if ($st -notin 'Queued', 'Started', 'Running') { break } }
+        $l = Invoke-SitRest -Method POST -Uri "$arm$acrId/runs/$id/listLogSasUrl?api-version=2019-06-01-preview" -Auth $mi
+        $log = (Invoke-WebRequest -Uri $l.logLink -TimeoutSec 60).Content
+        $ok = $st -eq 'Succeeded' -and $log -match 'RESULT ISOLATION OK'
+        Say "isolation self-test of $ImageByDigest (ACR run $id): $(if ($ok) { 'OK' } else { "NOT OK ($st)" })"
+        $ok
+    } catch { Say "isolation self-test of $ImageByDigest could not run: $(($_.Exception.Message -split "`n")[0])"; $false }
+}function Get-OsPending([string]$Repo, [string]$Digest) {
+    # SIMULATED apt upgrade inside the running image (by digest), as an ACR run as root: the number of pending packages
+    # from Ubuntu's -security pocket. Changes nothing anywhere. -> count, or throws (never "0" on doubt)
+    # no '$' anywhere: ACR Tasks treats $name as an alias. A failed apt-get update prints SITOSERR (never a false 0).
+    $sh = "apt-get update -qq >/dev/null 2>&1 || echo SITOSERR; apt-get -s -o Debug::NoLocking=1 upgrade >/tmp/sitsim 2>/dev/null || echo SITOSERR; grep '^Inst' /tmp/sitsim | grep -c -- '-security' | sed 's/^/SITOSSEC=/'"
+    $yaml = "version: v1.1.0`nsteps:`n  - cmd: {{.Run.Registry}}/$Repo@$Digest -c `"$($sh.Replace('"', '\"'))`"`n    entryPoint: /bin/bash`n    user: root`n    timeout: 300`n"
+    $r = Invoke-SitRest -Method POST -Uri "$arm$acrId/scheduleRun?api-version=2019-06-01-preview" -Auth $mi -Body @{
+        type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux'; architecture = 'amd64' }; timeout = 600 }
+    $until = [datetime]::UtcNow.AddMinutes(5)
+    do { Start-Sleep 10; $st = "$((Invoke-SitRest -Uri "$arm$acrId/runs/$($r.properties.runId)?api-version=2019-06-01-preview" -Auth $mi).properties.status)" } while ($st -in 'Queued', 'Started', 'Running' -and [datetime]::UtcNow -lt $until)
+    $l = Invoke-SitRest -Method POST -Uri "$arm$acrId/runs/$($r.properties.runId)/listLogSasUrl?api-version=2019-06-01-preview" -Auth $mi
+    $n = Get-SitOsPending (ConvertFrom-SitContent (Invoke-WebRequest -Uri $l.logLink -TimeoutSec 30).Content)
+    if ($st -ne 'Succeeded' -or $null -eq $n) { throw "the OS check of $Repo (ACR run $($r.properties.runId)) ended $st without an answer" }
+    Say "$Repo OS check (ACR run $($r.properties.runId)): $n pending Ubuntu security update(s)"
+    $n
+}
+function Wait-AcrBuild([string]$RunId, [datetime]$Deadline) {
+    do { Start-Sleep 10; $r = Invoke-SitRest -Uri "$arm$acrId/runs/$RunId`?api-version=2019-06-01-preview" -Auth $mi } while ("$($r.properties.status)" -in 'Queued', 'Started', 'Running' -and [datetime]::UtcNow -lt $Deadline)
+    if ("$($r.properties.status)" -ne 'Succeeded') {
+        try {
+            $l = Invoke-SitRest -Method POST -Uri "$arm$acrId/runs/$RunId/listLogSasUrl?api-version=2019-06-01-preview" -Auth $mi
+            $script:AcrLog = ((ConvertFrom-SitContent (Invoke-WebRequest -Uri $l.logLink -TimeoutSec 30).Content) -split "`n" | Select-Object -Last 15) -join ' | '
+        } catch { }
+        throw "ACR build $RunId $(if ("$($r.properties.status)" -in 'Queued', 'Started', 'Running') { 'not done within the time left' } else { $r.properties.status })"
+    }
+    $o = @($r.properties.outputImages)[0]; "$($o.digest)"
+}
+function Invoke-Rollback([System.Collections.IDictionary]$Res, [string[]]$Names, [string]$TaskId, [string]$Why) {
+    # the loud board task FIRST (a kill during the rollback still leaves it), then put EVERY named resource back on its
+    # sit-patch-prev (each on its own: one failure never stops the others), re-check the portal, the outcome, close cancelled
+    $out = [System.Collections.Generic.List[string]]::new(); $summary = Get-SitPatchSummary $Res $Names
+    $script:LastWhy = $Why
+    try { Open-Task "scheduleit image-patch rolling back (task $TaskId)" "caj-sit-imagepatch is rolling back: $Why. Patch: $summary. The outcome follows in the task's close evidence and the next board task." "image-patch-rolling-back:scheduleit:$TaskId" } catch { Say "could not open the board task: $_" }
+    try {
+        foreach ($n in $Names) {
+            $prev = "$($Res[$n].Tags['sit-patch-prev'])"
+            try {
+                if (-not $prev) { throw 'no sit-patch-prev tag' }
+                $nowImg = "$((Get-Resource $Res[$n].Kind $n).properties.template.containers[0].image)"
+                # sit-patch-why: the reason, for the updater's audit row at a customer install (1.2.23; nothing silent)
+                $whyTag = @{ 'sit-patch-state' = 'rolledback'; 'sit-patch-task' = $TaskId; 'sit-patch-why' = $Why }
+                if ($nowImg -eq $prev) { Set-Image $Res[$n].Kind $n $prev $whyTag $prev; $out.Add("$n back on $prev (it never left it)"); continue }
+                Set-Image $Res[$n].Kind $n $prev $whyTag "$($Res[$n].Tags['sit-patch-new'])"
+                $out.Add("$n back on $prev")
+            } catch {
+                $m = (("$($_.Exception.Message)") -split "`n")[0]
+                # moved by someone else meanwhile (a deploy): theirs stays - never overwritten, not a failed rollback
+                if ($m -match 'changed meanwhile') { $out.Add("$n left as deployed meanwhile ($m)") } else { $out.Add("$n NOT rolled back: $m") }
+            }
+        }
+        if ($appName -in $Names) { $w = Test-NothingOld "$($Res[$appName].Tags['sit-patch-prev'])"; $out.Add("portal after the rollback: $(if ($w) { $w } else { $script:WebProof })") }
+    } finally {
+        $evidence = "caj-sit-imagepatch rolled back: $Why. Patch: $summary. Outcome: $($out -join '; '). Fix and re-send."
+        try { Open-Task "scheduleit image-patch rolled back (task $TaskId)" $evidence "image-patch-rolled-back:scheduleit:$TaskId" } catch { Say "could not open the board task: $_" }
+    }
+    if (-not @($out | Where-Object { $_ -match ' NOT rolled back' }).Count) { Start-AcrPurge (Get-SitKeepRunning $Res $Names 'sit-patch-prev') 'after the rollback'; $out.Add("registry: $($script:PurgeResult)") }   # only the restored images stay
+    if (@($out | Where-Object { $_ -match ' NOT rolled back' }).Count) {
+        # not every resource is back: leave the task claimed, so the next start retries it (the incomplete-swap path)
+        throw "rollback incomplete: $(@($out | Where-Object { $_ -match ' NOT rolled back' }) -join '; ')"
+    }
+    Add-ReleaseStep $TaskId rolledback ([datetime]::UtcNow) 'rolled back to the previous images (the reason is on the board task)'   # no error text on a Reader page
+    Close-Task $TaskId "rolled back: $Why ($summary; $($out -join '; '))" -Cancelled
+}
+function Invoke-Proof([System.Collections.IDictionary]$Res, [string[]]$Live, [string[]]$Repos, [string]$TaskId) {
+    # the whole proof in this run (the job only runs when started): the swap complete and the portal's "nothing old answers"
+    # once, then the jobs' executions every minute until green, red, or ProofMinutes after the swap (= red). -> exit code
+    $at = [datetime]::Parse($Res[$Live[0]].Tags['sit-patch-at'], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+    $gaps = Get-SitSwapGaps $Res $Live $Repos $TaskId
+    $why = @()
+    if ($gaps) { $why += "incomplete swap: $($gaps -join ', ') not on the new image" }
+    if (-not $why -and $appName -in $Live) { $w = Test-NothingOld $Res[$appName].Image; if ($w) { $why += "the portal: $w" } else { Say "portal proven: $($script:WebProof)" } }
+    $jobsIn = @($Live | Where-Object { $Res[$_].Kind -eq 'jobs' })
+    $newImg = @{}; foreach ($j in $jobsIn) { $newImg[$j] = $Res[$j].Image }
+    $proof = $null
+    while (-not $why) {
+        $ex = @{}; foreach ($j in $jobsIn) { $ex[$j] = Get-Executions $j }
+        $proof = Get-SitJobProof -Executions $ex -NewImage $newImg -Required $script:Required -PatchedUtc $at -NowUtc ([datetime]::UtcNow)
+        if ($proof.State -eq 'red') { $why += $proof.Why; break }
+        if ($proof.State -eq 'green') { break }
+        # never leave an unproven image live until the next start: with only the rollback's time left, it is red
+        if ([datetime]::UtcNow -gt $budgetEnd.AddMinutes(-12)) { $why += "no green within this run's time (the patch is $([int]([datetime]::UtcNow - $at).TotalMinutes) min old)"; break }
+        Say "proof waiting ($([int]([datetime]::UtcNow - $at).TotalMinutes) min): green so far $(@($proof.Green.Keys | ForEach-Object { "$_ $($proof.Green[$_])" }) -join ', ')"
+        Start-Sleep 60
+    }
+    if ($why) { Say "RED: $($why -join '; ')"; Invoke-Rollback $Res $Live $TaskId ($why -join '; '); return 4 }
+    $summary = Get-SitPatchSummary $Res $Live
+    $ev = "released ($summary): first green executions $(@($proof.Green.Keys | ForEach-Object { "$_ $($proof.Green[$_])" }) -join ', ')$(if ($script:WebProof) { "; $($script:WebProof)" })"
+    # mark 'released' BEFORE the close: a resource left in 'proof' after a close would read as a lost task (see the start)
+    $marked = 0
+    foreach ($n in $Live) { try { Set-Image $Res[$n].Kind $n $Res[$n].Image @{ 'sit-patch-state' = 'released' } $Res[$n].Image; $marked++ } catch { Say "marking $n released: $_ (the start treats a done task's live patch as released)" } }
+    # IMAGE-PRUNE (framework, 1.2.23): only after the swap is PROVEN and every resource holds 'released' (the release record,
+    # written before the first delete; else a later red would lack its way back) - current only, every repository we made
+    # a customer install: the release record BEFORE the first delete (IMAGE-PRUNE point 5; product review of 75e54db), again after with the totals
+    if ($marked -eq $Live.Count -and $script:Mode -eq 'customer') { Set-SitReleaseRecord $TaskId 'released' 'proven; the clean-up follows' }
+    if ($marked -eq $Live.Count) { Invoke-SitImagePrune 'after the release' $TaskId } else { $script:PurgeResult = "not cleaned: $($Live.Count - $marked) resource(s) not marked released" }
+    # merge-forward BEFORE the close (deduplicated, so a repeat is safe): a closed task is never selected again. A customer
+    # install has nothing to merge: the release it applied is already the vendor's
+    if ($script:Mode -ne 'customer') { Open-Task "scheduleit image-patch merge forward (task $TaskId)" "Merge forward into the repo: the Dockerfile digests (cloud/Dockerfile, web/Dockerfile, deploy/image-patch/Dockerfile) + VERSION + RELEASENOTES for: $summary" "image-patch-merge-forward:scheduleit:$TaskId" }
+    Add-ReleaseStep $TaskId live ([datetime]::UtcNow) "released after the green proof ($(@($Live).Count) resource(s))"
+    Close-Task $TaskId "$ev; registry: $($script:PurgeResult)"
+    0
+}
+function Get-AcrTags([string]$Repo) {
+    $h = @{ Authorization = "Bearer $(Get-AcrToken $Repo)" }; $all = @(); $u = "https://$acrHost/v2/$Repo/tags/list?n=1000"
+    while ($u) {
+        $r = Invoke-WebRequest -Uri $u -Headers $h -TimeoutSec 60
+        $all += @((ConvertFrom-SitContent $r.Content | ConvertFrom-Json).tags)
+        $u = if ("$($r.Headers['Link'])" -match '<([^>]+)>') { "https://$acrHost$($Matches[1])" } else { $null }
+    }
+    @($all | Where-Object { $_ })
+}
+function Start-AcrPurge([System.Collections.IDictionary]$Keep, [string]$When) {
+    # SEC-PATCH-PIPELINE-1 pt 8 (owner 2026-11-27 / FINAL 2026-11-16): the clean-up of the PATCHED repositories as a step of
+    # this run - after a build (the running + the new image), after a rollback (the restored image). Since 1.2.23 (security
+    # review of 75e54db, M1) it is the SAME clean-up as the image prune: the ONE keep set (Get-SitKeepSetNow: what runs now +
+    # what the out-of-scope jobs run, SIT_PATCH_KEEP, + this job's own image), children and referrers kept, the plan line
+    # before any delete, the switch. -> $script:PurgeResult
+    Invoke-SitRegistryClean -When $When -Repos @($Keep.Keys) -Intended $Keep | Out-Null
+}
+function Get-AcrScopedToken([string]$Scope) {
+    if (-not (Test-SitOwnRegistryHost $acrHost $acrName)) { throw "the registry '$acrHost' is not this install's own (SIT_ACR) - no token is sent to it" }
+    # a registry data-plane token for ONE scope (this install's own registry only; the job's AcrPull right decides what the
+    # registry grants - it never deletes through it: the deletes run as an ACR run)
+    $armTok = Get-SitAccessToken -Resource 'Arm' -Auth $mi; $tidA = (Get-SitJwtClaims $armTok).tid
+    $rt = (Invoke-RestMethod -Method POST -Uri "https://$acrHost/oauth2/exchange" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 30 -Body @{ grant_type = 'access_token'; service = $acrHost; tenant = $tidA; access_token = $armTok }).refresh_token
+    (Invoke-RestMethod -Method POST -Uri "https://$acrHost/oauth2/token" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 30 -Body @{ grant_type = 'refresh_token'; service = $acrHost; scope = $Scope; refresh_token = $rt }).access_token
+}
+function Get-AcrOurRepos([hashtable]$Beat) {
+    # every repository ScheduleIT made in THIS registry (sit-*; IMAGE-PRUNE point 3: never one we did not make). The catalog
+    # when the registry grants it, else the repositories we know
+    $known = @(@($script:Images.Keys) + 'sit-imagepatch')
+    try {
+        $h = @{ Authorization = "Bearer $(Get-AcrScopedToken 'registry:catalog:*')" }; $all = @(); $u = "https://$acrHost/v2/_catalog?n=1000"
+        while ($u) {
+            $null = Step-SitPruneBeat $Beat 'reading the repository list'
+            $r = Invoke-WebRequest -Uri $u -Headers $h -TimeoutSec 30
+            $all += @((ConvertFrom-SitContent $r.Content | ConvertFrom-Json).repositories)
+            $u = if ("$($r.Headers['Link'])" -match '<([^>]+)>') { "https://$acrHost$($Matches[1])" } else { $null }
+        }
+        @(@($all | Where-Object { "$_" -cmatch '^sit-[a-z0-9-]+$' }) + $known | Sort-Object -Unique)
+    } catch { Say "image prune: the repository list could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the known repositories only"; $known }
+}
+function Get-AcrManifestList([string]$Repo, [hashtable]$Beat) {
+    # every manifest of a repository with its tags (ACR's metadata list); a repository that does not exist = none
+    $h = @{ Authorization = "Bearer $(Get-AcrScopedToken "repository:${Repo}:pull,metadata_read")" }; $all = @(); $u = "https://$acrHost/acr/v1/$Repo/_manifests?n=1000"
+    while ($u) {
+        $null = Step-SitPruneBeat $Beat "reading $Repo"
+        $r = Invoke-WebRequest -Uri $u -Headers $h -TimeoutSec 30 -SkipHttpErrorCheck
+        if ([int]$r.StatusCode -eq 404) { return @() }
+        if ([int]$r.StatusCode -ne 200) { throw "$Repo manifests -> HTTP $([int]$r.StatusCode)" }
+        $all += @((ConvertFrom-SitContent $r.Content | ConvertFrom-Json).manifests | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ digest = "$($_.digest)"; tags = @($_.tags | Where-Object { $_ }); mediaType = "$($_.mediaType)" } })
+        $u = if ("$($r.Headers['Link'])" -match '<([^>]+)>') { "https://$acrHost$($Matches[1])" } else { $null }
+    }
+    $all
+}
+function Get-AcrKeptClosure([string]$Repo, [string[]]$Digests, [hashtable]$Beat) {
+    # what a kept image needs (IMAGE-PRUNE point 2): its index's child manifests and every REFERRER (an OCI manifest whose
+    # subject is a kept image - Defender's attestations and their signatures), transitively, at most 200 reads. A manifest
+    # that cannot be read keeps everything ($null = keep all)
+    $h = @{ Authorization = "Bearer $(Get-AcrScopedToken "repository:${Repo}:pull,metadata_read")"; Accept = $accept }
+    $seen = [System.Collections.Generic.HashSet[string]]::new(); $todo = [System.Collections.Generic.Queue[string]]::new()
+    foreach ($d in $Digests) { if ($seen.Add($d)) { $todo.Enqueue($d) } }
+    $reads = 0
+    while ($todo.Count) {
+        $d = $todo.Dequeue()
+        if (++$reads -gt 200) { Say "image prune: $Repo needs more than 200 reads for its kept images - nothing is deleted there"; return $null }
+        $null = Step-SitPruneBeat $Beat "reading what $Repo keeps"
+        try {
+            $m = ConvertFrom-SitContent (Invoke-WebRequest -Uri "https://$acrHost/v2/$Repo/manifests/$d" -Headers $h -TimeoutSec 30).Content | ConvertFrom-Json
+            foreach ($c in @($m.manifests | Where-Object { $_ })) { if ($seen.Add("$($c.digest)")) { $todo.Enqueue("$($c.digest)") } }
+            $rr = Invoke-WebRequest -Uri "https://$acrHost/v2/$Repo/referrers/$d" -Headers @{ Authorization = $h.Authorization; Accept = 'application/vnd.oci.image.index.v1+json' } -TimeoutSec 30 -SkipHttpErrorCheck
+            if ([int]$rr.StatusCode -eq 200) { foreach ($c in @((ConvertFrom-SitContent $rr.Content | ConvertFrom-Json).manifests | Where-Object { $_ })) { if ($seen.Add("$($c.digest)")) { $todo.Enqueue("$($c.digest)") } } }
+            elseif ([int]$rr.StatusCode -ne 404) { throw "referrers -> HTTP $([int]$rr.StatusCode)" }
+        } catch { Say "image prune: $Repo $d cannot be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing is deleted there"; return $null }
+    }
+    @($seen | Where-Object { $_ -notin $Digests })
+}
+function Get-SitKeepSetNow([System.Collections.IDictionary]$Intended) {
+    # THE keep set of every delete this job makes (security review of 75e54db, M1): a FRESH read of every resource in scope
+    # (what runs now) + the intended tags + $script:KeepExtra (SIT_PATCH_KEEP: what caj-sit-support runs; SIT_SELF_IMAGE).
+    # $null = a resource in scope could not be read: what it runs is unknown, so nothing may be deleted
+    $script:ReadGaps.Clear()
+    $fresh = Read-All
+    if ($script:ReadGaps.Count) { return $null }
+    Merge-SitKeepSet -Running (Get-SitKeepRunning $fresh @($fresh.Keys) '') -Intended $Intended -Extra $script:KeepExtra -AcrHost $acrHost
+}
+function Invoke-SitRegistryClean {
+    <# The ONE delete path of this job (the patch's purge and the image prune): for each repository - the plan line BEFORE
+       any delete ("<repo>: N images, K kept, D to delete"), the deletes as ACR runs (the registry's own run token; the
+       identity holds no delete right), the read-back line ("<repo>: d deleted, L left", WARNING when a kept image is
+       missing). A repository whose kept images have children or referrers gets NO --untagged (security review LOW-3: acr
+       purge --untagged would delete them); only its other TAGS go there, its untagged manifests stay and are said.
+       The switch SIT_Updater_ImagePrune off = nothing deleted. Never fails the patch. -> the report (imagePrune) #>
+    param([string]$When, [string[]]$Repos, [System.Collections.IDictionary]$Intended = [ordered]@{}, [switch]$Report)
+    $beat = @{}; $plans = @(); $afters = @(); $script:PurgeResult = ''; $rep = $null
+    try {
+        if (-not (Test-SitPruneOn $script:PruneSwitch "$env:SIT_UPDATER_IMAGEPRUNE")) {
+            Say "image prune ($When): SIT_Updater_ImagePrune is off for this install - nothing deleted"
+            $rep = New-SitImagePruneReport -Done $false -Version $script:PatchVersion -Why 'switched off'
+            $script:PurgeResult = 'image prune off (SIT_Updater_ImagePrune) - nothing deleted'; return $rep
+        }
+        $keep = Get-SitKeepSetNow $Intended
+        if ($null -eq $keep) {
+            Say "image prune ($When): $($script:ReadGaps -join ', ') could not be read - what they run is unknown, so NOTHING is deleted"
+            $rep = New-SitImagePruneReport -Done $false -Version $script:PatchVersion -Why 'a resource in scope could not be read'
+            $script:PurgeResult = 'image prune skipped: a resource in scope could not be read'; return $rep
+        }
+        foreach ($repo in $Repos) {
+            $ms = @(Get-AcrManifestList $repo $beat)
+            if (-not $ms.Count) { continue }
+            $kt = @($keep[$repo] | Where-Object { $_ })
+            $keptD = @($ms | Where-Object { @(@($_.tags) | Where-Object { "$_" -in $kt }).Count } | ForEach-Object digest)
+            $closure = Get-AcrKeptClosure $repo $keptD $beat
+            if ($null -eq $closure) { $plans += [pscustomobject]@{ Repo = $repo; Before = $ms.Count; Kept = $ms.Count; Children = 0; Delete = @(); KeptDigests = @($ms.digest); DeleteTags = @(); Missing = @(); Line = "$repo`: $($ms.Count) images, all kept (a kept image could not be read), 0 to delete" }; Say $plans[-1].Line; continue }
+            $p = Get-SitPrunePlan -Repo $repo -Manifests $ms -KeepTags $kt -Children $closure
+            if ($p.Missing.Count) { $p.Delete = @(); $p.DeleteTags = @(); $p.Line = "$repo`: $($ms.Count) images, a running tag is missing ($($p.Missing -join ', ')) - nothing deleted there" }
+            $plans += $p
+            Say $p.Line   # said BEFORE any delete, at once
+        }
+        $runs = Get-SitPurgeRuns -Plans $plans -Manifests { param($r) @(Get-AcrManifestList $r $beat) } -KeepTags $keep
+        $st = 'nothing to delete'
+        foreach ($cmd in @($runs.Commands)) {
+            $yaml = "version: v1.1.0`nsteps:`n  - cmd: $cmd`n    disableWorkingDirectoryOverride: true`n    timeout: 600`n"
+            $r = Invoke-SitRest -Method POST -Uri "$arm$acrId/scheduleRun?api-version=2019-06-01-preview" -Auth $mi -Body @{
+                type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux' }; timeout = 900 }
+            Say "image prune ($When): deleting in ACR run $($r.properties.runId)"
+            $until = [datetime]::UtcNow.AddMinutes(10)
+            do { Start-Sleep 10; $null = Step-SitPruneBeat $beat "ACR run $($r.properties.runId)"; $st = "$((Invoke-SitRest -Uri "$arm$acrId/runs/$($r.properties.runId)?api-version=2019-06-01-preview" -Auth $mi).properties.status)" } while ($st -in 'Queued', 'Started', 'Running' -and [datetime]::UtcNow -lt $until)
+            if ($st -ne 'Succeeded') { break }
+        }
+        foreach ($k in @($runs.KeptUntagged.Keys)) { Say "image prune ($When): $k keeps $($runs.KeptUntagged[$k]) untagged manifest(s) - its kept images have children or referrers, which --untagged would delete" }
+        foreach ($p in $plans) {
+            $a = Get-SitPruneAfter -Plan $p -After @(Get-AcrManifestList $p.Repo $beat) -Failed $(if ($p.Delete.Count -and $st -notin 'Succeeded', 'nothing to delete') { "the ACR run ended $st" } else { '' })
+            $afters += $a; Say $a.Line
+        }
+        $rep = New-SitImagePruneReport -Done ($st -in 'Succeeded', 'nothing to delete') -Plans $plans -Afters $afters -Version $script:PatchVersion
+        $script:PurgeResult = "image prune ($When) $st; deleted $($rep.deleted): $(@($afters | ForEach-Object { "$($_.Repo) $($_.Left) left" }) -join ', ')"
+        if (@($afters | Where-Object { $_.LostKept.Count }).Count) { throw 'a kept image is missing in the read-back' }
+        $rep
+    } catch {
+        $e = (("$($_.Exception.Message)") -split "`n")[0]; Say "image prune ($When): $e - everything not yet deleted is kept; the next patch tries again"
+        if (-not $rep) { $rep = New-SitImagePruneReport -Done $false -Plans $plans -Afters $afters -Version $script:PatchVersion -Why $e }
+        if (-not $script:PurgeResult) { $script:PurgeResult = "image prune ($When) failed: $e" }
+        try { Open-Task "scheduleit image-patch registry clean-up failed (task $tid)" "caj-sit-imagepatch: the registry clean-up ($When) did not finish: $e. Old images stay until the next patch (Defender noise)." "image-patch-purge-failed:scheduleit:$tid" } catch { Say "could not open the board task: $_" }
+        $rep
+    }
+}
+function Invoke-SitImagePrune([string]$When, [string]$For = '') {
+    <# IMAGE-PRUNE (framework contract, owner FINAL 2026-11-16 "current only"), a STEP of this run after the release is proven
+       and recorded on the resources' tags (point 1 + 5: the release record before the first delete): every repository
+       ScheduleIT made in this install's OWN registry, through Invoke-SitRegistryClean (the one keep set, the lines, the
+       heartbeat, the read-back, never fails the patch). The totals: $script:PruneReport (imagePrune). #>
+    $script:PruneReport = Invoke-SitRegistryClean -When $When -Repos @(Get-AcrOurRepos @{})
+    $script:PruneFor = $For   # the release these totals belong to (product review round 2, F1)
+}
+function Receive-Wake {
+    # take every waiting wake off the queue BEFORE any work (a wake left there would start the job again and again); the
+    # body is a doorbell only and never read - the work comes from the task API. Up to 10 rounds of 32.
+    if (-not $env:SIT_WAKE_ACCOUNT -or -not $env:SIT_WAKE_QUEUE) { Say 'wake: no queue configured (started by hand)'; return }
+    $q = "https://$($env:SIT_WAKE_ACCOUNT).queue.core.windows.net/$($env:SIT_WAKE_QUEUE)"
+    try {
+        $h = @{ Authorization = "Bearer $(Get-SitAccessToken -Resource 'Storage' -Auth $mi)"; 'x-ms-version' = '2023-11-03' }
+        $taken = 0
+        for ($i = 0; $i -lt 10; $i++) {
+            $r = Invoke-WebRequest -Uri "$q/messages?numofmessages=32&visibilitytimeout=60" -Headers $h -SkipHttpErrorCheck -TimeoutSec 30
+            if ([int]$r.StatusCode -ne 200) { throw "get messages -> HTTP $([int]$r.StatusCode)" }
+            $ms = @(Get-SitQueueMessages (ConvertFrom-SitContent $r.Content))
+            if (-not $ms) { break }
+            foreach ($m in $ms) {
+                $d = Invoke-WebRequest -Method DELETE -Uri (Get-SitWakeDeleteUri $q $m.MessageId $m.PopReceipt) -Headers $h -SkipHttpErrorCheck -TimeoutSec 30
+                if ([int]$d.StatusCode -notin 204, 404) { throw "delete message -> HTTP $([int]$d.StatusCode)" }
+                $taken++
+            }
+        }
+        Say "wake: $taken message(s) taken off $($env:SIT_WAKE_QUEUE)"
+    } catch {
+        # never fatal for the patch step itself; Invardia's hold stops further wakes for the task, the board task says why
+        $e = (("$($_.Exception.Message)") -split "`n")[0]; Say "WAKE NOT TAKEN: $e"
+        try { Open-Task 'scheduleit image-patch job cannot take its wake' "caj-sit-imagepatch could not take its wake off $($env:SIT_WAKE_QUEUE): $e. The Event trigger keeps starting it while the wake waits; Invardia holds further wakes." "image-patch-wake-failed:scheduleit:$([datetime]::UtcNow.ToString('yyyyMMdd'))" } catch { Say "could not open the board task: $_" }
+    }
+}
+function Get-SitPatchPlanLive {
+    # what moved: each image's running base vs the target base - Microsoft's newest for its tag (internal: Invardia's
+    # task), or exactly the base the signed release names (customer: -ReleaseBases repo -> digest). -> the plan (one per image)
+    param([System.Collections.IDictionary]$Res, [datetime]$Now, [System.Collections.IDictionary]$ReleaseBases)
+    $res = $Res; $now = $Now
+    $plan = @()
+    foreach ($repo in $script:Images.Keys) {
+        $users = @($res.Keys | Where-Object { (Split-SitImage $res[$_].Image).Repo -eq $repo })
+        if (-not $users) { continue }
+        $imgs = @($users | ForEach-Object { $res[$_].Image } | Select-Object -Unique)
+        if ($imgs.Count -ne 1) { throw "$repo runs $($imgs.Count) different images ($($imgs -join ', ')) - a session must align them first" }
+        $cur = Split-SitImage $imgs[0]
+        if ($cur.Registry -ne $acrHost) { throw "$repo runs from $($cur.Registry), not $acrHost - refused" }
+        $d = $script:Images[$repo]
+        # the target base: Microsoft's newest for the tag (internal), or EXACTLY the digest the signed release names (customer)
+        $mcrRef = if ($ReleaseBases) { if (-not $ReleaseBases.Contains($repo)) { throw "the release names no base for $repo" }; "$($ReleaseBases[$repo])" } else { $d.tag }
+        $mcr = Get-Manifest 'https://mcr.microsoft.com' $d.base $mcrRef
+        $run = Get-Manifest "https://$acrHost" $repo $cur.Tag @{ Authorization = "Bearer $(Get-AcrToken $repo)" }
+        if (-not $mcr.DiffIds.Count -or -not $run.DiffIds.Count) { throw "$repo`: no rootfs.diff_ids in an image config - cannot tell whether the base moved" }
+        $baseCurrent = Test-SitBaseCurrent $mcr.DiffIds $run.DiffIds
+        # the base did not move: on an image with a package manager, a simulated apt upgrade says whether Ubuntu security
+        # updates are pending (Invardia 2026-11-27) - that alone is a reason to rebuild
+        $os = if ($baseCurrent -and $d.os) { Get-OsPending $repo $run.Digest } else { $null }
+        $reason = Get-SitPatchReason $baseCurrent $os
+        if (-not $reason) { Say "$repo`:$($cur.Tag) already on $($d.base):$($d.tag)@$($mcr.Digest)$(if ($d.os) { ', no pending Ubuntu security update' })"; continue }
+        if ($reason -eq 'base moved') {
+            $vNew = Get-SitDotnetVersion $mcr.Env; $vRun = Get-SitDotnetVersion $run.Env
+            if ($vNew -and $vRun -and $vNew -lt $vRun) { Say "$repo`: MCR $($d.base):$($d.tag) has .NET $vNew, older than the running $vRun - never moved back"; continue }
+        }
+        Say "$repo`: $reason$(if ($null -ne $os) { " ($os pending)" })"
+        $plan += [pscustomobject]@{ Repo = $repo; Users = $users; Current = $imgs[0]; CurrentDigest = $run.Digest; Base = "$($d.base):$($d.tag)@$($mcr.Digest)"; BaseDigest = $mcr.Digest; Tag = (New-SitPatchTag $cur.Tag $now)
+            Reason = "$reason$(if ($null -ne $os) { " ($os pending)" })" }
+    }
+    @($plan)
+}
+function Invoke-SitBuildSwapProve {
+    # build every moved image, swap (PATCH of the image only, each resource re-read first), prove; red = every resource
+    # back. -> the exit code (0 released / nothing left, 4 rolled back or stopped)
+    param([object[]]$Plan, [System.Collections.IDictionary]$Res, [string]$Tid)
+    $plan = @($Plan); $res = $Res; $tid = $Tid
+    # build every moved image at once (only now: a base really moved); the swap starts only with the whole proof's time left
+    # a red after the full proof window still leaves 15 min for the rollback
+    $swapBy = $budgetEnd.AddMinutes( - ($script:ProofMinutes + 15))
+    if ([datetime]::UtcNow -gt $started.AddMinutes(9)) { throw 'the run reached the build too late to build, swap and prove within its time' }
+    foreach ($p in $plan) { $p | Add-Member RunId (Invoke-AcrBuild $p.Repo (New-SitPatchDockerfile $p.Repo "$acrHost/$($p.Repo)@$($p.CurrentDigest)" $p.BaseDigest) $p.Tag) }
+    # each repository is cleaned right after ITS build succeeded (a failed other build does not keep its old tags)
+    foreach ($p in $plan) { $p | Add-Member NewDigest (Wait-AcrBuild $p.RunId $swapBy); Say "built $($p.Repo):$($p.Tag) $($p.NewDigest) on $($p.Base)"; Start-AcrPurge ([ordered]@{ $p.Repo = @((Split-SitImage $p.Current).Tag, $p.Tag) }) 'after the build' }
+    # sit-pkgrun (script packages, starts as root): the NEW image proves its isolation before any job moves to it (review A
+    # 2026-11-27); a failed proof drops it from this patch (its jobs stay on the proven image) and opens a task
+    foreach ($p in @($plan | Where-Object Repo -eq 'sit-pkgrun')) {
+        $ok = Test-SitPkgIsolationImage "$acrHost/sit-pkgrun@$($p.NewDigest)"
+        if (-not $ok) { $plan = @($plan | Where-Object { $_ -ne $p }); try { Open-Task "scheduleit image-patch: sit-pkgrun isolation self-test failed (task $tid)" "The rebuilt sit-pkgrun $($p.NewDigest) did not pass cloud/runner/Test-SitIsolation.ps1; its package jobs stay on the proven image. A session checks the image." "image-patch-pkgrun-isolation:scheduleit:$tid" } catch { Say "could not open the board task: $_" } }
+    }
+    if (-not $plan) { Say 'nothing left to swap'; return 0 }
+    if ([datetime]::UtcNow -gt $swapBy) { throw 'the builds took too long to swap and prove within this run' }
+    # recorded only for a build that goes on to the swap (a build past its deadline is rebuilt next run)
+    Add-ReleaseStep $tid built ([datetime]::UtcNow) "$(@($plan).Count) image(s) built"
+    $at = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); $repos = ($plan.Repo -join ',')
+    $touched = [System.Collections.Generic.List[string]]::new()
+    try {
+        foreach ($p in $plan) {
+            $newImage = "$acrHost/$($p.Repo):$($p.Tag)"
+            $tags = [ordered]@{ 'sit-patch-task' = $tid; 'sit-patch-state' = 'proof'; 'sit-patch-repos' = $repos; 'sit-patch-at' = $at
+                'sit-patch-prev' = $p.Current; 'sit-patch-new' = $newImage; 'sit-patch-olddigest' = $p.CurrentDigest; 'sit-patch-newdigest' = $p.NewDigest
+                'sit-patch-base' = $p.Base; 'sit-patch-commit' = (Get-SitPayloadCommit (Split-SitImage $p.Current).Tag); 'sit-patch-reason' = $p.Reason }
+            foreach ($n in $p.Users) {
+                $touched.Add($n)   # before the PATCH: a PATCH that lands but fails its read-back is rolled back too
+                Set-Image $res[$n].Kind $n $newImage $tags $p.Current
+                $res[$n].Image = $newImage; $res[$n].Tags = @{} + $res[$n].Tags; foreach ($k in $tags.Keys) { $res[$n].Tags[$k] = $tags[$k] }
+            }
+        }
+    } catch {
+        $e = (("$($_.Exception.Message)") -split "`n")[0]
+        # the rollback target is THIS patch's previous image (kept by the purge), never a tag left from an earlier patch
+        foreach ($n in $touched) {
+            $pp = @($plan | Where-Object { $n -in $_.Users })[0]
+            $res[$n].Tags = @{} + $res[$n].Tags
+            $res[$n].Tags['sit-patch-prev'] = $pp.Current; $res[$n].Tags['sit-patch-task'] = $tid; $res[$n].Tags['sit-patch-new'] = "$acrHost/$($pp.Repo):$($pp.Tag)"
+            $res[$n].Tags['sit-patch-olddigest'] = $pp.CurrentDigest; $res[$n].Tags['sit-patch-newdigest'] = $pp.NewDigest; $res[$n].Tags['sit-patch-base'] = $pp.Base
+            $res[$n].Tags['sit-patch-commit'] = (Get-SitPayloadCommit (Split-SitImage $pp.Current).Tag); $res[$n].Tags['sit-patch-reason'] = $pp.Reason
+        }
+        if ($e -match 'changed meanwhile') {
+            # nothing was written to that one (a deploy or another run moved it): never roll it back over the other's image
+            $touched.RemoveAt($touched.Count - 1)
+            if (-not $touched.Count) { Say "STOP: $e"; Open-Task "scheduleit image-patch stopped (task $tid)" "caj-sit-imagepatch stopped before the swap, nothing changed: $e" "image-patch-stopped:scheduleit:$tid"; return 4 }
+        }
+        Say "RED (swap): $e"; Invoke-Rollback $res @($touched) $tid "the swap failed: $e"; return 4
+    }
+    Say "swapped $($touched -join ', '); proving it in this run"
+    return (Invoke-Proof $res @($touched) @($plan.Repo) $tid)
+}
+
+# ---------------------------------------------------------------- a CUSTOMER install (1.2.23, Invardia ruling 2026-12-05)
+function Receive-SitCustomerWake {
+    <# Takes EVERY message off the install's own queue (sit-imagepatch) before anything else, and keeps only the ones whose
+       signed release verifies (Test-SitPatchWake: Invardia's signature with the PINNED key, a four-part version). A message
+       that does not verify is REFUSED and said - it never drives anything. -> the verified wakes #>
+    if (-not $env:SIT_WAKE_ACCOUNT -or -not $env:SIT_WAKE_QUEUE) { Say 'wake: no queue configured - a customer install acts only on its updater''s signed wake'; return @() }
+    $q = "https://$($env:SIT_WAKE_ACCOUNT).queue.core.windows.net/$($env:SIT_WAKE_QUEUE)"
+    $ok = [System.Collections.Generic.List[object]]::new(); $taken = 0; $refused = 0
+    $h = @{ Authorization = "Bearer $(Get-SitAccessToken -Resource 'Storage' -Auth $mi)"; 'x-ms-version' = '2023-11-03' }
+    for ($i = 0; $i -lt 10; $i++) {
+        $r = Invoke-WebRequest -Uri "$q/messages?numofmessages=32&visibilitytimeout=60" -Headers $h -SkipHttpErrorCheck -TimeoutSec 30
+        if ([int]$r.StatusCode -ne 200) { throw "get messages -> HTTP $([int]$r.StatusCode)" }
+        $xml = (ConvertFrom-SitContent $r.Content).TrimStart([char]0xFEFF).Trim()
+        if (-not $xml) { break }
+        $msgs = @(([xml]$xml).QueueMessagesList.QueueMessage | Where-Object { $_ })
+        if (-not $msgs) { break }
+        foreach ($m in $msgs) {
+            try { $ok.Add((Test-SitPatchWake -Body "$($m.MessageText)" -AllowedHost ([uri]$inv).Host -Verify { param($a, $b, $c) Test-SitSignedManifest -ManifestB64 $a -Signature $b -KeyId $c })) }
+            catch { $refused++; Say "REFUSED a wake message: $((("$($_.Exception.Message)") -split "`n")[0]) - only a release with Invardia's signature drives this job" }
+            $d = Invoke-WebRequest -Method DELETE -Uri (Get-SitWakeDeleteUri $q "$($m.MessageId)" "$($m.PopReceipt)") -Headers $h -SkipHttpErrorCheck -TimeoutSec 30
+            if ([int]$d.StatusCode -notin 204, 404) { throw "delete message -> HTTP $([int]$d.StatusCode)" }
+            $taken++
+        }
+    }
+    Say "wake: $taken message(s) taken off $($env:SIT_WAKE_QUEUE), $($ok.Count) verified, $refused refused"
+    @($ok)
+}
+function Get-SitReleaseFiles([string]$ArchivePath, [string]$Version, [string]$WorkDir) {
+    # the VERIFIED archive (its SHA-256 is the signed one) -> image-only.json + the three Dockerfiles from its cloud part
+    $x = Join-Path $WorkDir 'a'; Expand-Archive -LiteralPath $ArchivePath -DestinationPath $x -Force
+    $io = Join-Path $x 'image-only.json'
+    if (-not (Test-Path -LiteralPath $io -PathType Leaf)) { throw "the signed release $Version carries no image-only.json - it is not an image-only release" }
+    $doc = Get-Content -LiteralPath $io -Raw | ConvertFrom-Json
+    $cz = Join-Path $x "cloud-$Version.zip"
+    if (-not (Test-Path -LiteralPath $cz -PathType Leaf)) { throw "the signed release has no cloud-$Version.zip" }
+    $c = Join-Path $WorkDir 'c'; Expand-Archive -LiteralPath $cz -DestinationPath $c -Force
+    $texts = [ordered]@{}
+    foreach ($p in $script:ImageDockerfiles.Values) { $f = Join-Path $c "repo/$p"; if (Test-Path -LiteralPath $f -PathType Leaf) { $texts[$p] = Get-Content -LiteralPath $f -Raw } }
+    [pscustomobject]@{ Doc = $doc; Dockerfiles = $texts }
+}
+function Invoke-SitCustomerPatch {
+    <# One run at a customer install: the signed release FIRST (nothing is read or changed before it verifies), then the
+       same rebuild / swap / proof / rollback as the vendor's install, on EXACTLY the bases the release names, then the
+       image prune. The outcome is on the resources' tags (sit-patch-task = rel-<version>, sit-patch-state, sit-patch-why,
+       sit-patch-prune on caj-sit-updater), which the updater audits and reports. -> exit code #>
+    $w = Select-SitPatchWake @(Receive-SitCustomerWake)
+    if (-not $w) { Say 'no verified image-only release in the wake: nothing to do'; return 0 }
+    Say "image-only release $($w.Version) (sequence $($w.Sequence), ring $($w.Ring)): Invardia's signature verified with the pinned key"
+    # the replay rule (UPDATE-1.2; security review of 75e54db, LOW-1): a fresh wake, and never a release at or below the
+    # last one this install applied (its release record on caj-sit-updater); the same release done before = its record again
+    if (-not (Test-SitWakeFresh $w.At)) { Say "REFUSED: the wake for $($w.Version) is not fresh (sent $($w.At)) - the updater sends a new one at its next run"; return 0 }
+    $lt = Get-SitLastRelease
+    $rv = Get-SitReplayVerdict -LastVersion $lt.Version -LastSequence $lt.Sequence -LastState $lt.State -LastTaskId $lt.TaskId -Wake $w
+    $script:tid = $w.TaskId; $tid = $w.TaskId; $script:PruneSwitch = $w.Prune; $script:PatchVersion = $w.Version; $script:PatchSequence = $w.Sequence
+    if ($rv.Done) { Say "$($w.Version): $($rv.Why) - its release record is written again"; Set-SitReleaseRecord $tid $lt.State "$($lt.Why)" -KeepPrune; return 0 }
+    if (-not $rv.Go) { Say "REFUSED: $($rv.Why)"; return 0 }
+    Set-SitReleaseRecord $tid 'running' "applying $($w.Version) ($($rv.Why))"   # the updater spends no wake while this runs
+    $work = Join-Path ([IO.Path]::GetTempPath()) "sitpatch-$tid-$([guid]::NewGuid().ToString('N').Substring(0, 8))"; New-Item -ItemType Directory -Force $work | Out-Null   # this run's own (1.2.29)
+    try {
+        # the archive by the release's own download link, accepted only when its bytes are the signed ones (SHA-256, size)
+        $url = if ($w.DownloadUrl.StartsWith('/')) { "$inv$($w.DownloadUrl)" } else { $w.DownloadUrl }
+        $a = Join-Path $work "scheduleit-$($w.Version).zip"
+        # at most the signed size (or 200 MB, Invardia's archive limit), from Invardia's host only (security review LOW-2)
+        $cap = if ($w.Manifest.PSObject.Properties['size'] -and [long]$w.Manifest.size -gt 0) { [long]$w.Manifest.size } else { 200MB }
+        $code = Save-SitCappedDownload -Uri $url -OutFile $a -MaxBytes $cap
+        if ($code -ne 200) { Say "the release's download link answered HTTP $code (a link lives 15 min) - nothing done; the updater sends a fresh one at its next run"; Set-SitReleaseRecord $tid 'failed' "the download link answered HTTP $code"; return 0 }
+        Assert-SitArchive -Path $a -Manifest $w.Manifest
+        $rf = Get-SitReleaseFiles $a $w.Version $work
+        $from = Test-SitImageOnlyDoc -Doc $rf.Doc -Version $w.Version
+        $bases = Get-SitReleaseBaseDigests $rf.Dockerfiles
+        Say "release $($w.Version) patches $from; its bases: $(@($bases.Keys | ForEach-Object { "$_ $($bases[$_].Substring(0, 19))" }) -join ', ')"
+    } finally { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
+    $res = Read-All
+    $state = Get-SitPatchState $res
+    if ($state.Tasks.Count -gt 1) { throw "resources are in proof for $($state.Tasks.Count) releases ($($state.Tasks -join ', ')) - support must sort it out" }
+    # a live patch (a run that was killed or timed out) is proven first, whichever release it was
+    if ($state.Live) { $lv = "$($state.Tasks[0])"; $code = Invoke-Proof $res $state.Live $state.Repos $lv; Set-SitReleaseRecord $lv $(if ($code -eq 0) { 'released' } else { 'rolledback' }) $script:LastWhy; return $code }
+    # done before, but the record was lost (product review of 75e54db): written again, never a silent return
+    if ($state.Done.Contains($tid)) { Say "$($w.Version) is already $($state.Done[$tid]) on this install - its release record is written again"; Set-SitReleaseRecord $tid $state.Done[$tid] "already $($state.Done[$tid]) (the resources' tags)" -KeepPrune; return 0 }
+    Add-ReleaseStep $tid started ([datetime]::UtcNow) "the signed image-only release $($w.Version) verified"
+    $plan = @(Get-SitPatchPlanLive $res ([datetime]::UtcNow) $bases)
+    if (-not $plan) {
+        # nothing to rebuild: every image is on the release's bases already. Recorded (the release record), then the clean-up
+        # (the install is healthy on this release)
+        Set-SitReleaseRecord $tid 'released' "nothing to rebuild: every image is already on the bases of $($w.Version)"
+        Invoke-SitImagePrune 'after the release (nothing rebuilt)' $tid
+        Set-SitReleaseRecord $tid 'released' "nothing to rebuild: every image is already on the bases of $($w.Version)"
+        Close-Task $tid "nothing to rebuild: every running image is already on the bases $($w.Version) names; $($script:PurgeResult)"
+        return 0
+    }
+    $code = Invoke-SitBuildSwapProve $plan $res $tid
+    Set-SitReleaseRecord $tid $(if ($code -eq 0) { 'released' } else { 'rolledback' }) $(if ($code -eq 0) { "rebuilt $(@($plan.Repo) -join ', ') on the bases of $($w.Version), proven" } else { $script:LastWhy })
+    $code
+}
+function Set-SitReleaseRecord([string]$TaskId, [string]$State, [string]$Why, [switch]$KeepPrune) {
+    <# A CUSTOMER install's release record (IMAGE-PRUNE point 5: written before the first delete; NO-SILENT-ACTION-1): the
+       outcome of an image-only release on caj-sit-updater's tags, which the updater reads (its OWN job), audits once and
+       reports: sit-patch-release = <rel-id>;<released|rolledback|failed>, sit-patch-release-why, sit-patch-prune (the
+       imagePrune totals), sit-patch-release-version / -seq (the replay rule). A record that cannot be written is said AND
+       fails the run (product review of 75e54db): the updater would otherwise wake for a release that is done. #>
+    if ('caj-sit-updater' -notin $jobNames) { throw "the release record cannot be written: caj-sit-updater is not in this job's scope" }
+    try {
+        $u = Get-Resource 'jobs' 'caj-sit-updater'; $img = "$($u.properties.template.containers[0].image)"
+        $t = @{ 'sit-patch-release' = "$TaskId;$State"; 'sit-patch-release-why' = $(if ($Why) { $Why } else { '-' }); 'sit-patch-release-at' = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+            # the version / sequence of THE RECORDED release, never the current wake's (product review round 2, F2): a left-over
+            # release proven in this run is recorded with its own version and no sequence
+            'sit-patch-release-version' = (ConvertFrom-SitPatchTaskId $TaskId); 'sit-patch-release-seq' = $(if ($TaskId -eq $script:tid) { "$($script:PatchSequence)" } else { '' })
+            'sit-patch-prune' = (Resolve-SitReleasePruneTag $TaskId $(if ($script:PruneReport -and $script:PruneFor -eq $TaskId) { $script:PruneReport } else { $null }) -Existing $(if ($u.tags -and $u.tags.PSObject.Properties['sit-patch-prune']) { "$($u.tags.'sit-patch-prune')" } else { '' }) -Keep:$KeepPrune) }
+        Set-Image 'jobs' 'caj-sit-updater' $img $t $img
+    } catch { $e = (("$($_.Exception.Message)") -split "`n")[0]; Say "the release record could NOT be written on caj-sit-updater: $e"; throw "the release record could not be written: $e" }
+}
+function Get-SitLastRelease {
+    # the release this install's image patch last recorded (caj-sit-updater's tags): { Version; Sequence; State; Why }
+    $x = Get-Resource 'jobs' 'caj-sit-updater'; $g = { param($k) if ($x.tags -and $x.tags.PSObject.Properties[$k]) { "$($x.tags.$k)" } else { '' } }
+    $st = ''; $ti = ''; if ((& $g 'sit-patch-release') -match '^(rel-[0-9-]{7,40});(running|released|rolledback|failed)$') { $ti = $Matches[1]; $st = $Matches[2] }
+    $sq = 0L; [void][long]::TryParse((& $g 'sit-patch-release-seq'), [ref]$sq)
+    [pscustomobject]@{ TaskId = $ti; Version = (& $g 'sit-patch-release-version'); Sequence = $sq; State = $st; Why = (& $g 'sit-patch-release-why') }
+}
+function Save-SitCappedDownload([string]$Uri, [string]$OutFile, [long]$MaxBytes) {
+    # the archive, streamed to disk and stopped beyond -MaxBytes (security review of 75e54db, LOW-2) -> the HTTP status
+    $hc = [System.Net.Http.HttpClient]::new(); $hc.Timeout = [timespan]::FromSeconds(300)
+    try {
+        $r = $hc.GetAsync($Uri, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        if ([int]$r.StatusCode -ne 200) { return [int]$r.StatusCode }
+        if ($r.Content.Headers.ContentLength -and [long]$r.Content.Headers.ContentLength -gt $MaxBytes) { throw "the archive is $($r.Content.Headers.ContentLength) bytes, more than the $MaxBytes allowed" }
+        $in = $r.Content.ReadAsStreamAsync().GetAwaiter().GetResult(); $out = [IO.File]::Create($OutFile)
+        try { $buf = [byte[]]::new(81920); $n = 0L; while (($k = $in.Read($buf, 0, $buf.Length)) -gt 0) { $n += $k; if ($n -gt $MaxBytes) { throw "the archive is larger than the $MaxBytes bytes allowed - stopped" }; $out.Write($buf, 0, $k) } }
+        finally { $out.Dispose(); $in.Dispose() }
+        200
+    } finally { $hc.Dispose() }
+}
+
+if ($script:Mode -eq 'customer') {
+    try { exit (Invoke-SitCustomerPatch) }
+    catch {
+        # loud: the line, and the release record 'failed' with the reason (the updater audits it, fails its run once and stops
+        # waking for this release) - never silent
+        $e = (("$($_.Exception.Message)") -split "`n")[0]
+        Say "FAILED: $e$(if ($script:AcrLog) { ". ACR log: $($script:AcrLog)" })"
+        if ($script:tid) { try { Set-SitReleaseRecord $script:tid 'failed' $e } catch { Say "$($_.Exception.Message)" } }
+        exit 1
+    }
+}
+Receive-Wake
+$task = $null
+try {
+    # 1 + 2. the state on the resources, then the task
+    $res = Read-All
+    $state = Get-SitPatchState $res
+    if ($state.Tasks.Count -gt 1) { throw "resources are in proof for $($state.Tasks.Count) tasks ($($state.Tasks -join ', ')) - a session must sort it out" }
+    if ($state.Stale) { Say "WARNING: $($state.Stale -join ', ') say 'proof' but no longer run sit-patch-new (changed by a deploy?) - ignored" }
+    $tok = Get-SitAccessToken -Resource $audience -Auth $mi
+    $held = "$((Get-SitJwtClaims $tok).oid)/$($script:Holder)"
+    $tb = Invoke-Inv GET '/api/tasks?status=all&kind=image-patch'
+    if ($tb.Status -ne 200) { throw "tasks -> HTTP $($tb.Status)" }
+    $liveTask = if ($state.Tasks) { "$($state.Tasks[0])" } else { '' }
+    $task = Select-SitPatchTask @($tb.Body.tasks) $held $liveTask
+    if ($liveTask -and -not $task) {
+        $lt = @($tb.Body.tasks | Where-Object { "$($_.taskId)" -eq $liveTask }) | Select-Object -First 1
+        if ($lt -and "$($lt.status)" -eq 'done' -and -not $lt.cancelled -and "$($lt.evidence)" -match '^released') {
+            # closed as released, but marking a resource 'released' did not go through: it IS released, never rolled back
+            foreach ($n in $state.Live) { try { Set-Image $res[$n].Kind $n $res[$n].Image @{ 'sit-patch-state' = 'released' } $res[$n].Image } catch { Say "marking $n released: $_" } }
+            Say "task $liveTask was closed done: its patch is marked released"; exit 0
+        }
+        # the live patch's task is gone / cancelled / someone else's: never leave its images unproven
+        Say "the live patch's task $liveTask is no longer this job's ($(if ($lt) { $lt.status } else { 'not on the board' })) - rolling back"
+        try { Invoke-Rollback $res $state.Live $liveTask "its task $liveTask is no longer open for caj-sit-imagepatch" } catch { Say "close after the rollback: $_" }
+        exit 4
+    }
+    if (-not $task) { Say 'no open image-patch task: nothing to do'; exit 0 }
+    $tid = "$($task.taskId)"
+    Say "image-patch task $tid ($($task.status), due $($task.dueAt)): $($task.title)"
+    if ($state.Done.Contains($tid) -and $tid -notin $state.Tasks) {   # a resource still live for it = not finished (an incomplete rollback): prove / roll back below
+        # finished before, but the close did not go through: only close again, never re-plan
+        $how = $state.Done[$tid]
+        $names = @($res.Keys | Where-Object { $res[$_].Tags['sit-patch-task'] -eq $tid }); $summary = Get-SitPatchSummary $res $names
+        Close-Task $tid "$(if ($how -eq 'released') { 'released' } else { 'rolled back' }) earlier by caj-sit-imagepatch ($summary; resource tags sit-patch-state=$how); this run only closes it" -Cancelled:($how -eq 'rolledback')
+        if ($how -eq 'released') { Open-Task "scheduleit image-patch merge forward (task $tid)" "Merge forward into the repo: the Dockerfile digests (cloud/Dockerfile, web/Dockerfile, deploy/image-patch/Dockerfile) + VERSION + RELEASENOTES for: $summary" "image-patch-merge-forward:scheduleit:$tid" }
+        exit 0
+    }
+    if ("$($task.status)" -eq 'open') {
+        $c = Invoke-Inv POST "/api/tasks/$tid/claim" @{ holder = $script:Holder }
+        if ($c.Status -eq 409) { Say "claimed by $($c.Body.claimedBy) meanwhile: nothing to do"; exit 0 }
+        if ($c.Status -ge 300) { throw "claim -> HTTP $($c.Status)" }
+        Say "claimed as $($script:Holder)"
+        # the overview's first two steps, once (only the run that claims the task records them)
+        Add-ReleaseStep $tid detected $task.createdAt 'Invardia opened the image-patch task'
+        Add-ReleaseStep $tid started ([datetime]::UtcNow) 'caj-sit-imagepatch claimed the task'
+    }
+    $now = [datetime]::UtcNow
+
+    # 3. a live patch (a run that was killed or timed out): prove it now
+    if ($state.Live) { exit (Invoke-Proof $res $state.Live $state.Repos $tid) }
+
+    # 4. what moved
+    $plan = @(Get-SitPatchPlanLive $res $now $null)
+    if (-not $plan) {
+        $age = ($now - ([datetime]"$($task.createdAt ?? $task.dueAt)").ToUniversalTime()).TotalMinutes
+        if ($age -lt 60) { Say "nothing moved yet ($([int]$age) min after the task) - MCR may lag; next run"; exit 0 }
+        Add-ReleaseStep $tid nothing ([datetime]::UtcNow) 'every running image is already on the newest base, no Ubuntu security update pending'
+        Close-Task $tid "nothing to release: every running image is already on Microsoft's newest base ($(@($script:Images.Keys | ForEach-Object { "$_ $($script:Images[$_].base):$($script:Images[$_].tag)" }) -join ', ')) and no Ubuntu security update is pending"
+        exit 0
+    }
+    # a failing build is not retried on every 15-min wake: after the task's first hour one build per 2 h (cost)
+    $taskAge = ($now - ([datetime]"$($task.createdAt ?? $task.dueAt)").ToUniversalTime()).TotalMinutes
+    if (-not (Test-SitBuildSlot $taskAge)) { Say "a build is due, but the task is $([int]$taskAge) min old: builds after its first hour run once per 2 h (next slot); nothing done"; exit 0 }
+    exit (Invoke-SitBuildSwapProve $plan $res $tid)
+} catch {
+    $e = (("$($_.Exception.Message)") -split "`n")[0]
+    Say "FAILED: $e"
+    # loud, deduplicated per task; after 24 h the task is given up (closed cancelled) so it never hangs claimed
+    if ($task) {
+        $tid = "$($task.taskId)"
+        try { Open-Task "scheduleit image-patch failing (task $tid)" "caj-sit-imagepatch fails: $e$(if ($script:AcrLog) { ". ACR log: $($script:AcrLog)" })" "image-patch-failed:scheduleit:$tid" } catch { Say "could not open the board task: $_" }
+        try {
+            $age = ([datetime]::UtcNow - ([datetime]"$($task.createdAt ?? $task.dueAt)").ToUniversalTime()).TotalHours
+            $live = try { (Get-SitPatchState (Read-All)).Live } catch { @('unknown') }
+            if ($age -ge 24 -and -not $live) { Close-Task $tid "stopped: caj-sit-imagepatch kept failing for $([int]$age) h: $e" -Cancelled }
+        } catch { Say "could not give the task up: $_" }
+    } else {
+        # before a task was known (a job gone, two patches in proof, the board unreachable): still loud, once a day
+        try { Open-Task "scheduleit image-patch job failing ($([datetime]::UtcNow.ToString('yyyy-MM-dd')))" "caj-sit-imagepatch fails before it reaches a task: $e" "image-patch-job-failed:scheduleit:$([datetime]::UtcNow.ToString('yyyyMMdd'))" } catch { Say "could not open the board task: $_" }
+    }
+    exit 1
+}

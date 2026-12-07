@@ -1,0 +1,28 @@
+{
+  "_comment": "ScheduleIT's SQL grant list - ONE source (framework §12.23 P3/P4). Object grants are applied by deploy/Deploy-SitSql.ps1 (admin) AND, on every release, by the updater through the signed sit.usp_ApplyGrant (SELECT / INSERT / UPDATE / DELETE / EXECUTE, only to sit_* roles, only on sit objects). 'database' grants are admin-only (Invoke-InvardiaSupportSql). DELETE only where the component deletes.",
+  "objects": {
+    "sit_host":    ["SELECT, INSERT, UPDATE ON sit.runs", "SELECT, INSERT, UPDATE ON sit.commands", "SELECT, INSERT, UPDATE ON sit.agents", "SELECT, INSERT, UPDATE ON sit.hosts",
+                    "SELECT, INSERT ON sit.audit", "SELECT, INSERT, UPDATE ON sit.config", "SELECT, INSERT ON sit.config_history", "SELECT ON sit.vRuns",
+                    "SELECT ON sit.vPackagesApproved", "SELECT ON sit.package_values"],
+    "sit_web":     ["SELECT ON sit.runs", "SELECT ON sit.vRuns", "SELECT, INSERT, UPDATE ON sit.commands", "SELECT ON sit.agents", "SELECT, INSERT, UPDATE, DELETE ON sit.hosts",
+                    "SELECT, INSERT, UPDATE, DELETE ON sit.roles", "SELECT, INSERT ON sit.audit", "SELECT ON sit.config", "SELECT ON sit.config_history", "SELECT ON sit.alerts",
+                    "SELECT, INSERT, UPDATE ON sit.packages", "SELECT, INSERT ON sit.package_versions", "SELECT, INSERT ON sit.package_approvals", "SELECT ON sit.vPackagesApproved",
+                    "SELECT, INSERT, UPDATE ON sit.package_values", "SELECT ON sit.package_values_history", "SELECT ON sit.package_needs", "SELECT ON sit.security_releases", "SELECT, INSERT, UPDATE ON sit.settings",
+                    "SELECT ON sit.directory_principals", "SELECT, INSERT ON sit.directory_lookups"],
+    "sit_watcher": ["SELECT, INSERT, UPDATE ON sit.runs", "SELECT ON sit.vRuns", "SELECT ON sit.agents", "SELECT ON sit.hosts", "SELECT ON sit.config", "SELECT, INSERT, UPDATE ON sit.alerts", "SELECT ON sit.settings"],
+    "sit_updater": ["SELECT, INSERT, UPDATE ON sit.runs", "SELECT, INSERT, UPDATE ON sit.commands", "SELECT, INSERT, UPDATE, DELETE ON sit.hosts", "SELECT ON sit.agents",
+                    "SELECT, INSERT ON sit.audit", "SELECT ON sit.config", "SELECT ON sit.settings", "EXECUTE ON sit.usp_AuditPurge", "SELECT ON sit.host_users"],
+    "sit_job":     ["SELECT, INSERT, UPDATE ON sit.runs", "SELECT ON sit.config"],
+    "sit_pkgrun":  ["SELECT, INSERT, UPDATE ON sit.runs", "SELECT ON sit.config", "SELECT ON sit.vPackagesApproved", "SELECT ON sit.package_values", "SELECT ON sit.vPackageTestCandidates"],
+    "sit_commands": ["SELECT, INSERT, UPDATE ON sit.runs", "SELECT, INSERT, UPDATE ON sit.commands", "SELECT ON sit.config", "SELECT, INSERT ON sit.audit",
+                     "SELECT, INSERT, UPDATE ON sit.packages", "SELECT, INSERT, UPDATE ON sit.package_versions",
+                     "SELECT ON sit.vPackagesApproved", "SELECT ON sit.package_values", "SELECT, INSERT, UPDATE, DELETE ON sit.package_needs",
+                     "SELECT, INSERT, UPDATE, DELETE ON sit.directory_principals", "SELECT, UPDATE, DELETE ON sit.directory_lookups", "SELECT ON sit.roles"],
+    "sit_imagepatch": ["INSERT ON sit.security_releases"]
+  },
+  "database": {
+    "sit_watcher": ["VIEW DATABASE STATE"],
+    "sit_support_read": ["SELECT ON SCHEMA::sit"]
+  },
+  "_support": "customer installs only (deploy/Deploy-SitSql.ps1): sit_support_read = the Invardia Support app's STANDING read-only user (SECAUDIT-1a 1 / 4a); sit_support = id-sit-support, the support grant job, whose EXECUTE rights on the signed open / close / sweep are granted in deploy/sql/004-support.sql (the objects exist only there)"
+}

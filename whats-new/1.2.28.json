@@ -1,0 +1,34 @@
+{
+  "version": "1.2.28",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Jobs in Azure run without any server, from the first start.",
+  "new": [
+    {
+      "title": "Jobs in Azure run without servers",
+      "text": "A new installation without a server no longer waits for one: cloud jobs, the update job, the status report and the licence request work from the first run. Get Started still lists a first server as a step."
+    },
+    {
+      "title": "Installer 1.0.6 creates the job list",
+      "text": "The installer creates an empty job list once and never overwrites one that is already there. The install report names the job list."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Installs wait for Microsoft Entra",
+      "text": "The installer waits for Microsoft Entra to finish creating the new app, its sign-in identity and the admin group, instead of stopping."
+    },
+    {
+      "title": "Installs wait for database admin rights",
+      "text": "After the SQL admin group changes, the installer waits until the database admin rights are really there, not only the sign-in."
+    },
+    {
+      "title": "Two installs at once on one computer",
+      "text": "Each installer run uses its own work folder, removed at the end, so two installations running at the same time never touch each other."
+    },
+    {
+      "title": "Smaller installer fixes",
+      "text": "A job list that could not be written is read again before it is called kept, a missing audit row is named in the install report, and the job list line reaches the install mail."
+    }
+  ]
+}

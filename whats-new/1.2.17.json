@@ -1,0 +1,21 @@
+{
+  "version": "1.2.17",
+  "date": "2026-12-04",
+  "type": "feature",
+  "summary": "Community and Pro editions, decided by your licence, with the same security in both.",
+  "new": [
+    {
+      "title": "Community and Pro editions",
+      "text": "Without a licence ScheduleIT runs as Community, a complete scheduler on up to 2 of your own Windows servers. A Pro licence adds packages, Azure jobs, the remote trigger, and advanced scheduling and alerting."
+    },
+    {
+      "title": "Nothing stops when a licence lapses",
+      "text": "Running jobs keep running and nothing is deleted. New Pro settings, Pro actions and Pro-only alerts need the licence again, and Pro parts say they are available in Pro."
+    },
+    {
+      "title": "Your edition at a glance",
+      "text": "The header and Settings show your edition, the servers used against your limit, and how long the licence is valid. Community includes 2 servers and Pro 5; a new server beyond that is refused, enrolled ones keep running."
+    }
+  ],
+  "fixes": []
+}

@@ -1,0 +1,299 @@
+# ScheduleIT.WebApp.ps1 -- the portal's availability applied by the UPDATER (framework WEBAPP-ALWAYSON-APPLY-1 §12.4e,
+# owner 2026-12-04; refines WEBAPP-ONDEMAND-1 points 2 + 5). Dot-sourced by ScheduleIT.psm1.
+#
+# ONE stored setting, like SI (Invardia's ruling 2026-12-05): sit.settings WebAppAlwaysOn, written by the portal only. The
+# installer's -WebAppAlwaysOn is only its FIRST value (an audited, insert-only seed by the portal, web/src/Seed.cs, when no
+# row exists); after that only the portal's setting counts. caj-sit-updater reads it on every run (every 15 min) and
+# applies it to ca-sit-web: the setting, else the app's tag invardia-webapp-alwayson, else the default (on demand). ONE
+# read-modify-write ARM PATCH, only when something differs, of template.scale.minReplicas (1 = 24x7, 0 = on demand)
+# together with the portal's own view of it (SIT_WEBAPP_ALWAYSON) and the tag, then the app read back. A failure is
+# reported (the run fails) and the next run tries again - except a 403 (1.2.21 review K1): an install updated through the
+# channel has the code before the installer / base deploy granted the right, so "not granted yet" is a WARN with what to
+# do, recorded (releases/webapp-state.json) for the portal's card and the heartbeat. The web identity never patches its own app: the updater's ONE
+# right on it is Container Apps Contributor on ca-sit-web alone (owner 2026-12-04, decision 371a80f9;
+# deploy/sit-identity-rights.json role 'updater').
+# Everything that decides is a pure function here (tests/ScheduleIT.WebAppApply.Tests.ps1); Invoke-SitWebAppAlwaysOn is
+# the one I/O wrapper.
+
+$script:SitWebAppAlwaysOnTag = 'invardia-webapp-alwayson'      # the framework's tag (SIZING-1 convention), the only one
+$script:SitWebAppArmApi = '2025-01-01'   # framework ACA-WRITE-API-1: the GET and the PATCH of the app at 2025-01-01 or newer (a template PATCH sent at an older version drops a scale rule's identity)
+
+function Get-SitAppTag {
+    <# Pure. One tag of an ARM resource (tags as read: an object or a hashtable); '' when it has none. #>
+    param($App, [Parameter(Mandatory)][string]$Name)
+    if (-not $App -or -not $App.tags) { return '' }
+    if ($App.tags -is [System.Collections.IDictionary]) { return "$($App.tags[$Name])" }
+    $p = $App.tags.PSObject.Properties[$Name]; if ($p) { "$($p.Value)" } else { '' }
+}
+
+function Resolve-SitWebAppAlwaysOnApply {
+    <# Pure (WEBAPP-ALWAYSON-APPLY-1). What the updater applies: the setting (sit.settings WebAppAlwaysOn, -Setting
+       'true' | 'false'), else the app's tag invardia-webapp-alwayson (-Tag), else the default, on demand. A value that is
+       not true / false is ignored. Returns { Value; MinReplicas; Source }. #>
+    param([AllowNull()][AllowEmptyString()][string]$Setting = '', [AllowNull()][AllowEmptyString()][string]$Tag = '')
+    $out = { param([bool]$v, [string]$s) [pscustomobject]@{ Value = $v; MinReplicas = $(if ($v) { 1 } else { 0 }); Source = $s } }
+    if ("$Setting".Trim() -in 'true', 'false') { return (& $out ("$Setting".Trim() -eq 'true') 'the portal setting') }
+    if ("$Tag".Trim() -in 'true', 'false') { return (& $out ("$Tag".Trim() -eq 'true') 'the web app''s tag') }
+    & $out $false 'the default (on demand)'
+}
+
+function Get-SitWebContainer {
+    # the portal's container: the one named 'web' (Deploy-SitWeb), else the first
+    param($Template)
+    $cs = @(@($Template.containers) | Where-Object { $_ })
+    $w = @($cs | Where-Object { "$($_.name)" -eq 'web' })[0]
+    if ($w) { $w } else { $cs | Select-Object -First 1 }
+}
+
+function New-SitWebAppAlwaysOnPatch {
+    <# Pure. The ONE ARM PATCH body that applies -AlwaysOn to the web app as just read (-App, ARM shape), or $null when it
+       already runs that way. Only what differs is sent:
+         - properties.template (the WHOLE template as read - a template PATCH replaces the container list) with
+           scale.minReplicas 1 | 0 and the portal's own view SIT_WEBAPP_ALWAYSON; the revision suffix, the default
+           imageType and the read-only ephemeralStorage left out (as SI's New-SIWebAppSizePatchBody); never the
+           configuration (ARM returns secrets without values);
+         - tags (every tag as read) with invardia-webapp-alwayson.
+       Returns { Body (JSON); Template; Tags; From; To; Changes }. #>
+    param([Parameter(Mandatory)]$App, [Parameter(Mandatory)][bool]$AlwaysOn)
+    $want = if ($AlwaysOn) { 1 } else { 0 }; $wantS = if ($AlwaysOn) { 'true' } else { 'false' }
+    $tpl = ConvertTo-Json -InputObject $App.properties.template -Depth 60 | ConvertFrom-Json
+    if (-not $tpl) { throw 'the web app has no template to read' }
+    $changes = [System.Collections.Generic.List[string]]::new()
+    $have = 0; if ($tpl.PSObject.Properties['scale'] -and $tpl.scale -and $tpl.scale.PSObject.Properties['minReplicas'] -and $null -ne $tpl.scale.minReplicas) { $have = [int]$tpl.scale.minReplicas }
+    $tplChange = $false
+    if ($have -ne $want) {
+        if (-not ($tpl.PSObject.Properties['scale'] -and $tpl.scale)) { $tpl | Add-Member -NotePropertyName scale -NotePropertyValue ([pscustomobject]@{}) -Force }
+        # min replicas 0 (on demand): ScheduleIT relies on Azure's default HTTP scale rule for an app with ingress (it wakes on a request); SI adds an explicit http-on-demand rule instead (1.2.21 review F2 (b))
+        $tpl.scale | Add-Member -NotePropertyName minReplicas -NotePropertyValue $want -Force
+        # ScheduleIT's portal runs at most ONE replica (Deploy-SitWeb); a missing maximum is set to that, never raised
+        if (-not $tpl.scale.PSObject.Properties['maxReplicas'] -or $null -eq $tpl.scale.maxReplicas -or [int]$tpl.scale.maxReplicas -lt 1) { $tpl.scale | Add-Member -NotePropertyName maxReplicas -NotePropertyValue 1 -Force }
+        $changes.Add("min replicas $have -> $want"); $tplChange = $true
+    }
+    # the portal's own view of what is applied (Program.cs /api/settings/webapp), in the same template and revision
+    $c = Get-SitWebContainer $tpl
+    if ($c) {
+        $envs = @(@($c.env) | Where-Object { $_ })
+        $ev = @($envs | Where-Object { "$($_.name)" -eq 'SIT_WEBAPP_ALWAYSON' })[0]
+        if (-not $ev) { $c | Add-Member -NotePropertyName env -NotePropertyValue ([object[]]($envs + [pscustomobject]@{ name = 'SIT_WEBAPP_ALWAYSON'; value = $wantS })) -Force; $changes.Add("SIT_WEBAPP_ALWAYSON -> $wantS"); $tplChange = $true }
+        elseif ("$($ev.value)" -ne $wantS) { $changes.Add("SIT_WEBAPP_ALWAYSON $($ev.value) -> $wantS"); $ev | Add-Member -NotePropertyName value -NotePropertyValue $wantS -Force; $tplChange = $true }
+    }
+    # every tag as read, its value untouched (only ours is compared)
+    $tags = [ordered]@{}
+    if ($App.tags -is [System.Collections.IDictionary]) { foreach ($k in $App.tags.Keys) { $tags["$k"] = $App.tags[$k] } }
+    elseif ($App.tags) { foreach ($p in $App.tags.PSObject.Properties) { $tags[$p.Name] = $p.Value } }
+    $tagChange = $false
+    if ("$($tags[$script:SitWebAppAlwaysOnTag])" -ne $wantS) { $changes.Add("tag $($script:SitWebAppAlwaysOnTag) -> $wantS"); $tags[$script:SitWebAppAlwaysOnTag] = $wantS; $tagChange = $true }
+    if (-not $tplChange -and -not $tagChange) { return $null }
+    $body = [ordered]@{}
+    if ($tagChange) { $body.tags = $tags }
+    if ($tplChange) {
+        foreach ($x in (@($tpl.containers) + @($tpl.initContainers))) {
+            if (-not $x) { continue }
+            if ($x.PSObject.Properties['imageType'] -and ("$($x.imageType)" -in '', 'ContainerImage')) { $x.PSObject.Properties.Remove('imageType') }
+            if ($x.PSObject.Properties['resources'] -and $x.resources -and $x.resources.PSObject.Properties['ephemeralStorage']) { $x.resources.PSObject.Properties.Remove('ephemeralStorage') }
+        }
+        if ($tpl.PSObject.Properties['revisionSuffix']) { $tpl.PSObject.Properties.Remove('revisionSuffix') }
+        $body.properties = [ordered]@{ template = $tpl }
+    }
+    [pscustomobject]@{ Body = (ConvertTo-Json -InputObject $body -Depth 60 -Compress); Template = $tplChange; Tags = $tagChange; From = $have; To = $want; Changes = $changes.ToArray() }
+}
+
+function Test-SitWebAppAlwaysOnApplied {
+    <# Pure. The read-back: what of -AlwaysOn the web app as read (-App) does NOT show - min replicas, the tag
+       invardia-webapp-alwayson, the portal's SIT_WEBAPP_ALWAYSON. Empty = applied. #>
+    param($App, [Parameter(Mandatory)][bool]$AlwaysOn)
+    if (-not $App -or -not $App.properties -or -not $App.properties.template) { return @('the web app could not be read back') }
+    $want = if ($AlwaysOn) { 1 } else { 0 }; $wantS = if ($AlwaysOn) { 'true' } else { 'false' }
+    $d = [System.Collections.Generic.List[string]]::new()
+    $sc = $App.properties.template.scale
+    $mr = if ($sc -and $null -ne $sc.minReplicas) { [int]$sc.minReplicas } else { 0 }
+    if ($mr -ne $want) { $d.Add("min replicas $mr, not $want") }
+    $tg = Get-SitAppTag -App $App -Name $script:SitWebAppAlwaysOnTag
+    if ($tg -ne $wantS) { $d.Add("tag $($script:SitWebAppAlwaysOnTag) '$tg', not '$wantS'") }
+    $c = Get-SitWebContainer $App.properties.template
+    $ev = if ($c) { @(@($c.env) | Where-Object { $_ -and "$($_.name)" -eq 'SIT_WEBAPP_ALWAYSON' })[0] }
+    if ($c -and "$($ev.value)" -ne $wantS) { $d.Add("SIT_WEBAPP_ALWAYSON '$($ev.value)', not '$wantS'") }
+    $d.ToArray()
+}
+
+$script:SitWebAppNotGrantedText = 'the update job has no right on the web app yet - run the installer again (or the base deploy) to grant it; until then a change in Settings applies at the next redeploy'
+
+function Test-SitWebAppNotGranted {
+    <# Pure (1.2.21 review K1). An ARM answer that means "the updater's right on ca-sit-web is not granted (yet)": HTTP 403 or
+       AuthorizationFailed. An install updated through the channel gets the code before the right, which only the installer
+       / base deploy grants - that is a state to show, never a failed run. #>
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    # 1.2.21 review F2 (a): EXACTLY the ARM code AuthorizationFailed (a whole word: never LinkedAuthorizationFailed), or a
+    # plain 403 that names no other ARM code. LinkedAuthorizationFailed, RequestDisallowedByPolicy or any other code is a
+    # real error (ERROR with its code) - never "run the installer again".
+    $m = "$Message"
+    if ($m -cmatch '\bAuthorizationFailed\b') { return $true }
+    if ($m -notmatch '\bHTTP 403\b') { return $false }
+    $codes = @([regex]::Matches($m, '"code"\s*:\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+    if ($codes.Count) { return $false }   # a 403 with a code of its own (not AuthorizationFailed, checked above)
+    $m -cnotmatch '\b(RequestDisallowedByPolicy|[A-Z][a-z]+(?:[A-Z][a-z]+)*(?:Failed|Disallowed|Denied)[A-Za-z]*)\b'   # a bare ARM code in the text
+}
+
+function Get-SitWebAppLiveFact {
+    <# Pure (1.2.21 review F2 M1). What ca-sit-web RUNS, from an ARM read of the app (-App): { minReplicas; tag } - min
+       replicas as read (a missing value = 0, ARM's default) and the tag invardia-webapp-alwayson. $null without a read. #>
+    param($App)
+    if (-not $App -or -not $App.properties -or -not $App.properties.template) { return $null }
+    $sc = $App.properties.template.scale
+    [ordered]@{ minReplicas = $(if ($sc -and $null -ne $sc.minReplicas) { [int]$sc.minReplicas } else { 0 }); tag = (Get-SitAppTag -App $App -Name $script:SitWebAppAlwaysOnTag) }
+}
+
+function Get-SitSettingCorrelation {
+    <# Pure (AUDIT-1.1, 1.2.21 review K3). The ONE correlation id of a portal setting's save: setting|<Name>|<SetUtc to the
+       second>Z. The portal writes it on its setting.update row (web/src/AuditLog.cs SettingCorrelation, the stored row's
+       SetUtc read back); the updater puts the same id on the webapp.apply row it writes for that save - both from the stored
+       row, never a clock of their own. -At: the row's SetUtc (a datetime, or 'yyyy-MM-ddTHH:mm:ss' text). '' without one. #>
+    param([Parameter(Mandatory)][string]$Name, $At)
+    if ($null -eq $At -or "$At" -eq '') { return '' }
+    $s = if ($At -is [datetime]) { $At.ToString('yyyy-MM-ddTHH:mm:ss', [cultureinfo]::InvariantCulture) } else { "$At".Trim() }
+    if ($s -notmatch '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})') { return '' }
+    "setting|$Name|$($Matches[1])Z"
+}
+
+function New-SitWebAppState {
+    <# Pure (1.2.21 review K1 + K2). What the updater records in releases/webapp-state.json after every run (non-secret: the
+       portal's availability card and the watcher's heartbeat read it; the releases container the portal already reads):
+       { state = none | keep | applied | failed | not-granted; alwaysOn (what is applied, for applied / keep); source;
+       message (a plain sentence for the card); atUtc }. #>
+    # 1.2.21 review F2 M1 (PIM's ConvertTo-PimWebAppSizingFact, "the last fact stays"): liveMinReplicas / liveTag /
+    # liveAtUtc = what ca-sit-web RUNS as this run READ it (or read it back) - in every state that had a read; a run without
+    # one (not-granted, a failed read, no app) keeps the fact of -Previous (the file as it was), never a guess.
+    param([Parameter(Mandatory)]$Result, [datetime]$NowUtc = [datetime]::UtcNow, $Previous)
+    $msg = switch ("$($Result.Action)") {
+        'not-granted' { $script:SitWebAppNotGrantedText }
+        'failed' { 'the last apply did not succeed - the update job tries again on its next run' }
+        default { '' }
+    }
+    $at = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $s = [ordered]@{ state = "$($Result.Action)"; alwaysOn = $(if ("$($Result.Action)" -in 'applied', 'keep') { [bool]$Result.Value } else { $null })
+        source = "$($Result.Source)"; message = $msg; atUtc = $at; liveMinReplicas = $null; liveTag = $null; liveAtUtc = $null }
+    $live = if ($Result.PSObject.Properties['Live']) { $Result.Live } else { $null }
+    if ($live -and $null -ne $live.minReplicas) { $s.liveMinReplicas = [int]$live.minReplicas; $s.liveTag = "$($live.tag)"; $s.liveAtUtc = $at }
+    elseif ($Previous -and "$($Previous.liveMinReplicas)" -match '^\d+$') {
+        $s.liveMinReplicas = [int]$Previous.liveMinReplicas; $s.liveTag = "$($Previous.liveTag)"
+        # ConvertFrom-Json reads the ISO text as a DateTime: written back in the same ISO UTC form
+        $s.liveAtUtc = if ($Previous.liveAtUtc -is [datetime]) { $Previous.liveAtUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { "$($Previous.liveAtUtc)" }
+    }
+    $s
+}
+
+function Resolve-SitLiveSizing {
+    <# Pure (WEBAPP-ONDEMAND-1 point 4, 1.2.21 review K). The heartbeat's Sizing block with what the web app RUNS:
+       -Sizing = the block the last deploy set (SIT_SIZING, a hashtable; $null = none). webAppAlwaysOn and the ca-sit-web
+       item's minReplicas follow the updater's LIVE read (-Applied: releases/webapp-state.json, its liveMinReplicas - recorded
+       in every state that had a read, the last fact kept otherwise), else the deploy's values stay. -Setting (the sit.settings choice) is a wish and never
+       decides. Nothing else changes. No block = $null (left out, never guessed). #>
+    param($Sizing, [AllowNull()][AllowEmptyString()][string]$Setting = '', $Applied)
+    # 1.2.21 review K round 2 + Invardia 2026-12-05: the heartbeat reports what is RUNNING, never the wish. F2 M1: the
+    # updater's LIVE read (liveMinReplicas, recorded in every state that had a read; the last fact stays) decides both
+    # webAppAlwaysOn (min replicas >= 1) and the ca-sit-web item's minReplicas (as read). No live read yet = the deploy's
+    # values stay. -Setting is accepted but never decides.
+    $hasLive = $Applied -and "$($Applied.liveMinReplicas)" -match '^\d+$'
+    if (-not $Sizing) { return $null }
+    $b = [ordered]@{}; foreach ($k in $Sizing.Keys) { $b[$k] = $Sizing[$k] }
+    if (-not $hasLive) { return $b }
+    $min = [int]"$($Applied.liveMinReplicas)"
+    $b.webAppAlwaysOn = $min -ge 1
+    $b.items = @(foreach ($i in @($b.items)) {
+        if ($i -and "$($i.name)" -eq 'ca-sit-web' -and "$($i.kind)" -eq 'app') { $c = [ordered]@{}; foreach ($k in $i.Keys) { $c[$k] = $i[$k] }; $c.minReplicas = $min; $c } else { $i }
+    })
+    $b
+}
+function New-SitWebAppApplyAudit {
+    <# Pure (AUDIT-1.1, 1.2.21 review K3). The -Audit 'More' of a webapp.apply row: Target webapp|<name>, After { alwaysOn,
+       source }. When the value applied is a PERSON's choice (the portal setting, -SetBy a sign-in address): Actor = that
+       person, After.setting / setBy, and CorrelationId = the setting.update row's id when known (the updater's Audit then
+       records appliedBy = the job). The install's first value ("install (first value)"), the tag and the default name no
+       person: the job stays the actor. #>
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)]$Apply, [AllowNull()][AllowEmptyString()][string]$SetBy = '', [AllowNull()][AllowEmptyString()][string]$Correlation = '',
+          [ValidateSet('ok', 'error', 'refused')][string]$Outcome = 'ok', [AllowNull()][AllowEmptyString()][string]$ErrorText = '')
+    # AUDIT-1.1 / 1.2 (1.2.21 review F2 M2): a PATCH that was sent and did not read back clean is Outcome error, a PATCH
+    # ARM refused is Outcome refused (a 4xx) or error (5xx / no answer) - with the error text; only a clean read-back is ok
+    $m = @{ Target = "webapp|$Name"; After = @{ alwaysOn = $Apply.Value; source = "$($Apply.Source)" } }
+    if ($Outcome -ne 'ok') { $m.Outcome = $Outcome; if ("$ErrorText".Trim()) { $m.ErrorText = "$ErrorText".Trim() } }
+    if ("$($Apply.Source)" -eq 'the portal setting' -and "$SetBy".Trim() -match '^[^@\s]+@[^@\s]+$') {
+        $m.Actor = "$SetBy".Trim()
+        $m.After.setting = 'WebAppAlwaysOn'; $m.After.setBy = "$SetBy".Trim()
+        if ("$Correlation".Trim()) { $m.CorrelationId = "$Correlation".Trim() }
+    }
+    $m
+}
+
+function Invoke-SitWebAppAlwaysOn {
+    <# Every updater run (WEBAPP-ALWAYSON-APPLY-1): reads the web app (-AppId, its ARM id), decides with
+       Resolve-SitWebAppAlwaysOnApply (-Setting = the sit.settings row's value, '' when there is none), and when something
+       differs sends ONE PATCH (New-SitWebAppAlwaysOnPatch), waits for the app's provisioning (up to -WaitSeconds) and
+       reads it back (Test-SitWebAppAlwaysOnApplied). A change applied is audited: action webapp.apply (framework AUDIT-1; -Audit { param($Action, $Details, $More) }).
+       AUDIT-1.1 (1.2.21 review K3): a change that applies a PERSON's choice (the portal setting, -SetBy = the row's SetBy, a
+       sign-in address) names that person as the Actor, the job as appliedBy, and carries -Correlation (the setting.update
+       row's id, Get-SitSettingCorrelation); the tag or the default stays the job's own change.
+       Returns { Action = none | keep | applied | failed | not-granted; Value; Source; Lines }. Never throws: a failure is
+       Action failed with its reason, and the next run tries again. A 403 / AuthorizationFailed on the read or the PATCH is
+       Action not-granted (1.2.21 review K1): the updater's right is not granted yet - a warning, never a failed run. #>
+    param([Parameter(Mandatory)][string]$AppId, [AllowNull()][AllowEmptyString()][string]$Setting = '', [hashtable]$Auth = @{ Kind = 'Auto' }, [scriptblock]$Audit,
+          [AllowNull()][AllowEmptyString()][string]$SetBy = '', [AllowNull()][AllowEmptyString()][string]$Correlation = '',
+          [int]$WaitSeconds = 180, [int]$PollSeconds = 10)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $uri = "https://management.azure.com$AppId`?api-version=$($script:SitWebAppArmApi)"
+    $name = ($AppId -split '/')[-1]
+    # Live (1.2.21 review F2 M1): what the app RUNS as this run last read it (Get-SitWebAppLiveFact) - in every result that
+    # has a read; $null for not-granted, a failed read and no app (the recorded fact then stays, New-SitWebAppState)
+    $ret = { param($a, $r, $live) [pscustomobject]@{ Action = $a; Value = $(if ($r) { $r.Value }); Source = $(if ($r) { $r.Source }); Live = $live; Lines = $lines.ToArray() } }
+    $notGranted = { param($r, $live) $lines.Add("web app: $($script:SitWebAppNotGrantedText)"); & $ret 'not-granted' $r $live }
+    # AUDIT-1.1 / 1.2 (F2 M2): a PATCH that was sent is always audited - ok after a clean read-back, else error / refused
+    $writeRow = { param($msg, $outcome, $err)
+        if (-not $Audit) { return }
+        try { & $Audit 'webapp.apply' $msg (New-SitWebAppApplyAudit -Name $name -Apply $r -SetBy $SetBy -Correlation $Correlation -Outcome $outcome -ErrorText $err) }
+        catch { $lines.Add("web app: the audit row was not written ($(("$($_.Exception.Message)" -split "`n")[0]))") } }
+    $r = $null; $app = $null
+    try {
+        $denied = $false
+        $app = try { Invoke-SitRest -Uri $uri -Auth $Auth } catch { if ("$_" -match 'HTTP 404|ResourceNotFound') { $null } elseif (Test-SitWebAppNotGranted "$_") { $denied = $true; $null } else { throw } }
+        if ($denied) { return (& $notGranted $null $null) }
+        if (-not $app) { $lines.Add("web app: no $name in this install - nothing to apply"); return (& $ret 'none' $null $null) }
+        $r = Resolve-SitWebAppAlwaysOnApply -Setting $Setting -Tag (Get-SitAppTag -App $app -Name $script:SitWebAppAlwaysOnTag)
+        $what = if ($r.Value) { '24x7 (min 1 replica)' } else { 'on demand (min 0 replicas)' }
+        $p = New-SitWebAppAlwaysOnPatch -App $app -AlwaysOn $r.Value
+        if (-not $p) { $lines.Add("web app: $name runs $what, as chosen ($($r.Source)) - nothing to change"); return (& $ret 'keep' $r (Get-SitWebAppLiveFact $app)) }
+        try { Invoke-SitRest -Method PATCH -Uri $uri -Body $p.Body -Auth $Auth | Out-Null }
+        catch {
+            $em = ("$($_.Exception.Message)" -split "`n")[0]
+            # the PATCH was refused: the app still runs what was read before it
+            $how = if ($em -match '\bHTTP 4\d\d\b') { 'refused' } else { 'error' }
+            & $writeRow "$name was NOT set to $what, from $($r.Source): the change was $(if ($how -eq 'refused') { 'refused' } else { 'not made' })" $how $em
+            if (Test-SitWebAppNotGranted $em) { return (& $notGranted $r (Get-SitWebAppLiveFact $app)) }
+            $lines.Add("web app: $name was NOT set to $what ($em) - the next run tries again"); return (& $ret 'failed' $r (Get-SitWebAppLiveFact $app))
+        }
+        # the new revision provisioned, then the app read back
+        $now = $null; $state = ''
+        $deadline = [datetime]::UtcNow.AddSeconds([math]::Max(0, $WaitSeconds))
+        do {
+            try { $now = Invoke-SitRest -Uri $uri -Auth $Auth; $state = "$($now.properties.provisioningState)" } catch { $state = '' }
+            if ($state -in 'Succeeded', 'Failed', 'Canceled') { break }
+            if ($PollSeconds -gt 0) { Start-Sleep -Seconds $PollSeconds }
+        } while ([datetime]::UtcNow -lt $deadline)
+        $diff = @(Test-SitWebAppAlwaysOnApplied -App $now -AlwaysOn $r.Value)
+        # what runs now: the read-back when there was one (a PATCH may have landed although provisioning outlasted the
+        # wait), else nothing new - the recorded fact stays (F2 M1)
+        $liveNow = Get-SitWebAppLiveFact $now
+        if ($diff.Count -or $state -ne 'Succeeded') {
+            $why = if ($diff.Count) { $diff -join '; ' } else { "provisioning $(if ($state) { $state } else { 'not finished' })" }
+            $lines.Add("web app: $name was set to $what, but the read-back differs ($why) - the next run tries again")
+            & $writeRow "$name was set to $what ($($p.Changes -join ', ')), from $($r.Source); the read-back differs" 'error' $why
+            return (& $ret 'failed' $r $liveNow)
+        }
+        $msg = "$name set to $what ($($p.Changes -join ', ')), from $($r.Source); read back"
+        $lines.Add("web app: $msg")
+        & $writeRow $msg 'ok' ''
+        & $ret 'applied' $r $liveNow
+    } catch {
+        $lines.Add("web app: $name could not be checked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again")
+        # a failed READ: no live fact; a failure after the read keeps what was read
+        & $ret 'failed' $r $(if ($app) { Get-SitWebAppLiveFact $app } else { $null })
+    }
+}

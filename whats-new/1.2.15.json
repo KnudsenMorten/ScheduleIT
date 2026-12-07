@@ -1,0 +1,42 @@
+{
+  "version": "1.2.15",
+  "date": "2026-12-02",
+  "type": "feature",
+  "summary": "Easier to create and manage jobs, clearer states, and a Security page that shows where you stand.",
+  "new": [
+    {
+      "title": "A New job form that guides you",
+      "text": "Pick the server, what runs, who it runs as and when from lists. Only the fields for your choice show, and the name gives the id. If something is wrong, the form stays open and explains it."
+    },
+    {
+      "title": "See how every planned run went last time",
+      "text": "A run still to come shows the job's last result next to its next time; grey now only means switched off. Needs attention on Today lists what failed or was missed, with the log and Run again."
+    },
+    {
+      "title": "Find and change jobs faster",
+      "text": "Filter by group, server, account, type and status, sort by any column and download CSV. The actions bar appears only when jobs are ticked. Edit a task's script, arguments and error handling, or add a package task."
+    },
+    {
+      "title": "The Security page shows where you stand",
+      "text": "See which Microsoft base image each part runs on, its .NET version, whether it was up to date at the last check, and every patch so far."
+    },
+    {
+      "title": "Look inside packages and the function library",
+      "text": "Browse every file of a package version, compare it with the one running today and see which jobs use it. Help lists the functions a script can call, with an example to copy."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Group ticks take only the jobs shown",
+      "text": "Before, ticking a group also took jobs that the filter had hidden."
+    },
+    {
+      "title": "A schedule without a day is refused",
+      "text": "A weekly or monthly schedule with no day ticked would never run. The form now asks you to pick a day."
+    },
+    {
+      "title": "Typing is kept while the page refreshes",
+      "text": "The job panel no longer loses what you type when the page updates every 10 seconds."
+    }
+  ]
+}

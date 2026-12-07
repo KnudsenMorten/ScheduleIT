@@ -1,0 +1,622 @@
+{
+  "product": "scheduleit",
+  "pitch": "ScheduleIT runs the scheduled work of an IT team - backups, clean-ups, reports, account and device checks - from one web portal in your own Azure subscription: each job on your Windows server or in Azure, as its own identity, only while its script matches what an administrator approved, with one alert mail per problem and every change on the record.",
+  "pillars": [
+    {
+      "id": "one-place-for-every-job",
+      "title": "One place for every job",
+      "pitch": "Every scheduled job on your Windows servers and in Azure in one list, created in a guided form, run on every kind of schedule and acted on one at a time, by the selection or by the group."
+    },
+    {
+      "id": "only-approved-code",
+      "title": "Only approved code runs",
+      "pitch": "A job runs a script only while it matches the fingerprint an administrator approved. Script packages are checked automatically and approved by a second administrator before any server or runner may use them."
+    },
+    {
+      "id": "no-stored-passwords",
+      "title": "No stored passwords",
+      "pitch": "Jobs sign in as managed identities or group managed service accounts, and job secrets stay in your Key Vault. No identity of ScheduleIT has a password or a client secret."
+    },
+    {
+      "id": "know-when-it-needs-you",
+      "title": "Know when a job needs you",
+      "pitch": "A live Today board, live logs and the run history show what runs; one alert mail per problem says what happened, the likely cause and the one next step."
+    },
+    {
+      "id": "change-with-control",
+      "title": "Change with control",
+      "pitch": "Roles decide who may run, change or approve; every change and every refusal is in an audit trail that ScheduleIT's own parts cannot edit; nothing happens silently."
+    },
+    {
+      "id": "runs-in-your-azure",
+      "title": "Runs in your Azure",
+      "pitch": "The portal, the database and ScheduleIT's own jobs run in your subscription; releases are signed by Invardia and checked before they are used, and security image updates are applied inside your installation."
+    }
+  ],
+  "features": [
+    {
+      "slug": "today-board",
+      "title": "The Today board",
+      "pillars": [
+        "know-when-it-needs-you"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Every planned run of the day on one page - planned, running, done, failed or missed - with what needs a person at the top.",
+      "purpose": "A job that fails at 03:00 is only noticed if someone looks in the right place. With jobs spread over servers and Azure, nobody sees the whole day at once, and a red run that a later run already fixed hides the one that is still failing.",
+      "design": "The Today board lists every planned run of the day, grouped by job group, as planned, running, done, failed or missed. A run that is still to come shows how the job did last time. Grey means switched off, and a failed run that a later run recovered from shows as recovered, so red always means still failing. Needs attention at the top lists what failed or was missed, with the log and Run again. Tiles count what needs attention, what runs now, what is due in the next hour and what is done; a click filters the board. A paused or silent server's runs show as such, not as missed. Tick jobs or a whole group, or right-click a job, to run, stop, activate or deactivate several at once.",
+      "business": "The team starts the day knowing exactly which jobs need a person, instead of reading mails and logs from several servers.",
+      "screenshots": [
+        {
+          "file": "today-board-1.png",
+          "caption": "The Today board, with a failed backup check under Needs attention",
+          "alt": "Today's runs grouped by job group with their times and statuses, tiles for needs attention, running, next hour, done and inactive jobs, and a Needs attention card with Log and Run again buttons"
+        }
+      ]
+    },
+    {
+      "slug": "jobs-and-groups",
+      "title": "Every job in one list",
+      "pillars": [
+        "one-place-for-every-job"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Jobs on your servers and in Azure in one list by group: filter, sort, download as CSV, and run, stop, activate or deactivate one job, the selection or a group.",
+      "purpose": "A scheduler with dozens of jobs on several servers becomes hard to oversee: which jobs run where, as whom, when they last ran and whether they are switched on.",
+      "design": "A job has a name, a group, a schedule, a place to run, an identity to run as, a time limit and an ordered list of tasks; each task runs one script, program or approved package. The Jobs page shows every job by group with its schedule, next run, last run and where it runs. Filter by server, account, type, group and status, sort by any column and download what is shown as CSV. Open a job for its overview, schedule, tasks, rules and runs. Add, clone and remove jobs; add, edit, delete and reorder tasks; move a job to another server or run-as account. Ticking a group takes only the jobs the filter shows.",
+      "business": "One list replaces the scheduled tasks scattered over servers, so it is clear what runs, where and as whom.",
+      "screenshots": [
+        {
+          "file": "jobs-list-1.png",
+          "caption": "The Jobs page, grouped by job group",
+          "alt": "A list of jobs grouped by Backup, Identity, Maintenance, Microsoft 365 and Reports, with schedule, next run, last run, where each runs and an active switch"
+        },
+        {
+          "file": "job-detail-1.png",
+          "caption": "A job's overview: status, schedule, next runs and where it runs",
+          "alt": "A job panel with Run now, Stop, Deactivate and Clone buttons, the job's status, schedule, next five runs, server and run-as account, and its properties"
+        }
+      ]
+    },
+    {
+      "slug": "new-job-form",
+      "title": "A guided New job form",
+      "pillars": [
+        "one-place-for-every-job"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Four questions - where it runs, what runs, as whom and when - with only the fields your answers need and the next runs shown before you save.",
+      "purpose": "A job defined by hand in a scheduler often runs as the wrong account, points at a script that is not there, or has a schedule that never fires - and nobody finds out until the night it should have run.",
+      "design": "Jobs > New job asks where the job runs (one of your servers, or Azure with Pro), what runs (a script on the server, or an approved package and its version with Pro), as whom (the system account or a group managed service account the server has verified, with the difference explained) and when. Only the fields for your choices are shown, the job id is made from its name, and fields with a known set of values are lists you type into to search. The schedule shows its next five runs before you save. If something is wrong, the form stays open, keeps what you typed and says what to fix. A new job starts deactivated, so you can check it before you activate it.",
+      "business": "New jobs are right the first time, made by the people who own the work rather than by the one person who knows the scheduler.",
+      "screenshots": [
+        {
+          "file": "new-job-form-1.png",
+          "caption": "The New job form filled in: where it runs, what runs, as whom and when",
+          "alt": "The New job dialog with a server chosen, a PowerShell 7 script and its arguments, a group managed service account as the run-as account, the job name and group, and a weekly schedule with its next five runs"
+        }
+      ]
+    },
+    {
+      "slug": "schedules",
+      "title": "Every schedule you need",
+      "pillars": [
+        "one-place-for-every-job"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Daily, weekly, every N minutes, chosen days of the month, the first or last workday, and manual - with holidays and days off.",
+      "purpose": "Real schedules are rarely just every night at 02:00: month-end runs on the last workday, some jobs run every ten minutes in office hours only, and public holidays must be skipped.",
+      "design": "A schedule is daily, weekly on chosen days, every N minutes (optionally only within a time window), on chosen days of the month, on the first or last workday of the month, or manual. Danish public holidays can be skipped, first and last workday skip them too, and extra days off can be added to a job. A weekly or monthly schedule without a day is refused, because it would never run. Schedules are defined in Copenhagen time and keep their time across summer and winter time; the portal shows every real moment in your browser's time zone.",
+      "business": "The schedule matches how the business works, so nobody has to remember to start or skip a job by hand.",
+      "screenshots": [
+        {
+          "file": "job-detail-1.png",
+          "caption": "A job's schedule and its next five runs",
+          "alt": "A job panel showing a daily schedule and the next five run times"
+        }
+      ]
+    },
+    {
+      "slug": "job-rules",
+      "title": "Retries, chains, secrets and alerts per job",
+      "pillars": [
+        "one-place-for-every-job",
+        "no-stored-passwords"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Per job: retries, chains to other jobs, Key Vault secrets as environment variables, who is mailed - and with Pro, run options, finish by, wait for and quiet hours.",
+      "purpose": "A job rarely stands alone: a backup should be verified afterwards, a flaky network call deserves a second try, and a script needs a key it must never keep in its own text.",
+      "design": "Open a job and choose Rules. Retries try a failed or timed-out run again before it counts as failed. Chains start other jobs on success, on failure or always; a server job's chain can start a job in Azure. Job secrets are references to secrets in your Azure Key Vault, read with the server's own identity at run time, passed as environment variables and masked in the log - the secret itself is never stored in ScheduleIT. Extra alert recipients can be set per job. With Pro: run with options (the parameters a person may choose when starting a job by hand, from values you declare), finish by (a LATE alert when the job has not finished in time), wait for (the run waits for other jobs and is Blocked if they did not finish in time), quiet hours, digest-only alerts and a slow-run alert.",
+      "business": "The rules that used to live in people's heads, or in the scripts themselves, are visible on the job and changed in one place.",
+      "screenshots": [
+        {
+          "file": "job-rules-1.png",
+          "caption": "A job's rules: retry, chain, calendar, run options and alerts",
+          "alt": "A job panel on its Rules tab with cards for retry attempts, the jobs to start afterwards, the calendar, run-with-options parameters and the job's alert settings"
+        }
+      ]
+    },
+    {
+      "slug": "maintenance-windows",
+      "title": "Maintenance windows and calendars",
+      "pillars": [
+        "one-place-for-every-job"
+      ],
+      "editions": [
+        "community",
+        "pro-single-tenant"
+      ],
+      "summary": "Pause the jobs of everything, a group or a server for a window; with Pro, windows that repeat every week or after Patch Tuesday, catch-up, and named calendars.",
+      "purpose": "During patching or a migration, scheduled jobs fail for reasons nobody needs to hear about - and afterwards someone has to remember which runs were skipped.",
+      "design": "A one-off maintenance window for everything, a group or a server holds the scheduled, chained and retried starts it covers; run now still works and the alert job stays quiet about the held runs. With Pro, a window can repeat every week or every month after Patch Tuesday, and can catch up instead of skip: each held job runs once when the window ends. A 14-day preview lists the runs each window holds. Named calendars (Pro) hold the days off that many jobs share - Danish public holidays and extra days - and a job picks one under Rules.",
+      "business": "Patch nights no longer produce a morning of false alarms, and no held job is forgotten.",
+      "screenshots": [
+        {
+          "file": "maintenance-windows-1.png",
+          "caption": "Schedules & what runs: a window after Patch Tuesday, the runs it holds and a named calendar",
+          "alt": "The Settings page on Schedules and what runs with a repeating maintenance window that catches up, the runs it holds in the next 14 days, and a named calendar with extra days off"
+        }
+      ]
+    },
+    {
+      "slug": "servers",
+      "title": "Your Windows servers, enrolled without passwords",
+      "pillars": [
+        "one-place-for-every-job",
+        "no-stored-passwords"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "A small agent on each Windows server you enroll, signed in with the server's own Azure VM or Azure Arc identity, connecting out only.",
+      "purpose": "A classic scheduler agent needs a service account with a password, an inbound port, and somebody to copy job definitions to each server.",
+      "design": "In the portal, Servers > Add server shows a one-time code and the install command, with a Copy button. On the server, the command installs the agent; the server proves who it is with its own Azure VM or Azure Arc managed identity - no password - and appears in the portal. If the proof is refused, the portal says what to check next and the reason is kept in the audit trail. The agent reads the job list, keeps the server's Windows Task Scheduler entries in step with it, starts and stops runs when asked, and sends each run's log and result. It connects out only. A server can be paused (every schedule and run now on it stops, nothing is deleted), resumed or removed, and the agent updates itself from a signed package. A run that passes its time limit is stopped together with every process it started. Tasks run PowerShell 7, Windows PowerShell 5.1, Python, Azure CLI, batch files and programs, and only from the folders the server allows.",
+      "business": "Adding a server takes a few minutes and leaves no password or open port behind.",
+      "screenshots": [
+        {
+          "file": "servers-1.png",
+          "caption": "The Servers page, with one server's run-as accounts",
+          "alt": "A list of servers with their state, type, heartbeat, agent version and job count, and a panel for one server showing its verified group managed service account and the checks it passed"
+        }
+      ]
+    },
+    {
+      "slug": "run-as-accounts",
+      "title": "Run as the system account or a gMSA",
+      "pillars": [
+        "no-stored-passwords"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Server jobs run as the system account or as a group managed service account that the server has checked - no password is stored for either.",
+      "purpose": "Work in Active Directory or on file shares needs a domain account. Stored passwords for those accounts are the classic way a scheduler is attacked and the classic reason a job breaks when someone rotates them.",
+      "design": "Each server has its own page with its run-as accounts, script folders and jobs. To add a group managed service account, the page shows the exact steps for the domain controller and the server. The server then checks the account - that it exists, that this server may retrieve its password, that it holds Log on as a batch job, and that a test task ran as it - before any job may use it. ScheduleIT never grants that right itself. The New job form offers only the accounts the chosen server has verified.",
+      "business": "Domain work runs without a single stored password, and an account that is not ready is caught before the first night run, not during it.",
+      "screenshots": [
+        {
+          "file": "servers-1.png",
+          "caption": "A server's verified run-as account and its checks",
+          "alt": "A server panel listing SYSTEM and a group managed service account marked Verified, with each check it passed"
+        }
+      ]
+    },
+    {
+      "slug": "jobs-in-azure",
+      "title": "Jobs in Azure, no server needed",
+      "pillars": [
+        "one-place-for-every-job",
+        "runs-in-your-azure"
+      ],
+      "editions": [
+        "pro-single-tenant"
+      ],
+      "summary": "Work that only talks to Microsoft 365, Azure or an API runs as an approved package in Azure, on a shared runner with only the rights of its profile.",
+      "purpose": "Many scheduled scripts never touch a local disk - they read Entra ID, Intune or Azure. Keeping a server alive for them costs money and adds a machine with rights that has to be patched.",
+      "design": "A job can run an approved script package in Azure instead of on a server, on the shared runner of its rights profile, set up once for your installation. The package runs as a separate, unprivileged user with nothing in its environment, so it can never use the runner's own identity; the runner checks the package and its library versions against their approval, every file against its approved hash, before it runs. Run now and Stop act within about a minute, every schedule type works, run options reach the package, and every run records the ScheduleIT version that ran it. An installation can run all its jobs in Azure and never add a server. Jobs in Azure are not counted against the server limit of your edition.",
+      "business": "Cloud-only automation runs without a server to buy, patch or protect, and with rights you can read in one sentence.",
+      "screenshots": [
+        {
+          "file": "jobs-in-azure-1.png",
+          "caption": "A job that runs in Azure on the shared runner of its rights profile",
+          "alt": "A job panel for a Microsoft 365 report job showing that it runs in Azure on the shared runner with the Microsoft Graph read rights profile, with its schedule and next runs"
+        },
+        {
+          "file": "packages-approval-1.png",
+          "caption": "Approving a package for Azure shows the rights it will run with",
+          "alt": "The approve dialog listing in plain words what the package may read in Azure"
+        }
+      ]
+    },
+    {
+      "slug": "rights-profiles",
+      "title": "Read-only rights profiles in plain words",
+      "pillars": [
+        "only-approved-code",
+        "runs-in-your-azure"
+      ],
+      "editions": [
+        "pro-single-tenant"
+      ],
+      "summary": "A job in Azure gets exactly the rights of one profile - none, Microsoft Graph read, Intune read, Azure read or mail from one mailbox - shown in plain words.",
+      "purpose": "A script given broad Graph or Azure rights can do far more than its author intended, and the person approving it often cannot tell what it will be able to reach.",
+      "design": "Each shared runner holds one rights profile: none; Microsoft Graph read (users, group members, devices, organisation details); Intune read (managed devices, configuration, apps, service settings); Azure read on the resource groups you choose; or sending mail from one mailbox you choose. The profiles start read-only. The New job form and the approval screen show what a package will run with, in plain words, with an estimate of its monthly runs and minutes. Get Started shows which profiles are set up for your installation.",
+      "business": "The approver sees the blast radius before saying yes, and cloud jobs never hold more rights than their profile.",
+      "screenshots": [
+        {
+          "file": "rights-profiles-1.png",
+          "caption": "Get Started: the rights profiles of this installation and which are set up",
+          "alt": "The Get Started step for rights for Azure jobs, with a table of the profiles, what a job may reach with each, and whether it is set up"
+        }
+      ]
+    },
+    {
+      "slug": "script-packages",
+      "title": "Script packages",
+      "pillars": [
+        "only-approved-code"
+      ],
+      "editions": [
+        "pro-single-tenant"
+      ],
+      "summary": "Versioned scripts and libraries that ScheduleIT checks automatically, compares line by line, and runs exactly as approved.",
+      "purpose": "A script that anyone can edit is a script nobody can trust: a quiet change on a server changes what runs at night, and there is no record of which version ran.",
+      "design": "On the Packages page you write a script in the portal, upload a script file or a whole package, convert an existing script into a draft package, or deliver packages from your own private GitHub repository. Every saved version is checked within seconds - no PowerShell modules, no Windows PowerShell 5.1, no code built at run time, no hardcoded secrets, and the naming standard - with findings line by line. A saved version never changes: an edit is a new version. You can browse every file, compare any two versions, see what changed that matters for security and which jobs use a package. A package declares the values it needs, filled in once as a form; a version that still needs a value is shown as Needs input and never runs. Package code runs in PowerShell's ConstrainedLanguage mode, and each run checks every file against its approved hash.",
+      "business": "Scripts become reviewed, versioned software with a history, instead of files on a server that anyone with access can change.",
+      "screenshots": [
+        {
+          "file": "packages-1.png",
+          "caption": "The Packages page with a new version that waits for approval",
+          "alt": "A list of script packages with the version that runs now and a newer version waiting for approval, and the newer version's detail with its check result, files and compare"
+        }
+      ]
+    },
+    {
+      "slug": "two-person-approval",
+      "title": "Two-person approval with MFA",
+      "pillars": [
+        "only-approved-code",
+        "change-with-control"
+      ],
+      "editions": [
+        "pro-single-tenant"
+      ],
+      "summary": "A second SuperAdmin approves each package version, signed in with multifactor authentication, after seeing which jobs pick it up and ticking off every warning.",
+      "purpose": "If the person who writes a script can also release it, one mistake or one compromised account reaches every server.",
+      "design": "A second SuperAdmin approves a version, signed in with multifactor authentication, and the approval is bound to that exact version's hash. The database itself refuses an approval by the person who saved the version, unless single-admin mode is on - and then every such approval is marked. Before approving, the dialog shows which jobs will run the version, which values it still needs, the rights it gets in Azure, and every warning of the check, each with a tick box; every warning must be ticked off, and the ticks are recorded with the approval. Approvals are never changed or deleted. Revoking or withdrawing a version takes it off every server at once. The Developer role saves versions but never approves.",
+      "business": "No single person can put new code on your servers, and the record shows who approved what, knowing what.",
+      "screenshots": [
+        {
+          "file": "packages-approval-1.png",
+          "caption": "Approving a package version: the jobs that pick it up and the warning to tick off",
+          "alt": "The approve dialog for a package version with its hash, the rights it runs with in Azure, the library it uses, the jobs that will run it, its values, and a warning with a tick box"
+        }
+      ]
+    },
+    {
+      "slug": "github-delivery",
+      "title": "Packages from your own GitHub repository",
+      "pillars": [
+        "only-approved-code"
+      ],
+      "editions": [
+        "pro-single-tenant"
+      ],
+      "summary": "Developers work in branches and pull requests; a merge delivers the changed packages, each as a new version that is checked and waits for approval.",
+      "purpose": "Teams that already review code in GitHub should not have to copy scripts into another tool, and a deployment pipeline should not need a stored secret.",
+      "design": "Each pull request builds the changed packages and reports a broken one before the merge. A merge delivers them, and each becomes a new version that is checked and waits for approval. No secret is stored anywhere: GitHub signs in only from the repository's protected main-branch environment, and it can only drop a package into an inbox. A package is managed in exactly one place - the portal, your GitHub repository, or ScheduleIT for a managed package - and a version from anywhere else is refused. The repository carries a guide for AI coding assistants with the package rules and every function a package may call.",
+      "business": "Script changes follow the same review flow as the rest of your code, and still need a second person before they run.",
+      "screenshots": []
+    },
+    {
+      "slug": "dry-run",
+      "title": "Dry run and test run",
+      "pillars": [
+        "only-approved-code"
+      ],
+      "editions": [
+        "pro-single-tenant"
+      ],
+      "summary": "See what a package would change before it really runs, and let its author try an unapproved version once in Azure with no rights.",
+      "purpose": "A script that disables accounts or deletes files should be seen doing nothing first.",
+      "design": "A dry run shows what a package would change before it really runs; the run viewer lists the planned changes. A test run lets the author run a checked, unapproved version once, in Azure with no rights, once the rights profile without rights is set up for the installation.",
+      "business": "Risky automation is proven before it touches anything real.",
+      "screenshots": []
+    },
+    {
+      "slug": "live-logs",
+      "title": "Live logs",
+      "pillars": [
+        "know-when-it-needs-you"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "The log of a running job, live, from anywhere - with search, the tasks, the full run record and Run again.",
+      "purpose": "When a job misbehaves, the first question is what it is doing right now - and the answer used to be a remote desktop session to the right server.",
+      "design": "Every output line goes to the local log and, every few seconds, to the run's log in Azure, so the portal shows it live. A log viewer opened on a job switches by itself to the job's next run and follows it. The viewer marks errors and warnings, finds text, jumps to a line, shows only errors, the tasks, a dry run's planned changes, the trend or the run's full record, and copies or exports the log. When a server cannot send a finished run's result at once, it sends only the missing part of the log later, and records the run even when the log cannot be sent.",
+      "business": "Anyone with a role sees what a job is doing without a server login.",
+      "screenshots": [
+        {
+          "file": "run-log-1.png",
+          "caption": "A failed run's log, with the error and the next step",
+          "alt": "The run viewer showing a failed run with its job, server, account and exit code, and log lines with OK, warning and error markings"
+        }
+      ]
+    },
+    {
+      "slug": "run-history",
+      "title": "Run history and trends",
+      "pillars": [
+        "know-when-it-needs-you"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Every run with its duration, exit code, CPU and memory; a trend of each job's last 30 runs; full logs kept for 180 days.",
+      "purpose": "A job that slowly takes longer every week, or fails every second Monday, is only visible over time.",
+      "design": "History keeps every run with its duration, exit code, CPU and memory, filtered by job, status and period, and shows runs that were refused before they started with their error code. The run viewer's Trend shows a job's last 30 runs as two charts - duration and CPU - with failures marked, the median and the slowest 10 %. Every run records the ScheduleIT version that ran it. Full logs are kept for 180 days.",
+      "business": "Slow drift and recurring failures are spotted before they become an outage.",
+      "screenshots": [
+        {
+          "file": "history-1.png",
+          "caption": "The History page for the last 7 days",
+          "alt": "A bar chart of run durations coloured by result above a table of runs with start time, job, group, status, duration, exit code, who started it and the message"
+        },
+        {
+          "file": "run-trend-1.png",
+          "caption": "A job's last 30 runs: duration and CPU",
+          "alt": "The run viewer's Trend tab with tiles for median duration, slowest 10 %, runs succeeded and median CPU, two bar charts and a table of runs"
+        }
+      ]
+    },
+    {
+      "slug": "health",
+      "title": "Health",
+      "pillars": [
+        "know-when-it-needs-you"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Every setup check with its state and how to fix it, the database size, the agent on each server, and every open alert - also the ones not mailed.",
+      "purpose": "A scheduler that is half set up - no alert mailbox, a silent server, an update job without its rights - fails quietly at the worst moment.",
+      "design": "The Health page lists every setup check - the portal, the job list, the update job, the alert job, alert mail, servers, jobs, cloud jobs and the Invardia support link - with its state, the detail and who fixes it, plus the database size and the agent version on each server. It also lists every open alert, also the ones your alert level did not mail and why, and the alerts resolved in the last 7 days. The header shows a health light on every page.",
+      "business": "Problems with the scheduler itself are found by looking at one page, not by a missed backup.",
+      "screenshots": [
+        {
+          "file": "health-1.png",
+          "caption": "Health: the setup checks and the open and resolved alerts",
+          "alt": "Tiles for setup, database size and agent versions, a table of setup checks with state and details, and a table of alerts with level, state, first seen and last mail"
+        }
+      ]
+    },
+    {
+      "slug": "alert-mails",
+      "title": "Alert mails that explain, one per problem",
+      "pillars": [
+        "know-when-it-needs-you"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Each alert mail says what happened, the likely cause, what ScheduleIT already did and the one next step - one mail per problem, one reminder a day, one when it is resolved.",
+      "purpose": "Alert mail that repeats every hour, or only says job failed, trains people to ignore it.",
+      "design": "A problem - its kind and its job or server - keeps one open alert. It sends one mail, at most one still-happening reminder a day while it lasts, and one resolved mail when it clears, for example when the failing job succeeds again or the server reports again. Each mail says what happened, the likely cause read from the run's log and data - such as a script that wrote nothing until its time limit, a refused sign-in or right, a failed network call or a server that stopped reporting - what ScheduleIT already did, and the next step, with a button that opens the run, the job or the Servers page. Mails come from the one alert mailbox of your installation, and the subject starts with your environment's name. Alerts cover failed, timed-out, refused, missed, late and silent runs and silent servers. With Pro: a daily digest, quiet hours, findings mails and slow-run alerts.",
+      "business": "People act on alerts again, because each one is rare, specific and says what to do.",
+      "screenshots": [
+        {
+          "file": "health-1.png",
+          "caption": "Every alert, mailed or only recorded, on the Health page",
+          "alt": "A table of alerts with a failed run mailed, a slow run recorded but not mailed at the chosen alert level, and a late run resolved"
+        }
+      ]
+    },
+    {
+      "slug": "alert-levels",
+      "title": "Alert levels",
+      "pillars": [
+        "know-when-it-needs-you"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Critical only, Standard or Everything - for the whole installation and, if you like, per job group. Fewer mails, never fewer records.",
+      "purpose": "A backup team wants every warning about backups, while the rest of IT only wants to hear when something is broken.",
+      "design": "Under Settings > Mail & notifications > Alert level a SuperAdmin chooses Critical only (failed, timed-out, refused or blocked runs, a run or server that stopped reporting, a run result that never arrived, security), Standard (the default: also missed and late runs, findings and the daily summary) or Everything (also warnings such as a run that took much longer than usual), and a different level per job group. Critical alerts always go out. The change is in the audit trail and read back on the card. Alert recipients per job group are a Pro feature.",
+      "business": "Each team gets the amount of mail it wants, without losing the record of anything.",
+      "screenshots": [
+        {
+          "file": "settings-1.png",
+          "caption": "Mail & notifications: the alert mail, recipients per group and the alert level",
+          "alt": "The Settings page on Mail and notifications with the sender mailbox and recipients, the extra recipients per job group, and the alert level with a different level for one group"
+        }
+      ]
+    },
+    {
+      "slug": "audit-trail",
+      "title": "An audit trail nobody can edit",
+      "pillars": [
+        "change-with-control"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Every change and every refusal with who, from where, the target, the outcome and the value before and after - searchable, exportable and kept at least 13 months.",
+      "purpose": "When a job suddenly behaves differently, the question is who changed what, when and why - and a log the product itself can rewrite is no answer.",
+      "design": "Every change to the job list is checked, versioned and written to the audit trail with who made it, from where, and the value before and after; every version of the job list is kept. Refused requests, server enrollment, approvals, releases, security image updates and support sessions are recorded too. ScheduleIT's own parts may only add audit rows, never change or delete them, and the database audit records sign-ins and changes of roles, permissions, users and tables. The Audit page (SuperAdmins) searches, filters by time, category and outcome, exports the filtered result as CSV or prints it as evidence - both recorded in the audit too.",
+      "business": "Auditors and incident responders get a complete, tamper-resistant record without a second tool.",
+      "screenshots": [
+        {
+          "file": "audit-1.png",
+          "caption": "The Audit page: who changed what, and the change itself",
+          "alt": "A table of audit events with time, actor and source, action, target, outcome, what changed from before to after, and the reason"
+        }
+      ]
+    },
+    {
+      "slug": "roles",
+      "title": "Roles kept by Entra object id",
+      "pillars": [
+        "change-with-control"
+      ],
+      "editions": [
+        "community",
+        "pro-single-tenant"
+      ],
+      "summary": "Reader, Operator and SuperAdmin - plus Developer with Pro - kept under each person's Microsoft Entra object id, never under an address that can be reused.",
+      "purpose": "A role tied to a sign-in address can pass to the next person who gets that address.",
+      "design": "A Reader sees jobs, runs, servers and packages. An Operator also runs, stops and changes jobs, their schedules and rules, and the maintenance windows. A SuperAdmin also manages servers, users and settings, approves packages, removes jobs and reads the audit trail. A Developer (Pro) saves package versions and never approves. Roles are kept under the person's Entra object id; when you add someone, ScheduleIT first asks your directory who holds the address. You cannot remove your own SuperAdmin role, and approving a package needs a sign-in with multifactor authentication.",
+      "business": "Access matches the job each person does, and survives renames and reused addresses safely.",
+      "screenshots": [
+        {
+          "file": "users-roles-1.png",
+          "caption": "Users & roles: who may use ScheduleIT, and with which role",
+          "alt": "The Users and roles card with a person picker, a role list and the people with their roles"
+        }
+      ]
+    },
+    {
+      "slug": "get-started",
+      "title": "Get Started",
+      "pillars": [
+        "runs-in-your-azure"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "The setup one step at a time - administrators, alerts, your first server, portal availability, rights for jobs in Azure, the licence and support access.",
+      "purpose": "A new installation that skips a step - one administrator, no alert mailbox - only shows the gap on the night it matters.",
+      "design": "The first item in the menu walks through the setup: one page shows how many steps are done, a progress bar and one chip per step - done, required and still open, or optional. Each step saves exactly as the normal page does, with the same checks; a refused save stays on the step with the reasons under the fields. A step is done when the setting is really in place - for example two SuperAdmins or a working alert sender - never because someone ticked it. While a required step is open, your alert recipients get one reminder mail a day with a button straight to it. Get Started stays in the menu to change a setting the same way later.",
+      "business": "A new installation is production-ready in one sitting, and stays that way.",
+      "screenshots": [
+        {
+          "file": "get-started-1.png",
+          "caption": "Get Started: the steps, the progress and one step's form",
+          "alt": "The Get Started page with steps done and open, a progress bar, chips for each step and the form of the current step"
+        }
+      ]
+    },
+    {
+      "slug": "settings-page",
+      "title": "One Settings page, with More info on every setting",
+      "pillars": [
+        "change-with-control"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Every setting on one page with quick links per area; each save is read back and shown on its card, and More info explains the effect, the risk and the default.",
+      "purpose": "A setting buried in a config file, or saved without confirmation, is a setting nobody is sure of.",
+      "design": "Every setting is on one page, with quick links per area: Mail & notifications, Schedules & what runs, Licence & updates, Users & roles, and Web app. Each card saves through its own check, and says what was stored, that it did not land, or why it was refused. Next to the settings that need it, a More info button explains what the setting does, when it is on and off, the risk, what it needs and the default and recommended value. The header shows your environment's name, the edition, the update ring, a health light, the package versions waiting for approval and one search over jobs, servers and packages. Times are shown in your browser's time zone; numbers follow a format you choose, with a default for everyone; the theme follows your computer or is set to light or dark.",
+      "business": "Administrators change settings with confidence, knowing what each one does and that it took effect.",
+      "screenshots": [
+        {
+          "file": "settings-1.png",
+          "caption": "The Settings page with its quick links per area",
+          "alt": "The Settings page with quick links for Mail and notifications, Schedules, Licence and updates, Users and roles and Web app, and the alert mail cards"
+        }
+      ]
+    },
+    {
+      "slug": "editions-and-licence",
+      "title": "Editions and a licence that never stops a job",
+      "pillars": [
+        "runs-in-your-azure"
+      ],
+      "editions": [
+        "community",
+        "pro-single-tenant"
+      ],
+      "summary": "Community runs on up to 2 servers without a licence; Pro adds packages, jobs in Azure, advanced scheduling and alerting. A lapsed licence never stops what runs.",
+      "purpose": "A scheduler that stops running backups because a licence date passed is a risk in itself.",
+      "design": "Both editions run the same code; the licence decides which features are on, and every security feature is in both. Community is a complete scheduler on up to 2 Windows servers; Pro includes 5 servers, with packs of 10 more, and jobs in Azure are never counted. The licence is a signed document from Invardia that a Pro installation fetches by itself once Invardia approves it - nothing is pasted. ScheduleIT checks its signature, product, dates and that it belongs to your real tenant. The header and the Edition and licence card show the edition, how long it is valid and the servers used against the limit, with a warning from 90 %. After a licence ends, Pro keeps working through a 30-day grace period; after that nothing stops - running jobs keep their schedule, run now works and nothing is deleted - and only new Pro settings and Pro actions need the licence again. In the portal a Pro capability on a Community installation is shown and labelled Available in ScheduleIT Pro.",
+      "business": "Licensing can never cause an outage, and the edition you pay for is visible at a glance.",
+      "screenshots": [
+        {
+          "file": "edition-licence-1.png",
+          "caption": "Licence & updates: the edition, its validity and the servers in use",
+          "alt": "The Edition and licence card showing ScheduleIT Pro, valid dates, servers enrolled against the licence's limit, and that jobs in Azure are not counted"
+        }
+      ]
+    },
+    {
+      "slug": "signed-updates",
+      "title": "Signed releases and security image updates",
+      "pillars": [
+        "runs-in-your-azure",
+        "only-approved-code"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "Releases are signed by Invardia and checked before use; security updates of Microsoft's base images are rebuilt inside your installation without stopping a running job.",
+      "purpose": "An update channel is a path straight into every installation, so it must only ever carry what the vendor signed - and base-image patches must not wait for the next feature release.",
+      "design": "Your installation's update job asks Invardia for the newest release of its update ring, checks the signature against a key built into ScheduleIT, then the SHA-256, the size and that it is newer than the one applied, and applies it; the jobs in Azure and the agents check the signature again before they take their part. When Microsoft patches a base image, a security image update reaches your ring: your own image patch job rebuilds ScheduleIT's images in your registry on exactly the base images named, swaps only the image - a running job is never stopped - proves the portal and the next runs, and puts the previous images back if they do not prove it. Every step is in the audit trail and on the Security > Release timeline page. After an update the portal says whether it was a security update or a feature update, and Help > What's new lists every release.",
+      "business": "Updates arrive by themselves and can be trusted, and security patches never wait for a maintenance window.",
+      "screenshots": [
+        {
+          "file": "security-timeline-1.png",
+          "caption": "Security > Release timeline: the base images and each patch from detected to live",
+          "alt": "The base images of each part with their version and state, and a table of security image patches with the time each step was recorded and the outcome"
+        }
+      ]
+    },
+    {
+      "slug": "runs-in-your-azure",
+      "title": "Runs in your own Azure",
+      "pillars": [
+        "runs-in-your-azure",
+        "no-stored-passwords"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "The portal, the database and ScheduleIT's own jobs run in your subscription, each part as its own managed identity; your job list, logs and audit trail stay there.",
+      "purpose": "A hosted scheduler holds your scripts, logs and the keys to run them - in someone else's tenant.",
+      "design": "ScheduleIT is installed into your own Azure subscription as Azure Container Apps with its own Azure SQL database, storage account, container registry and Key Vault, by one installer that takes your tenant id and your subscription id. The portal runs behind Microsoft's built-in sign-in and checks every token again; by default it starts when someone opens it and costs nothing while nobody uses it. Each part signs in as its own managed identity with only the rights its work needs; no identity has a password or a client secret, storage shared keys are off, and the database accepts Microsoft Entra sign-in only. What the installation sends to Invardia - a health report, run records, the licence and release requests - is listed in the architecture page; logs, scripts, job secrets and the job list stay in your subscription.",
+      "business": "Your automation and its data stay under your control, on your own Azure bill.",
+      "screenshots": []
+    },
+    {
+      "slug": "invardia-support",
+      "title": "Support only as you allow it",
+      "pillars": [
+        "change-with-control"
+      ],
+      "editions": [
+        "community",
+        "pro-single-tenant"
+      ],
+      "summary": "Invardia's support app keeps no standing admin right: you choose none, read, troubleshoot or setup, and admin rights exist only during a session you allow, for at most 8 hours.",
+      "purpose": "Support sometimes needs to look inside, but a vendor with standing admin rights is a risk you carry every day.",
+      "design": "You set the support level for your installation in the Invardia portal. At read and above the support app is a read-only user in ScheduleIT's database. At troubleshoot or setup, a support session for a ticket makes it a database admin through a signed procedure, for at most 8 hours, enforced in the database also when Invardia cannot be reached; when the session ends, the admin right is removed and read back. Every session is audited by Invardia and by the database audit in your installation. Get Started and the Settings page show your level and whether a session is open.",
+      "business": "You get vendor support when you need it, without a standing door into your environment.",
+      "screenshots": []
+    },
+    {
+      "slug": "command-line",
+      "title": "The scheduleit command line",
+      "pillars": [
+        "one-place-for-every-job"
+      ],
+      "editions": [
+        "community"
+      ],
+      "summary": "List, run, stop, activate and deactivate jobs and follow a run live from a terminal, with the same checks and reasons as the portal.",
+      "purpose": "Administrators who live in PowerShell should not need a browser to start a job or follow its log.",
+      "design": "The scheduleit command line does the same work as the portal: list, run, stop, activate and deactivate jobs, and follow a run live. It signs in as you, needs a ScheduleIT role, and refuses what the server would refuse, with the same reasons as the portal, before it sends a command. Developers push packages with it, signing in through the browser.",
+      "business": "The scheduler fits into scripts and the habits of the people who run it.",
+      "screenshots": []
+    }
+  ]
+}

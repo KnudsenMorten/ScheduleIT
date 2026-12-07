@@ -1,0 +1,26 @@
+{
+  "version": "1.2.13",
+  "date": "2026-11-30",
+  "type": "feature",
+  "summary": "Releases reach you faster, and job scripts are locked more tightly.",
+  "new": [
+    {
+      "title": "Updates arrive within minutes",
+      "text": "A new version is applied a few minutes after release, instead of at the next 15-minute check. A wording fix ships on its own, straight away."
+    },
+    {
+      "title": "Every script in a job folder is locked",
+      "text": "A job that loads a whole folder of scripts is now locked to every file in it. A changed, added or removed file stops the job until an administrator approves it again."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The New mark on Help comes back",
+      "text": "If What's new could not be loaded at first, ScheduleIT tries again, so the blue New mark still shows."
+    },
+    {
+      "title": "Secret problems are reported more precisely",
+      "text": "A job secret counts as your configuration only when the key vault refused it. A sign-in or network problem is reported as a failure for us to look at."
+    }
+  ]
+}

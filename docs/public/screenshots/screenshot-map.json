@@ -1,0 +1,109 @@
+{
+  "today-board-1.png": [
+    "features-monitoring",
+    "operate",
+    "feature:today-board"
+  ],
+  "jobs-list-1.png": [
+    "features-jobs",
+    "feature:jobs-and-groups"
+  ],
+  "job-detail-1.png": [
+    "features-jobs",
+    "feature:jobs-and-groups",
+    "feature:schedules"
+  ],
+  "job-rules-1.png": [
+    "features-jobs",
+    "feature:job-rules"
+  ],
+  "new-job-form-1.png": [
+    "features-jobs",
+    "features-where-jobs-run",
+    "feature:new-job-form"
+  ],
+  "new-job-in-azure-1.png": [
+    "features-where-jobs-run",
+    "cloud-only",
+    "feature:new-job-form",
+    "feature:jobs-in-azure"
+  ],
+  "jobs-in-azure-1.png": [
+    "features-where-jobs-run",
+    "cloud-only",
+    "feature:jobs-in-azure"
+  ],
+  "rights-profiles-1.png": [
+    "features-where-jobs-run",
+    "cloud-only",
+    "feature:rights-profiles"
+  ],
+  "run-log-1.png": [
+    "features-monitoring",
+    "reference",
+    "feature:live-logs"
+  ],
+  "run-trend-1.png": [
+    "features-monitoring",
+    "feature:run-history"
+  ],
+  "history-1.png": [
+    "features-monitoring",
+    "feature:run-history"
+  ],
+  "servers-1.png": [
+    "features-where-jobs-run",
+    "feature:servers",
+    "feature:run-as-accounts"
+  ],
+  "health-1.png": [
+    "features-monitoring",
+    "operate",
+    "feature:health",
+    "feature:alert-mails"
+  ],
+  "audit-1.png": [
+    "security-design-approval-audit",
+    "feature:audit-trail"
+  ],
+  "packages-1.png": [
+    "features-script-packages",
+    "feature:script-packages"
+  ],
+  "packages-approval-1.png": [
+    "features-script-packages",
+    "security-design-approval-audit",
+    "feature:two-person-approval",
+    "feature:jobs-in-azure"
+  ],
+  "settings-1.png": [
+    "settings",
+    "features-platform",
+    "features-monitoring",
+    "feature:settings-page",
+    "feature:alert-levels"
+  ],
+  "maintenance-windows-1.png": [
+    "settings",
+    "features-jobs",
+    "feature:maintenance-windows"
+  ],
+  "users-roles-1.png": [
+    "settings",
+    "security-design-sign-in",
+    "feature:roles"
+  ],
+  "edition-licence-1.png": [
+    "features-platform",
+    "feature:editions-and-licence"
+  ],
+  "get-started-1.png": [
+    "features-platform",
+    "setup",
+    "feature:get-started"
+  ],
+  "security-timeline-1.png": [
+    "security-design-updates",
+    "feature:signed-updates"
+  ]
+}

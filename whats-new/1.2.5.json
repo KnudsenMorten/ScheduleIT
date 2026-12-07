@@ -1,0 +1,17 @@
+{
+  "version": "1.2.5",
+  "date": "2026-11-29",
+  "type": "feature",
+  "summary": "An urgent update reaches your install within minutes.",
+  "new": [
+    {
+      "title": "Update now",
+      "text": "When Invardia asks every install to update now, your install takes the release at once instead of at its next check."
+    },
+    {
+      "title": "Forced updates wait for your jobs",
+      "text": "A forced update stops running jobs first, never installs over one that will not stop, and reports the result straight away."
+    }
+  ],
+  "fixes": []
+}

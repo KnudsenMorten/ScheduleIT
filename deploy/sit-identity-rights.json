@@ -1,0 +1,412 @@
+{
+  "version": 1,
+  "product": "scheduleit",
+  "code": "sit",
+  "roles": [
+    {
+      "role": "host",
+      "identity": "",
+      "job": "",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "Storage Table Data Contributor@<st>",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Blob Data Reader@<st>/containers/releases",
+          "Storage Blob Data Reader@<st>/containers/config"
+        ],
+        "graph": [],
+        "exchange": []
+      }
+    },
+    {
+      "role": "updater",
+      "identity": "id-sit-updater",
+      "job": "caj-sit-updater",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Contributor@<st>/containers/releases [condition: pro-channel]",
+          "Storage Table Data Contributor@<st>/tables/hosts",
+          "Storage Table Data Contributor@<st>/tables/audit",
+          "Storage Table Data Contributor@<st>/tables/runs",
+          "Storage Table Data Contributor@<st>/tables/commands",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-intune-check [only jobs whose identity holds nothing the updater lacks; every other caj-sit-* is separated by design (an override start runs under the job's identity)]",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Blob Data Reader@<st>/containers/config",
+          "Role Based Access Control Administrator@<st> [condition: may only add/remove Storage Table Data Contributor + Storage Blob Data Contributor for ServicePrincipal principals]",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-proof [only jobs whose identity holds nothing the updater lacks; every other caj-sit-* is separated by design (an override start runs under the job's identity)]",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-none",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-graph-read",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-intune-read",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-azure-reader",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-mail-send",
+          "Storage Queue Data Message Sender@<st>/queues/sit-imagepatch [Invardia ruling 2026-12-05: within EVENTS-WAKE-1 / STANDING-PERMISSION-1, a dedicated queue, never a package runner's queue; wakes the install's own image patch job with the signed image-only release (a queue right, never a right on that job); customer installs, 1.2.23]",
+          "Key Vault Secrets User@<kv>/secrets/invardia-install-key",
+          "Key Vault Secrets User@<kv>/secrets/invardia-licence",
+          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-install-key [claims and stores its own install key, UPLINK; the only reader; customer installs, 1.2.18]",
+          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-licence [the approved licence, UPLINK; the only reader; customer installs, 1.2.18]",
+          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-licence-pull-token [the licence request's pull token, UPLINK; the only reader; customer installs, 1.2.18]",
+          "Container Apps Contributor@<ca>/ca-sit-web",
+          "ScheduleIT SQL Audit Writer (<t>)@<sql> [custom role, named per install with its global token <t> (a role name is unique per tenant): extendedAuditingSettings read/write + server/database read only; owner 2026-12-05 + Invardia ruling: narrower than SQL Security Manager, which includes firewall and Entra-only]",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-updater [only jobs whose identity holds nothing the updater lacks; every other caj-sit-* is separated by design (an override start runs under the job's identity)]",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-events [only jobs whose identity holds nothing the updater lacks; every other caj-sit-* is separated by design (an override start runs under the job's identity)]"
+        ],
+        "graph": [],
+        "exchange": []
+      }
+    },
+    {
+      "role": "commands",
+      "identity": "id-sit-commands",
+      "job": "caj-sit-commands",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Reader@<st>/containers/releases",
+          "Storage Blob Data Reader@<st>/containers/config",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Table Data Contributor@<st>/tables/runs",
+          "Storage Table Data Contributor@<st>/tables/commands",
+          "Storage Queue Data Message Processor@<st>/queues/sit-commands",
+          "Storage Queue Data Reader@<st>/queues/sit-commands",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-intune-check",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-dismiss-riskyuser",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-proof",
+          "Storage Blob Data Contributor@<st>/containers/sit-pkg-inbox",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-none",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-graph-read",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-intune-read",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-azure-reader",
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-mail-send"
+        ],
+        "graph": [
+          "User.ReadBasic.All [owner decision 41752ba0, granted 2026-12-05T03:14:19Z (framework PEOPLE-SEARCH-1 point 5 + RIGHTS-1): APPLICATION permission on id-sit-commands only; on an install where it is not granted yet a directory lookup ends as 'notgranted', the portal says so and the people ScheduleIT knows still work. The narrowest that works: the basic profile only (id, displayName, userPrincipalName, mail) - enough for /users?$filter=startswith(displayName|userPrincipalName|mail,'x') and 'userPrincipalName in (...)'; never User.Read.All or Directory.Read.All. Groups (GroupMember.Read.All) are NOT asked: no ScheduleIT field picks a group]"
+        ],
+        "exchange": []
+      }
+    },
+    {
+      "role": "web",
+      "identity": "id-sit-web",
+      "job": "ca-sit-web",
+      "internetFacing": true,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Table Data Reader@<st>",
+          "Storage Table Data Contributor@<st>/tables/commands",
+          "Storage Table Data Contributor@<st>/tables/roles",
+          "Storage Table Data Contributor@<st>/tables/audit",
+          "Storage Table Data Contributor@<st>/tables/hosts",
+          "Storage Blob Data Reader@<st>/containers/releases",
+          "Storage Blob Data Reader@<st>/containers/config",
+          "Storage Blob Data Reader@<st>/containers/logs",
+          "Storage Blob Data Contributor@<st>/containers/sit-signin-sessions",
+          "Storage Queue Data Message Sender@<st>/queues/sit-commands"
+        ],
+        "graph": [],
+        "exchange": []
+      }
+    },
+    {
+      "role": "watcher",
+      "identity": "id-sit-watcher",
+      "job": "caj-sit-watcher",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Reader@<st>/containers/releases",
+          "Storage Table Data Reader@<st>",
+          "Storage Blob Data Reader@<st>/containers/config",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Table Data Contributor@<st>/tables/alerts",
+          "Storage Table Data Contributor@<st>/tables/runs",
+          "Key Vault Secrets User@<kv>/secrets/invardia-install-key"
+        ],
+        "graph": [],
+        "exchange": [
+          "Application Mail.Send @ <mailbox>"
+        ]
+      }
+    },
+    {
+      "role": "image-patch",
+      "identity": "id-sit-imagepatch",
+      "job": "caj-sit-imagepatch",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Container Registry Tasks Contributor@<acr>",
+          "Storage Queue Data Message Processor@<st>/queues/sit-imagepatch [Invardia ruling 2026-12-05: within EVENTS-WAKE-1 / STANDING-PERMISSION-1, a dedicated queue, never a package runner's queue; takes its wake off its own queue; customer installs, 1.2.23]",
+          "Storage Queue Data Reader@<st>/queues/sit-imagepatch [Invardia ruling 2026-12-05: within EVENTS-WAKE-1 / STANDING-PERMISSION-1, a dedicated queue, never a package runner's queue; the Event trigger's queue count; customer installs, 1.2.23]",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-updater",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-watcher",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-commands",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-dismiss-riskyuser",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-intune-check",
+          "Container Apps Contributor@<ca>/ca-sit-web",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-proof",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-watch-apis",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-events",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-none",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-graph-read",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-intune-read",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-azure-reader",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-mail-send"
+        ],
+        "graph": [],
+        "exchange": []
+      }
+    },
+    {
+      "role": "pkg-none",
+      "identity": "id-sit-pkg-none",
+      "job": "",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Reader@<st>/containers/releases",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Queue Data Message Processor@<st>/queues/sit-pkg-none",
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-none"
+        ],
+        "graph": [],
+        "exchange": []
+      },
+      "sharedRunner": {
+        "profile": "none",
+        "queue": "sit-pkg-none",
+        "containerJob": "caj-sit-pkg-none",
+        "tokens": [],
+        "cpu": 0.5,
+        "memory": "1Gi",
+        "plain": "No access to Microsoft 365, Entra ID, Intune, Azure or mail.",
+        "plainRights": [
+          "Runs the approved package only; it cannot read or change anything in your tenant or subscription"
+        ]
+      }
+    },
+    {
+      "role": "pkg-graph-read",
+      "identity": "id-sit-pkg-graph-read",
+      "job": "",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Queue Data Message Processor@<st>/queues/sit-pkg-graph-read",
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-graph-read"
+        ],
+        "graph": [
+          "User.Read.All",
+          "GroupMember.Read.All",
+          "Device.Read.All",
+          "Organization.Read.All"
+        ],
+        "exchange": []
+      },
+      "sharedRunner": {
+        "profile": "graph-read",
+        "queue": "sit-pkg-graph-read",
+        "containerJob": "caj-sit-pkg-graph-read",
+        "tokens": [
+          "https://graph.microsoft.com"
+        ],
+        "cpu": 0.5,
+        "memory": "1Gi",
+        "plain": "Reads users, groups, devices and organisation details in Microsoft Entra ID. Cannot change anything.",
+        "plainRights": [
+          "Read all users' profiles",
+          "Read every group's members and basic details (not group content, settings or conversations)",
+          "Read all devices",
+          "Read the organisation's details"
+        ]
+      }
+    },
+    {
+      "role": "pkg-intune-read",
+      "identity": "id-sit-pkg-intune-read",
+      "job": "",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Queue Data Message Processor@<st>/queues/sit-pkg-intune-read",
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-intune-read"
+        ],
+        "graph": [
+          "DeviceManagementManagedDevices.Read.All",
+          "DeviceManagementConfiguration.Read.All",
+          "DeviceManagementApps.Read.All",
+          "DeviceManagementServiceConfig.Read.All"
+        ],
+        "exchange": []
+      },
+      "sharedRunner": {
+        "profile": "intune-read",
+        "queue": "sit-pkg-intune-read",
+        "containerJob": "caj-sit-pkg-intune-read",
+        "tokens": [
+          "https://graph.microsoft.com"
+        ],
+        "cpu": 0.5,
+        "memory": "1Gi",
+        "plain": "Reads Intune: managed devices, configuration and compliance policies, apps and connectors. Cannot change anything.",
+        "plainRights": [
+          "Read managed devices in Intune",
+          "Read Intune configuration and compliance policies",
+          "Read Intune apps",
+          "Read Intune service settings and connectors"
+        ]
+      }
+    },
+    {
+      "role": "pkg-azure-reader",
+      "identity": "id-sit-pkg-azure-reader",
+      "job": "",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Queue Data Message Processor@<st>/queues/sit-pkg-azure-reader",
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-azure-reader",
+          "Reader@<pkg-reader-rgs>"
+        ],
+        "graph": [],
+        "exchange": []
+      },
+      "sharedRunner": {
+        "profile": "azure-reader",
+        "queue": "sit-pkg-azure-reader",
+        "containerJob": "caj-sit-pkg-azure-reader",
+        "tokens": [
+          "https://management.azure.com"
+        ],
+        "cpu": 0.5,
+        "memory": "1Gi",
+        "plain": "Reads the settings of the Azure resources in the resource groups this installation names. Cannot read secrets or keys, and cannot change anything.",
+        "plainRights": [
+          "Read the Azure resources and their settings in the named resource groups only (Azure Reader; by default this installation's own)",
+          "No keys, secrets or data inside storage accounts and databases"
+        ]
+      }
+    },
+    {
+      "role": "pkg-mail-send",
+      "identity": "id-sit-pkg-mail-send",
+      "job": "",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Queue Data Message Processor@<st>/queues/sit-pkg-mail-send",
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-mail-send"
+        ],
+        "graph": [],
+        "exchange": [
+          "Application Mail.Send @ <pkg-mailbox> (Exchange RBAC for Applications: a management scope of that ONE mailbox, New-ManagementRoleAssignment -Role 'Application Mail.Send' -CustomResourceScope; the mailbox is named per install in internal/azure-base.json pkgMailbox before the deploy)"
+        ]
+      },
+      "sharedRunner": {
+        "profile": "mail-send",
+        "queue": "sit-pkg-mail-send",
+        "containerJob": "caj-sit-pkg-mail-send",
+        "tokens": [
+          "https://graph.microsoft.com"
+        ],
+        "cpu": 0.5,
+        "memory": "1Gi",
+        "plain": "Sends mail from one shared mailbox that your administrator chose. Cannot read mail and cannot send as anyone else.",
+        "plainRights": [
+          "Send mail as one chosen shared mailbox only",
+          "No mailbox reading, no other mailbox"
+        ]
+      }
+    },
+    {
+      "role": "support",
+      "identity": "id-sit-support",
+      "job": "caj-sit-support",
+      "internetFacing": false,
+      "customerOnly": true,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Blob Data Reader@<st>/containers/releases",
+          "Storage Blob Data Contributor@<st>/containers/logs",
+          "Storage Table Data Contributor@<st>/tables/runs",
+          "Storage Queue Data Message Processor@<st>/queues/sit-support [takes and deletes the one support request; customer installs, 1.2.18]",
+          "Storage Queue Data Reader@<st>/queues/sit-support [the queue length for its own event trigger; customer installs, 1.2.18]"
+        ],
+        "graph": [],
+        "exchange": []
+      }
+    },
+    {
+      "role": "support-app",
+      "identity": "",
+      "job": "",
+      "internetFacing": false,
+      "customerOnly": true,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "Storage Queue Data Message Sender@<st>/queues/sit-support [sends the one support request to caj-sit-support; standing, with the customer's consent; customer installs, 1.2.18]"
+        ],
+        "graph": [],
+        "exchange": []
+      }
+    },
+    {
+      "role": "deploy",
+      "identity": "",
+      "job": "",
+      "internetFacing": false,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "Storage Blob Data Contributor@<st>/containers/releases",
+          "Key Vault Secrets Officer@<kv>"
+        ],
+        "graph": [],
+        "exchange": []
+      }
+    }
+  ]
+}

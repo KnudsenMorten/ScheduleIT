@@ -1,0 +1,26 @@
+{
+  "version": "1.2.1",
+  "date": "2026-11-29",
+  "type": "feature",
+  "summary": "Security has its own menu area, and package status is easier to read.",
+  "new": [
+    {
+      "title": "Security is its own menu area",
+      "text": "The security image release overview is the tab Release timeline under Security."
+    },
+    {
+      "title": "One plain status per package",
+      "text": "Each package shows what runs now and what a newer version waits for, for example approval."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Cloud jobs run only released code",
+      "text": "A cloud job runs only the released, checked job code."
+    },
+    {
+      "title": "Smaller fixes and improvements",
+      "text": "Job details are simpler to read."
+    }
+  ]
+}

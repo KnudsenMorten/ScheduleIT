@@ -1,0 +1,38 @@
+ScheduleIT Pro -- proprietary components
+Copyright (c) 2026 Morten Knudsen. All rights reserved.
+
+The components below are ScheduleIT Pro components. They are NOT covered by LICENSE (PolyForm Shield 1.0.0).
+They are included in the public copy of ScheduleIT, but switched off by the licence check, and are licensed
+only under a separate commercial agreement with the licensor (a ScheduleIT Pro licence). You may not copy,
+change, share, enable or use them, or bypass, remove or change their licence check, without such an agreement.
+Where a file holds both Community and Pro parts, only its Pro parts (those the licence check switches) are
+covered here; its Community parts are licensed under LICENSE.
+
+Licences: https://invardia.com/pricing/ (buy: https://invardia.com/order/) -- delivered by mail and in https://portal.invardia.com/ > Licences.
+Support for licensed customers: support@invardia.com (a ticket per mail) or https://portal.invardia.com/ > Support. Contact: info@invardia.com.
+Invardia is a brand owned and operated by 2LINKIT, a company founded and owned by Morten Knudsen.
+All agreements, licences and invoices for ScheduleIT are issued by 2LINKIT, Strandvejen 21A, 6000 Kolding, Denmark (VAT no. DK39208032).
+
+PRO COMPONENTS (switched off in the Community edition)
+
+  cloud/Dockerfile.pkgrun
+  cloud/jobs/sit/Invoke-SitPackageRun.ps1
+  cloud/runner/Invoke-SitSharedRunner.ps1
+  cloud/runner/Test-SitIsolation.ps1
+  deploy/Grant-SitTrigger.ps1
+  src/ScheduleIT/ScheduleIT.Cloud.ps1
+  src/ScheduleIT/ScheduleIT.Package.ps1
+  src/cli/ScheduleIT.PackageCli.ps1
+  web/src/Convert.cs
+  web/src/Packages.cs
+  web/src/RemoteTrigger.cs
+  cloud/jobs/sit/Invoke-SitCommands.ps1 (the Pro parts, switched by the licence)
+  cloud/jobs/sit/Invoke-SitWatcher.ps1 (the Pro parts, switched by the licence)
+  cloud/runner/Invoke-SitCloudJob.ps1 (the Pro parts, switched by the licence)
+  deploy/Deploy-SitCloudJobs.ps1 (the Pro parts, switched by the licence)
+  src/ScheduleIT/ScheduleIT.Alerts.ps1 (the Pro parts, switched by the licence)
+  src/ScheduleIT/ScheduleIT.Schedule.ps1 (the Pro parts, switched by the licence)
+  src/runner/Invoke-SitJob.ps1 (the Pro parts, switched by the licence)
+  src/runner/Start-SitAgent.ps1 (the Pro parts, switched by the licence)
+  web/src/Program.cs (the Pro parts, switched by the licence)
+  web/src/wwwroot/app.js (the Pro parts, switched by the licence)

@@ -1,0 +1,13 @@
+{
+  "version": "1.2.10",
+  "date": "2026-11-30",
+  "type": "fix-only",
+  "summary": "Your job list no longer holds a vendor-only job.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Retirement watch moved to the vendor",
+      "text": "The weekly check for retiring Microsoft services runs only at the vendor. It is no longer in your job list."
+    }
+  ]
+}

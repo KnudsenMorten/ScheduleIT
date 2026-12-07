@@ -1,0 +1,13 @@
+{
+  "version": "1.2.8",
+  "date": "2026-11-30",
+  "type": "feature",
+  "summary": "ScheduleIT acts on messages from Invardia support by itself.",
+  "new": [
+    {
+      "title": "Messages from Invardia support",
+      "text": "Your install reads its support messages from Invardia. It runs the daily documentation check when asked and leaves anything needing action to Invardia."
+    }
+  ],
+  "fixes": []
+}

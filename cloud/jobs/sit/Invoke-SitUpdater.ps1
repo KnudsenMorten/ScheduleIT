@@ -1,0 +1,452 @@
+#Requires -Version 7.2
+<#
+  Invoke-SitUpdater.ps1 -- caj-sit-updater (every 15 min, owner 2026-11-24; no ingress). Turns portal decisions about SERVERS into access:
+    Enrolling   -> grant the server's managed identity exactly the 'host' role's Azure rights (from the rights file in
+                   this image), then State = Active
+    Uninstalled -> (the agent removed itself) revoke those rights, then State = Removed
+    Revoke      -> (force remove: server gone) revoke now, then State = Removed
+  Its own right to do this is a role-assignment right ON THE STORAGE ACCOUNT ONLY, limited by an Azure ABAC condition to
+  exactly these data roles for service principals (deploy/sit-identity-rights.json, role 'updater').
+  It also applies the portal's availability choice to ca-sit-web (WEBAPP-ALWAYSON-APPLY-1; Container Apps Contributor on
+  that app alone). Since 1.2.22 (owner 2026-12-05 "Approve (Recommended)") it keeps the SQL audit (SECURITY-BASELINE-1 P8;
+  the custom role ScheduleIT SQL Audit Writer on the install's SQL server) and the run limit of its own four jobs (JOB-RUN-LIMIT;
+  Container Apps Jobs Contributor only on caj-sit-updater, -events, -intune-check and -pkg-proof; Invardia 2026-12-05), each
+  read back and audited, and asks the mail-send runner once a day for its scope check (ONE-SENDER-1 point 5).
+  Environment: SIT_STORAGE, SIT_STORAGE_ID (ARM id), AZURE_CLIENT_ID; SIT_IDENTITY_NAMES, SIT_TENANT_ID, SIT_HOST_APPID,
+  SIT_KEEP_AUDITED, SIT_SQL_AUDIT_CUSTOMER_TARGET (the SQL audit); SIT_PKG_MAILSEND.
+#>
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot '../../ScheduleIT.Common/ScheduleIT.Common.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot '../../ScheduleIT/ScheduleIT.psm1') -Force
+$auth = New-SitAuth -ManagedIdentity -ClientId $env:AZURE_CLIENT_ID
+# schema + grants of this release (framework §12.23 P4 / P9): one query when nothing changed; applied by the updater's
+# DDL right + the signed sit.usp_ApplyGrant once Invardia has applied deploy/sql/003-updater-ddl.sql
+$sqlDir = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'repo/deploy/sql'
+if ((Test-SitSqlStore) -and (Test-Path (Join-Path $sqlDir 'grants.json'))) {
+    try {
+        if (@(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sit.usp_ApplyGrant') AS id")[0].id) { $s = Update-SitSchema -SqlDir $sqlDir -Auth $auth; if ($s -notmatch 'already applied') { Write-SitLog $s OK } }
+    } catch { Write-SitLog "schema update: $($_.Exception.Message)" WARN }
+}
+# the audit trail's 13-month retention (framework AUDIT-1.3): every run; the database removes whole months older than 13
+# full months only, and records it (sit.usp_AuditPurge). Before the schema has the procedure, nothing to do.
+if (Test-SitSqlStore) {
+    try {
+        if (@(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sit.usp_AuditPurge') AS id")[0].id) { $ar = Invoke-SitAuditRetention -By 'caj-sit-updater' -Auth $auth; if ($ar -notmatch 'nothing older') { Write-SitLog $ar OK } }
+    } catch { Write-SitLog "ACTION REQ: audit retention failed: $(($_.Exception.Message -split "`n")[0])" WARN }
+}
+$acct = $env:SIT_STORAGE; $stId = $env:SIT_STORAGE_ID; $arm = 'https://management.azure.com'
+$rights = Get-Content '/app/sit-identity-rights.json' -Raw | ConvertFrom-Json
+$hostRights = @(($rights.roles | Where-Object role -eq 'host').rights.azure | ForEach-Object { $n, $s = $_ -split '@', 2; @{ role = $n.Trim(); scope = $s.Trim() } })
+# a server's rights are on the storage account or one of its blob containers (review 2026-11-28: no server writes
+# releases or config, so a process on a server can never replace the agent release)
+foreach ($r in $hostRights) {
+    if ($r.scope -eq '<st>') { $r.id = $stId }
+    elseif ($r.scope -match '^<st>/containers/([a-z0-9-]{3,63})$') { $r.id = "$stId/blobServices/default/containers/$($Matches[1])" }
+    else { throw "the host role names the scope '$($r.scope)'; the updater only grants on the storage account or one of its containers" }
+}
+
+$roleIds = @{}
+function RoleId([string]$name) {
+    if (-not $roleIds.ContainsKey($name)) {
+        $f = [uri]::EscapeDataString("roleName eq '$name'")
+        $rd = @((Invoke-SitRest -Uri "$arm$stId/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01&`$filter=$f" -Auth $auth).value)
+        if ($rd.Count -ne 1) { throw "role '$name' not found" }
+        $roleIds[$name] = $rd[0].id
+    }
+    $roleIds[$name]
+}
+# the updater's audit rows (framework AUDIT-1): also handed to the release / licence / forced-update functions as their
+# -Audit scriptblock (param Action, Details, More: Target, Outcome, Actor, Reason, Before, After, CorrelationId). A change a
+# PERSON asked for (a forced update) names that person as the actor; everything else is the job.
+# AUDIT-1.1 (1.2.21 review F2 M2): every row carries this run (RunId = the Container Apps execution name); a row the job
+# writes for a person's change records appliedBy = the job AND jobRun = this run; ErrorText = the error of an error /
+# refused row.
+$jobRun = "$env:CONTAINER_APP_JOB_EXECUTION_NAME"
+function Audit([string]$Action, [string]$Details, [hashtable]$More = @{}) {
+    $a = @{ Action = $Action; Details = $Details; ActorSource = 'job'; Account = $acct; Auth = $auth
+        Actor = $(if ($More['Actor']) { "$($More.Actor)" } else { 'caj-sit-updater' }); Target = $(if ($More['Target']) { "$($More.Target)" } else { $Action.Split('.')[0] }) }
+    foreach ($k in 'Outcome', 'ErrorText', 'Reason', 'Before', 'After', 'CorrelationId') { if ($More.ContainsKey($k) -and $null -ne $More[$k]) { $a[$k] = $More[$k] } }
+    if ($jobRun) { $a.RunId = $jobRun }
+    if ($More['Actor']) { $a.After = @{ appliedBy = 'caj-sit-updater'; jobRun = $jobRun; request = $a['After'] } }
+    $null = Write-SitAudit @a
+}
+function Set-Host($h, [string]$state, [hashtable]$extra = @{}) {
+    $e = @{}; foreach ($p in $h.PSObject.Properties) { $e[$p.Name] = $p.Value }
+    $e.State = $state; $e.ChangedBy = 'caj-sit-updater'; $e.ChangedUtc = [datetime]::UtcNow
+    foreach ($k in $extra.Keys) { $e[$k] = $extra[$k] }
+    Set-SitTableEntity -Account $acct -Table hosts -Entity $e -Auth $auth
+}
+
+# 1.2.22 (security review B2): the app ids that always stay fully audited and can never be a server - the deploy principal,
+# the SQL server's Entra admin and the Support app (SIT_KEEP_AUDITED, from the deploy), this job itself, and every identity
+# of the install (SIT_IDENTITY_NAMES)
+$installIds = ConvertFrom-SitIdentityNames "$env:SIT_IDENTITY_NAMES"
+$keepAudited = @(ConvertFrom-SitKeepAudited "$env:SIT_KEEP_AUDITED") + @(ConvertFrom-SitKeepAudited "$env:AZURE_CLIENT_ID")
+# the container jobs this job holds Container Apps Jobs Contributor on (Invardia ruling 2026-12-05: only its own four)
+$ownJobs = @(Get-SitUpdaterJobs -Rights $rights)
+$todo = @(Get-SitTableEntity -Account $acct -Table hosts -Filter "PartitionKey eq 'host'" -Auth $auth | Where-Object { $_.State -in 'Enrolling', 'Uninstalled', 'Revoke' })
+Write-SitLog "$($todo.Count) server(s) to process"
+$failed = 0
+foreach ($h in $todo) {
+    $p = "$($h.PrincipalId)"
+    try {
+        if ($h.State -eq 'Enrolling') {
+            if ($p -notmatch '^[0-9a-f-]{36}$') { throw 'no valid principal id' }
+            # a server row anyone with table access can write never makes one of the install's own identities a server
+            if (Test-SitKeptAuditedId -AppId "$($h.AppId)" -KeepAudited $keepAudited -Identities $installIds) { throw "the app id $($h.AppId) is one of the install's own identities - it is never enrolled as a server" }
+            foreach ($r in $hostRights) {
+                $name = [guid]::new([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes("$($r.id)|$p|$($r.role)".ToLowerInvariant()))).ToString()
+                try {
+                    Invoke-SitRest -Method PUT -Uri "$arm$($r.id)/providers/Microsoft.Authorization/roleAssignments/$name`?api-version=2022-04-01" -Auth $auth `
+                        -Body @{ properties = @{ roleDefinitionId = (RoleId $r.role); principalId = $p; principalType = 'ServicePrincipal' } } | Out-Null
+                } catch { if ("$_" -notmatch 'RoleAssignmentExists') { throw } }
+            }
+            # its database user, through the ONE signed procedure (framework §12.23 P4) - the updater holds no user-admin right
+            if (Test-SitSqlStore) {
+                if ("$($h.AppId)" -notmatch '^[0-9a-f-]{36}$') { throw 'no app id recorded at enrollment - the server cannot get its database user' }
+                Invoke-SitSql -NonQuery -Auth $auth -Parameters @{ n = [string]$h.RowKey; a = [string]$h.AppId } -Query 'EXEC sit.usp_SetHostUser @name = @n, @appId = @a' | Out-Null
+            }
+            Set-Host $h 'Active' @{ GrantedUtc = [datetime]::UtcNow }
+            Audit 'host.grant' "$($h.RowKey): $p granted $(($hostRights.role) -join ' + ') on $acct" @{ Target = "host|$($h.RowKey)"; After = @{ principalId = $p; roles = @($hostRights.role) } }
+            Write-SitLog "$($h.RowKey): access granted -> Active" OK
+        } else {
+            $ras = @((Invoke-SitRest -Uri "$arm$stId/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=$([uri]::EscapeDataString("principalId eq '$p'"))" -Auth $auth).value)
+            # every host role on the account or one of its containers (also the account-wide Blob Data Contributor a
+            # server got before 2026-11-28), never anything else
+            $mine = @(@($hostRights | ForEach-Object { RoleId $_.role }) + (RoleId 'Storage Blob Data Contributor') | Select-Object -Unique)
+            foreach ($ra in $ras) {
+                $sc = "$($ra.properties.scope)"
+                if (-not ($sc -eq $stId -or $sc -like "$stId/blobServices/default/containers/*") -or $ra.properties.roleDefinitionId -notin $mine) { continue }
+                Invoke-SitRest -Method DELETE -Uri "$arm$($ra.id)?api-version=2022-04-01" -Auth $auth | Out-Null
+            }
+            if (Test-SitSqlStore) { Invoke-SitSql -NonQuery -Auth $auth -Parameters @{ n = [string]$h.RowKey } -Query 'EXEC sit.usp_SetHostUser @name = @n, @remove = 1' | Out-Null }
+            Set-Host $h 'Removed' @{ RevokedUtc = [datetime]::UtcNow }
+            Audit 'host.revoke' "$($h.RowKey): $p access to $acct removed ($($h.State))" @{ Target = "host|$($h.RowKey)"; Before = @{ principalId = $p; state = "$($h.State)" } }
+            Write-SitLog "$($h.RowKey): access revoked -> Removed" OK
+        }
+    } catch { $failed++; Write-SitLog "$($h.RowKey): $($h.State) failed: $($_.Exception.Message)" ERROR }
+}
+# ---- the edition (EDITIONS-1): FIRST, before the cloud commands below read it (review 1.2.17, high). The licence from
+# the install's own vault, verified HERE with the pinned licensing keys against the REAL tenant of this job's own token,
+# published as releases/edition.json on every run (Community included) for the portal, the agents, the commands job and
+# the watcher. A licence or tenant that cannot be read keeps the published edition (never a downgrade by accident). The
+# licence text never reaches a log.
+$kv = if ($env:SIT_KEYVAULT) { $env:SIT_KEYVAULT } elseif ("$acct" -match '^stsit([0-9a-f]{6})$') { "kv-sit-$($Matches[1])" }
+if ($kv) {
+    try {
+        $ed = Publish-SitEdition -Account $acct -VaultName $kv -Auth $auth
+        Write-SitLog "edition: $($ed.edition) ($($ed.status)$(if ($ed.validTo) { ", valid to $($ed.validTo)" })$(if ($null -ne $ed.serverLimit) { ", $($ed.serverLimit) servers" }))" OK
+        # a server limit the licence states but that is not a whole number: new servers are refused, running ones keep
+        # running - REPORTED as a failed run until Invardia corrects the licence (owner 2026-12-01)
+        if ("$($ed.limitProblem)") { $failed++; Write-SitLog "edition: $($ed.limitProblem) - new servers are refused until Invardia corrects the licence; enrolled servers keep running" ERROR }
+    } catch { $failed++; Write-SitLog "edition: $(($_.Exception.Message -split "`n")[0])" ERROR }
+}
+# ---- cloud run / stop (commands partition 'cloud'): the FALLBACK worker. caj-sit-commands carries them out within
+# seconds of the portal's wake-up message; whatever is still queued (no wake-up, CLI, a failed commands run) is done here
+# within 15 min. Each command is claimed first (Invoke-SitCloudCommand), so the two never act twice on one command.
+$rgId = ($stId -split '/providers/')[0]
+$list = Read-SitJobListBlob -Account $acct -Auth $auth -AsHashtable
+# only on its own jobs (1.2.22): a run / stop of any other container job stays Queued for caj-sit-commands
+Invoke-SitCloudCommand -Account $acct -ResourceGroupId $rgId -JobList $list -Worker 'caj-sit-updater' -Auth $auth -OnlyJobs $ownJobs | Out-Null
+
+# ---- the SHARED Azure runner (ADMIN-UX-1 phase 3; SHARED-AZURE-RUNNER-1): every due run of an Azure job without a container
+# job of its own, for the next 2 h, as a message on its profile's queue sit-pkg-<profile>, hidden until its start (<= 7 days).
+# A per-job high-water mark (commands partition '_plan') moves only after the job's messages are sent, so a re-run never
+# enqueues a start twice; a duplicate after a failure is refused by the run's own claim (its run record's key).
+try {
+    $sp = Invoke-SitSharedRunPlanning -Account $acct -JobList $list -Auth $auth
+    if ($sp.Jobs) { Write-SitLog "shared runner: $($sp.Sent) run(s) of $($sp.Jobs) Azure job(s) enqueued for the next 2 h" OK }
+    foreach ($f in $sp.Failed) { $failed++; Write-SitLog "shared runner planning: $f" ERROR }
+} catch { $failed++; Write-SitLog "shared runner planning: $($_.Exception.Message)" ERROR }
+
+# ---- cloud job TRIGGERS follow the job list (portal schedule / activate / deactivate) and the UTC offset (DST) --------
+# Only the trigger of a USER cloud job is changed (Schedule + cron, or Manual when deactivated / manual) - never its image,
+# command, identity or environment, and never the watcher or the updater itself. Since 1.2.22 (Invardia ruling 2026-12-05)
+# only the user cloud jobs this job holds a right on ($ownJobs); any other (caj-sit-dismiss-riskyuser) is skipped and keeps
+# the trigger its deploy set.
+$notMine = @($list.jobs | Where-Object { $_.runner -eq 'cloud' -and $_.containerJob -and $_.containerJob -notin 'caj-sit-watcher', 'caj-sit-updater' -and $_.containerJob -notin $ownJobs -and -not (Test-SitSharedRunnerJob $_) } | ForEach-Object containerJob | Sort-Object -Unique)
+if ($notMine) { Write-SitLog "trigger sync: $($notMine -join ', ') - not this job's (separated by design); the deploy keeps its trigger" }
+foreach ($j in @($list.jobs | Where-Object { $_.runner -eq 'cloud' -and $_.containerJob -and $_.containerJob -notin 'caj-sit-watcher', 'caj-sit-updater' -and $_.containerJob -in $ownJobs })) {
+    try {
+        $jobPath = "$rgId/providers/Microsoft.App/jobs/$($j.containerJob)"
+        $want = if ($j.enabled -and $j.schedule.type -ne 'manual') { @{ type = 'Schedule'; cron = (ConvertTo-SitUtcCron $j.schedule) } } else { @{ type = 'Manual'; cron = '' } }
+        # framework ACA-WRITE-API-1: the GET and the trigger PATCH at 2025-01-01 (an older write drops a scale rule's identity)
+        $def = Invoke-SitRest -Uri "$arm$jobPath`?api-version=2025-01-01" -Auth $auth
+        $cfg = $def.properties.configuration
+        $have = @{ type = "$($cfg.triggerType)"; cron = $(if ($cfg.triggerType -eq 'Schedule') { "$($cfg.scheduleTriggerConfig.cronExpression)" } else { '' }) }
+        if ($have.type -eq $want.type -and $have.cron -eq $want.cron) { continue }
+        $patch = @{ triggerType = $want.type }
+        if ($want.type -eq 'Schedule') { $patch.scheduleTriggerConfig = @{ cronExpression = $want.cron; parallelism = 1; replicaCompletionCount = 1 } }
+        else { $patch.manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 } }
+        Invoke-SitRest -Method PATCH -Uri "$arm$jobPath`?api-version=2025-01-01" -Auth $auth -Body @{ properties = @{ configuration = $patch } } | Out-Null
+        $msg = "$($j.containerJob): trigger $($have.type) $($have.cron) -> $($want.type) $($want.cron) (UTC; job $($j.id) $(if ($j.enabled) { 'active' } else { 'inactive' }))"
+        Audit 'job.cloudtrigger' $msg @{ Target = "job|$($j.id)"; Before = $have; After = $want }
+        Write-SitLog $msg OK
+    } catch { $failed++; Write-SitLog "$($j.id): trigger sync failed: $($_.Exception.Message)" ERROR }
+}
+
+# ---- the portal's availability (framework WEBAPP-ALWAYSON-APPLY-1 §12.4e + WEBAPP-ONDEMAND-1; owner 2026-12-04) -------
+# A SuperAdmin's choice (sit.settings WebAppAlwaysOn, written by the portal only) is applied HERE, within one run (~15 min):
+# ONE PATCH of ca-sit-web's min replicas (1 = 24x7, 0 = on demand) + the portal's SIT_WEBAPP_ALWAYSON + the tag, only when it
+# differs, then read back (src/ScheduleIT/ScheduleIT.WebApp.ps1). Its right: Container Apps Contributor on ca-sit-web ALONE
+# (decision 371a80f9). The web identity never patches its own app. A failure fails the run (never silent); the next run
+# tries again. A 403 is "the right is not granted yet" (1.2.21 review K1: an install updated through the channel gets this
+# code before the installer / base deploy grants the right): a WARN saying what to do, never a failed run. Every result is
+# recorded in releases/webapp-state.json for the portal's availability card and the watcher's heartbeat (K2).
+# AUDIT-1.1 (K3): the row's SetBy is the person whose choice is applied (the webapp.apply row's actor; the job = appliedBy),
+# its SetUtc the setting.update row's correlation id.
+try {
+    # ONE stored setting (Invardia's ruling 2026-12-05): the row, else the app's tag, else on demand
+    $waRow = if (Test-SitSqlStore) { @(Invoke-SitSql -Auth $auth -Query "SELECT Value AS v, SetBy AS setBy, CONVERT(char(19), SetUtc, 126) AS setAt FROM sit.settings WHERE Name = N'WebAppAlwaysOn'")[0] }
+    $wa = Invoke-SitWebAppAlwaysOn -AppId "$rgId/providers/Microsoft.App/containerApps/ca-sit-web" -Setting $(if ($waRow) { "$($waRow.v)" } else { '' }) -Auth $auth -Audit ${function:Audit} `
+        -SetBy $(if ($waRow) { "$($waRow.setBy)" } else { '' }) -Correlation $(if ($waRow) { Get-SitSettingCorrelation -Name 'WebAppAlwaysOn' -At "$($waRow.setAt)" } else { '' })
+    foreach ($l in $wa.Lines) { Write-SitLog $l $(switch ($wa.Action) { 'failed' { 'ERROR' } 'not-granted' { 'WARN' } 'applied' { 'OK' } default { 'INFO' } }) }
+    if ($wa.Action -eq 'failed') { $failed++ }
+    # display state only: a failed write never fails the run
+    # F2 M1: the live fact of this run's read; a run without a read keeps the recorded one ("the last fact stays")
+    $waPrev = $null; try { $wp = Get-SitBlob -Account $acct -Container releases -Name 'webapp-state.json' -Auth $auth; if ($wp) { $waPrev = $wp.Content | ConvertFrom-Json } } catch { }
+    try { Set-SitBlob -Account $acct -Container releases -Name 'webapp-state.json' -Content (New-SitWebAppState -Result $wa -Previous $waPrev | ConvertTo-Json -Compress) -Auth $auth | Out-Null }
+    catch { Write-SitLog "webapp-state.json not written: $(("$_" -split "`n")[0])" WARN }
+} catch { $failed++; Write-SitLog "web app: the portal's availability choice could not be read ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" ERROR }
+
+# ---- the SQL audit (framework SECURITY-BASELINE-1 §12.23 P8; owner 2026-12-05 "Approve (Recommended)", 1.2.22) -------------
+# The SAME converge the deploy runs (src/ScheduleIT/ScheduleIT.SqlAudit.ps1): the 10 groups to the install's Log Analytics
+# workspace and the principal-AND-action predicate that leaves out only the batch / RPC-completed traffic of id-sit-web,
+# id-sit-watcher, the package runners and the host agents - every rights change of theirs stays audited. The identities come
+# from the deploy (SIT_IDENTITY_NAMES). The host agents (security review B2, 1.2.22) are ONLY the host users the signed
+# sit.usp_SetHostUser made - its own record sit.host_users, which no role may write - plus the install's fixed server
+# (SIT_HOST_APPID); never a hosts row, which every server may write. Any id in the keep list (SIT_KEEP_AUDITED: the deploy
+# principal, the SQL Entra admin, the Support app; this job; every install identity) is never left out. ONE PUT only when
+# something differs (every other field carried back), read back, audited (sqlaudit.apply). Its right: the custom role
+# ScheduleIT SQL Audit Writer on this server alone (rights file '<sql>'). A 403 is "not granted yet": a WARN and a state,
+# never a failed run. A customer's own audit target (SIT_SQL_AUDIT_CUSTOMER_TARGET from the deploy, where this job cannot
+# read master's diagnostic settings) = nothing written, customer-target. The 90-day table retention stays with the deploy
+# (this job holds no right on the workspace). releases/sqlaudit-state.json = the portal's state.
+try {
+    $sqlAudit = $null; $leftOut = @(); $refused = @()
+    if (-not (Test-SitSqlStore) -or "$env:SIT_SQL" -notmatch '^([a-z0-9-]+)\.database\.windows\.net/') { $sqlAudit = [pscustomobject]@{ Action = 'not-sql'; Lines = @('SQL audit: this install keeps its data in Storage - no SQL audit to keep') } }
+    else {
+        $srvName = ([regex]::Match("$env:SIT_SQL", '^([a-z0-9-]+)\.database\.windows\.net/')).Groups[1].Value
+        $tidA = if ("$env:SIT_TENANT_ID" -match '^[0-9a-fA-F-]{36}$') { "$env:SIT_TENANT_ID" } else { Get-SitTokenTenant (Get-SitAccessToken -Resource Storage -Auth $auth) }
+        if (-not $installIds.Count) { Write-SitLog 'SQL audit: this job does not know the install''s identities yet (SIT_IDENTITY_NAMES: run deploy/Deploy-SitCloudJobs.ps1) - only the host agents are left out, everything else stays audited' WARN }
+        # the host users the signed procedure made (its own record); a schema without it yet = no host left out (more audit)
+        $hostIds = @(try { Invoke-SitSql -Auth $auth -Query 'SELECT Name AS name, LOWER(CONVERT(nvarchar(36), AppId)) AS appId FROM sit.host_users' }
+            catch { Write-SitLog "SQL audit: the host-user record could not be read ($(("$_" -split "`n")[0])) - no server is left out this run" WARN })
+        $hostIds = @(Get-SitAuditHosts -Enrolled $hostIds -FixedHostAppId "$env:SIT_HOST_APPID")
+        $lo = Get-SitSqlAuditLeftOut -Identities $installIds -Hosts $hostIds -KeepAudited $keepAudited -TenantId $tidA
+        $leftOut = @($lo.Names); $refused = @($lo.Refused)
+        foreach ($r in $refused) { Write-SitLog "SQL audit: host $r - it stays fully audited" WARN }
+        $sqlAudit = Invoke-SitSqlAuditConverge -ServerId "$rgId/providers/Microsoft.Sql/servers/$srvName" -Principals $lo.Principals -Names $lo.Names -Auth $auth -Audit ${function:Audit} -KnownCustomerTarget "$env:SIT_SQL_AUDIT_CUSTOMER_TARGET"
+    }
+    foreach ($l in $sqlAudit.Lines) { Write-SitLog $l $(switch ($sqlAudit.Action) { 'failed' { 'ERROR' } { $_ -in 'not-granted', 'customer-target' } { 'WARN' } 'applied' { 'OK' } default { 'INFO' } }) }
+    if ($sqlAudit.Action -eq 'failed') { $failed++ }
+    try { Set-SitBlob -Account $acct -Container releases -Name 'sqlaudit-state.json' -Content (New-SitSqlAuditState -Result $sqlAudit -LeftOut $leftOut -Refused $refused | ConvertTo-Json -Compress) -Auth $auth | Out-Null }
+    catch { Write-SitLog "sqlaudit-state.json not written: $(("$_" -split "`n")[0])" WARN }
+} catch { $failed++; Write-SitLog "SQL audit: could not be checked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" ERROR }
+
+# ---- every job's run limit (framework JOB-RUN-LIMIT §12.24: "every update raises an existing job to it"; owner 2026-12-05
+# "Approve (Recommended)", 1.2.22) -------------------------------------------------------------------------------------------
+# This job's OWN jobs (caj-sit-updater, -events, -intune-check, -pkg-proof: Invardia ruling 2026-12-05): replicaTimeout
+# 604800 s (raised when lower) and replicaRetryLimit 0, ONE configuration PATCH only when it differs, read back, audited
+# (job.runlimit). Never the image, command, identity, environment or trigger. Every other caj-sit-* is separated by design
+# (DESIGN "Security": the deploy and the image patch keep theirs). A 403 = not granted yet: a WARN, never a failed run.
+try {
+    # at most 60 s per changed job (the run has 10 min; every job has had 604800 s since the 1.2.21 deploy, so a change is rare)
+    # 1.2.29: only the jobs THIS install deploys (the deploy's record SIT_DEPLOYED_JOBS; a customer never has the vendor-only ones)
+    $rlJobs = @(Select-SitInstallJobs -Jobs @(Get-SitRunLimitJobs -Rights $rights) -Deployed "$env:SIT_DEPLOYED_JOBS" -Customer ([bool]"$env:SIT_CHANNEL".Trim()))
+    $rl = Invoke-SitJobRunLimit -ResourceGroupId $rgId -Jobs $rlJobs -Auth $auth -Audit ${function:Audit} -WaitSeconds 60
+    foreach ($x in $rl.Results) { if ($x.Action -ne 'none') { Write-SitLog $x.Line $(switch ($x.Action) { 'failed' { 'ERROR' } 'not-granted' { 'WARN' } 'applied' { 'OK' } default { 'INFO' } }) } }
+    if ($rl.Failed) { $failed++ }
+    try { Set-SitBlob -Account $acct -Container releases -Name 'runlimit-state.json' -Content (New-SitRunLimitState -Result $rl | ConvertTo-Json -Compress -Depth 5) -Auth $auth | Out-Null }
+    catch { Write-SitLog "runlimit-state.json not written: $(("$_" -split "`n")[0])" WARN }
+} catch { $failed++; Write-SitLog "run limit: could not be checked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" ERROR }
+
+# ---- the mail-send runner's one-mailbox scope, checked DAILY (framework ONE-SENDER-1 point 5, Invardia ruling 2026-12-05) ----
+# Once a day this job asks caj-sit-pkg-mail-send - when the deploy deployed it (SIT_PKG_MAILSEND=1; this job holds no right
+# on the runner job to look: the package runners are separated by design, Invardia 2026-12-05) - for its scope check: ONE
+# message on sit-pkg-mail-send (its existing Message Sender right; no new right). The runner makes the two never-delivered
+# test sends with ITS OWN identity and writes the result to the logs container; the watcher reports it
+# (src/ScheduleIT/ScheduleIT.MailSendScope.ps1).
+try {
+    if (Test-SitMailSendDeployed "$env:SIT_PKG_MAILSEND") {
+        $rdJ = { param($n) $b = Get-SitBlob -Account $acct -Container logs -Name $n -Auth $auth; if ($b) { $b.Content | ConvertFrom-Json } }
+        $last = & $rdJ '_scope/mail-send.json'; $ask = & $rdJ '_scope/mail-send.ask.json'
+        if (Test-SitMailSendProbeDue -Last $last -Ask $ask) {
+            $probeMb = if (Test-SitSqlStore) { "$(@(Invoke-SitSql -Auth $auth -Query "SELECT Value AS v FROM sit.settings WHERE Name = N'MailScopeProbe'")[0].v)".Trim() } else { '' }
+            $m = New-SitMailSendProbeMessage -Probe $probeMb
+            Send-SitQueueMessage -Account $acct -Queue 'sit-pkg-mail-send' -Text (ConvertTo-SitQueueText $m) -Auth $auth | Out-Null
+            Set-SitBlob -Account $acct -Container logs -Name '_scope/mail-send.ask.json' -Content ([ordered]@{ atUtc = $m.askedUtc; probe = $m.probe } | ConvertTo-Json -Compress) -Auth $auth | Out-Null
+            Write-SitLog 'mail-send scope: the daily check asked of caj-sit-pkg-mail-send' OK
+        }
+    }
+} catch { Write-SitLog "mail-send scope: the daily check could not be asked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+
+# ---- releases from Invardia's Pro channel (SIT-PRO-CHANNEL; owner 2026-11-27 "Like the Pro products"; Invardia 2026-11-29) --
+# Every run: POST /api/updates/scheduleit/manifest with the install key + the licence (both in the install's own vault).
+# 204 = nothing newer for this install's ring. 200 = a signed manifest: verified with the PINNED update key, a sequence
+# above the applied one, no manual step; the archive downloaded by its 15-minute link and checked (SHA-256, size); then
+# into 'releases': the archive, its two inner zips, and the pointers WITH the signed manifest, which the cloud runner and
+# the agent verify again before they install. The agent goes to the canary pointer first (latest-canary.json); every
+# server gets it when the canary has checked in on it (deploy/Publish-SitAgentPackage.ps1).
+# the install's vault: SIT_KEYVAULT, else kv-sit-<t> from the storage account stsit<t> (the same <t>, framework §5.5) -
+# so the first pull needs no redeploy of this job
+$kv = if ($env:SIT_KEYVAULT) { $env:SIT_KEYVAULT } elseif ("$acct" -match '^stsit([0-9a-f]{6})$') { "kv-sit-$($Matches[1])" }
+# the RING (framework RING-AUTHORITY-1, owner 2026-11-30 "Invardia's record (Recommended)"; replaces UPDATE-1.7's "set in
+# the product"): a Pro install asks POST /head WITHOUT a ring and pulls exactly the ring Invardia's record names
+# (Resolve-SitUpdateRing). The install's OWN ring (SIT_RING, from the resource-group tag 'ring', Deploy-SitCloudJobs) is used
+# only when Invardia cannot be reached (network / timeout / 5xx), on 409 noRingOnRecord, or on an old server's 422 ring - never
+# on a 401 / 403. The Community channel (anonymous, out of scope of the rule) keeps the own ring. The effective ring and its
+# source go to releases/ring-state.json: the heartbeat's Ring + Update.ringSource, the portal header. No ring = no pull.
+$updSource = 'invardia'
+if ($kv) {
+    # UPDATE-1.1: the update SOURCE follows the edition - the Pro channel with the install key + licence, else the signed
+    # Community channel (anonymous). An opt-in install key alone never makes the Pro channel the source.
+    # Only a secret that does not exist counts as missing; any other read error keeps the Pro channel (a passing vault
+    # error must never switch a Pro install to the Community channel).
+    $readOrEmpty = { param($n) try { "$(Get-SitKeyVaultSecret -VaultName $kv -Name $n -Auth $auth)" } catch { if ("$($_.Exception.Message)" -match '(?i)SecretNotFound|404|not found') { '' } else { throw } } }
+    $updWaiting = $false
+    # ENV-NAME-MASTER (framework 8.14): Invardia's name for this environment, read on every tick with the install key and
+    # kept in releases/environment.json; Invardia down = the last good value stays; no key yet = the configured name
+    try {
+        $ek = "$(& $readOrEmpty 'invardia-install-key')".Trim()
+        if ($ek -and $ek -ne 'not-issued') { $er = Update-SitEnvironmentCache -Account $acct -Key $ek -Auth $auth; Write-SitLog $er.Why $(if ($er.Updated) { 'OK' } else { 'WARN' }) }
+    } catch { Write-SitLog "environment name: $(Hide-SitInstallKey ($_.Exception.Message -split "`n")[0]) - the last good value stays" WARN }
+    finally { $ek = $null }
+    # a Pro CUSTOMER install (SIT_CHANNEL pro, SIT-CUSTOMER-INSTALL-1): knock for its licence, pull it once approved, claim
+    # its install key into its own vault (the UPLINK every Pro product runs). A real key already there = nothing to do.
+    if ("$env:SIT_CHANNEL" -eq 'pro') {
+        try {
+            $tidK = Get-SitTokenTenant (Get-SitAccessToken -Resource Storage -Auth $auth)
+            if ("$env:SIT_INSTALL_ID" -notmatch '^[0-9a-fA-F-]{36}$' -or -not $tidK) { throw 'no install id (SIT_INSTALL_ID) or tenant - run deploy/Deploy-SitCloudJobs.ps1' }
+            $kr = Invoke-SitLicenceKnock -Account $acct -VaultName $kv -TenantId $tidK -InstallId $env:SIT_INSTALL_ID -Version "$env:SIT_PRODUCT_VERSION" -Auth $auth -Audit ${function:Audit}
+            if ($kr -ne 'has-key') { Write-SitLog "licence / install key: $kr" }
+        } catch { $failed++; Write-SitLog "licence / install key: $(Hide-SitInstallKey ($_.Exception.Message -split "`n")[0])" ERROR }
+        # support access (SUPPORT-ACCESS-1, SECAUDIT-1a 4b; part D 1.2.18): the updater is the ONE writer of the customer's
+        # level - read from Invardia with this install's own key, applied through the signed procedures. Unreachable = the
+        # last level stays. Then the sweep: whatever is past its time is closed, also when Invardia cannot be reached.
+        if (Test-SitSqlStore) {
+            try {
+                $keyS = "$(& $readOrEmpty 'invardia-install-key')".Trim()
+                if ($keyS -and $keyS -ne 'not-issued') {
+                    Write-SitLog (Invoke-SitSupportConsent -Key $keyS -Auth $auth) OK
+                    # what the portal shows (1.2.19, Invardia's ruling): the level and the session, non-secret, in the releases
+                    # container the portal already reads - written only after the level was applied
+                    if (Get-SitLastSupportState) { Set-SitBlob -Account $acct -Container releases -Name 'support-state.json' -Content (Get-SitLastSupportState | ConvertTo-Json -Compress) -Auth $auth | Out-Null }
+                }
+                else { Write-SitLog 'support: no install key yet - the level set at install stays' }
+            } catch { Write-SitLog "support: $(Hide-SitInstallKey ($_.Exception.Message -split "`n")[0]) - the last level stays" WARN }
+            finally {
+                $keyS = $null
+                try { Invoke-SitSql -NonQuery -Auth $auth -Query 'EXEC sitsupport.usp_SupportClose @how = @how' -Parameters @{ how = 'expiry' } | Out-Null }
+                catch { $failed++; Write-SitLog "support sweep: $(($_.Exception.Message -split "`n")[0])" ERROR }
+            }
+        }
+    }
+    try {
+        $kT = & $readOrEmpty 'invardia-install-key'; $lT = Read-SitLicenceText -VaultName $kv -Account $acct -Auth $auth -Channel "$env:SIT_CHANNEL"
+        $updSource = Get-SitUpdateSource -InstallKey $kT -LicenceText $lT
+        # INSTALL-1 (owner 2026-12-01): a Pro install with its key but no licence yet waits on the PRO source - no pull, no
+        # failure, no silent Community fallback. The knock above brings the licence and the key (12.6b, 1.2.18).
+        $updWaiting = Test-SitWaitingForLicence -InstallKey $kT -LicenceText $lT
+        # a Pro customer install never falls back to the Community channel while it has no key: it waits (INSTALL-1)
+        if ("$env:SIT_CHANNEL" -eq 'pro' -and $updSource -eq 'community') { $updSource = 'invardia'; $updWaiting = $true }
+        $kT = $null; $lT = $null
+    } catch { $updSource = 'invardia'; Write-SitLog "update source: the vault could not be read ($(($_.Exception.Message -split "`n")[0])) - the Pro channel is kept" WARN }
+}
+if ($kv -and $updSource -eq 'community') {
+    # a Community install: Invardia's signed Community channel (its API by default; SIT_COMMUNITY_CHANNEL may point at the
+    # mirror's channel.json), rings 2 / 3, its OWN ring (anonymous: RING-AUTHORITY-1 point 1 leaves it out)
+    if ("$env:SIT_RING" -notmatch '^[0-3]$') { $failed++; Write-SitLog 'Community channel: no ring set (SIT_RING 0-3) - this install gets no updates; run deploy/Deploy-SitCloudJobs.ps1' ERROR }
+    else {
+        try {
+            try { Save-SitRingState -Account $acct -Ring ([int]$env:SIT_RING) -RingSource own -Why 'the Community channel takes the install''s own ring' -Auth $auth } catch { Write-SitLog "ring-state.json not written: $(("$_" -split "`n")[0])" WARN }
+            Invoke-SitProPull -Source community -CommunityUrl (Get-SitCommunityChannel "$env:SIT_COMMUNITY_CHANNEL") -Account $acct -VaultName $kv -Ring ([int]$env:SIT_RING) -Auth $auth -Audit ${function:Audit} | Out-Null
+        } catch { $failed++; Write-SitLog "Community channel: $($_.Exception.Message)" ERROR }
+    }
+}
+elseif ($kv -and $updWaiting) { Write-SitLog 'Pro channel: ScheduleIT Pro - waiting for its licence; updates and Pro features start when it arrives' WARN }
+elseif ($kv) {
+    try {
+        # RING-AUTHORITY-1: the ring first - Invardia's record, the own ring only as the rule's fallback. A refusal (401 / 403)
+        # or no ring at all fails the run here: nothing is pulled. The key and the licence never reach a log.
+        $kH = "$(Get-SitKeyVaultSecret -VaultName $kv -Name 'invardia-install-key' -Auth $auth)".Trim()
+        if (-not $kH -or $kH -eq 'not-issued') { throw "no install key in $kv/invardia-install-key - this install gets no updates (Invardia issues it)" }
+        $lH = Read-SitLicenceText -VaultName $kv -Account $acct -Auth $auth -Channel "$env:SIT_CHANNEL"
+        if (-not $lH.Trim() -or $lH.Trim() -eq 'not-issued') { throw "no licence in $kv/invardia-licence - this install gets no updates (Invardia issues it)" }
+        try { $rs = Resolve-SitUpdateRing -Key $kH -LicenceText $lH -OwnRing "$env:SIT_RING" -InstallId "$env:SIT_INSTALL_ID" } finally { $kH = $null; $lH = $null }
+        $ring = $rs.Ring
+        # display state only: a failed write never stops the update (1.2.20 review H, L5)
+        try { Save-SitRingState -Account $acct -Ring $ring -RingSource $rs.RingSource -Why $rs.Why -Auth $auth } catch { Write-SitLog "ring-state.json not written: $(("$_" -split "`n")[0])" WARN }
+        Write-SitLog "Pro channel: ring $ring ($($rs.RingSource): $($rs.Why))" $(if ($rs.RingSource -eq 'record') { 'OK' } else { 'WARN' })
+        # "Update now" (UPDATE-NOW): Invardia's LIVE signal, read fresh every run. A forced update is attempted only while
+        # that signal is forced (a cancel or expiry at Invardia ends it), once per run, at most 4 attempts for one signal;
+        # a finished one (final) is not repeated. Everything else is the normal pull. The report is the watcher's next
+        # heartbeat (releases/update-state.json).
+        $sig = $null
+        try { $sig = Get-SitUpdateSignal -Key "$(Get-SitKeyVaultSecret -VaultName $kv -Name 'invardia-install-key' -Auth $auth)".Trim() }
+        catch { $failed++; Write-SitLog "update signal: $($_.Exception.Message)" ERROR }
+        $force = $null; $attempt = 1
+        if ($sig -and $sig.PSObject.Properties['force'] -and $sig.force -eq $true -and "$($sig.scope)" -eq 'environment') {
+            $id = "$($sig.raisedAt)|$($sig.version)"
+            $u = $null; try { $ub = Get-SitBlob -Account $acct -Container releases -Name 'update-state.json' -Auth $auth; if ($ub) { $u = $ub.Content | ConvertFrom-Json } } catch { }
+            if ($u -and "$($u.id)" -eq $id -and $u.final) { Write-SitLog "update now: the forced update to $($sig.version) is done ($($u.lastResult): $($u.reason)) - the normal pull" }
+            else { $force = $sig; if ($u -and "$($u.id)" -eq $id) { $attempt = [int]$u.attempt + 1 } }
+        }
+        if ($force) {
+            $fr = Invoke-SitForcedUpdate -Account $acct -VaultName $kv -Ring $ring -Signal $force -Attempt $attempt -ResourceGroupId $rgId -JobList $list -Auth $auth -Audit ${function:Audit} -OwnJobs $ownJobs
+            if ($fr.lastResult -ne 'updated' -and $fr.final) { $failed++ }
+        } else {
+            if ($sig) { Write-SitLog "update now: $($sig.version) asked by $($sig.by) ($($sig.scope)) - pulling now" }
+            Invoke-SitProPull -Account $acct -VaultName $kv -Ring $ring -Auth $auth -Audit ${function:Audit} | Out-Null
+        }
+    } catch { $failed++; Write-SitLog "Pro channel: $($_.Exception.Message)" ERROR }
+} else { $failed++; Write-SitLog 'Pro channel: no vault known (SIT_KEYVAULT) - this install gets no updates' ERROR }
+
+# ---- a CUSTOMER install's image-only security release (1.2.23; SEC-PATCH-PIPELINE-1 points 2-3, SEC-LANE-1 G5, IMAGE-30MIN-1,
+# SEC-AUTO-UPDATE-1; Invardia ruling 2026-12-05) - every run, right after the pull above. This job rebuilds nothing and holds
+# no right on the image patch job: when the release it applied is image-only (<base>.N, image-only.json in the signed archive,
+# patching the version this install ran) it WAKES caj-sit-imagepatch with ONE message on the install's own queue (the signed
+# release; the job verifies the signature itself), then reads the job's release record on its OWN job's tags each run:
+# audited once (imagepatch.request / .released / .rolledback / .failed / .gaveup, image.prune), a rollback or failure fails
+# this run once, the imagePrune totals go into releases/imagepatch-state.json (src/ScheduleIT/ScheduleIT.ImagePatch.ps1).
+# The switch SIT_Updater_ImagePrune (framework IMAGE-PRUNE point 1): sit.settings, set only by Invardia through the Support
+# app's audited SQL call; default on; read back here every run, a change audited (imageprune.switch), sent with the wake.
+# a CUSTOMER install whose deploy predates 1.2.23 (no SIT_IMAGEPATCH_QUEUE) gets an image-only release: said, and a visible
+# state - never silent (product review of 75e54db)
+# every channel (product review round 2, F4): SIT_CHANNEL is set for every customer install (pro or community), never the vendor's
+if (-not "$env:SIT_IMAGEPATCH_QUEUE" -and "$env:SIT_CHANNEL") {
+    try {
+        $lp = Get-SitLastPull
+        if ($lp -and "$($lp.Result)" -eq 'applied-new' -and $lp.Marker) {
+            $ob = $null; try { $ob = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Auth $auth } catch { }
+            $was = if ($ob) { try { ($ob.Content | ConvertFrom-Json) } catch { $null } }
+            Set-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Content ([ordered]@{ version = $lp.Version; outcome = 'not-installed'; why = 'images not patched - run the installer again'; atUtc = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } | ConvertTo-Json -Compress) -Auth $auth | Out-Null
+            # once per release: an audit row, not only a line
+            if (-not ($was -and "$($was.outcome)" -eq 'not-installed' -and "$($was.version)" -eq "$($lp.Version)")) { Audit 'imagepatch.notinstalled' "image-only release $($lp.Version): images not patched - this install has no image patch job yet; run the installer again" @{ Target = "release|$($lp.Version)"; Outcome = 'held' } }
+        }
+        $nb = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Auth $auth
+        if ($nb -and "$(($nb.Content | ConvertFrom-Json).outcome)" -eq 'not-installed') { Write-SitLog "image-only release $(($nb.Content | ConvertFrom-Json).version): images not patched - run the installer again (this install has no image patch job yet)" WARN }
+    } catch { Write-SitLog "image-only release: the state could not be kept ($(("$($_.Exception.Message)" -split "`n")[0]))" WARN }
+}
+if ("$env:SIT_IMAGEPATCH_QUEUE") {
+    try {
+        $pw = $null; try { $pb = Get-SitBlob -Account $acct -Container releases -Name 'imageprune-switch.json' -Auth $auth; if ($pb) { $pw = $pb.Content | ConvertFrom-Json } } catch { }
+        # a setting that cannot be read keeps the LAST read-back value, never "on" by default, and is no switch change
+        # (product review of 75e54db)
+        $pruneRead = $true
+        $pruneSet = if (Test-SitSqlStore) { try { "$(@(Invoke-SitSql -Auth $auth -Query "SELECT Value AS v FROM sit.settings WHERE Name = N'SIT_Updater_ImagePrune'")[0].v)".Trim() } catch { $pruneRead = $false; Write-SitLog "SIT_Updater_ImagePrune could not be read ($(("$_" -split "`n")[0])) - the last read-back value ($(if ($pw) { $pw.value } else { 'none yet: on' })) is used" WARN; '' } } else { '' }
+        $pruneNow = if (-not $pruneRead -and $pw -and "$($pw.value)" -in 'on', 'off') { "$($pw.value)" } elseif ($pruneSet.ToLowerInvariant() -in 'off', 'false', '0', 'no') { 'off' } else { 'on' }
+        if ($pruneRead -and "$($pw.value)" -ne $pruneNow) {
+            Set-SitBlob -Account $acct -Container releases -Name 'imageprune-switch.json' -Content (@{ value = $pruneNow; readUtc = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } | ConvertTo-Json -Compress) -Auth $auth | Out-Null
+            Audit 'imageprune.switch' "SIT_Updater_ImagePrune read back as $pruneNow$(if ($pw) { " (was $($pw.value))" }) - the image patch's clean-up is $(if ($pruneNow -eq 'on') { 'on' } else { 'OFF: no old image is deleted' })" @{ Target = 'setting|SIT_Updater_ImagePrune'; Before = $(if ($pw) { "$($pw.value)" }); After = $pruneNow }
+            Write-SitLog "image prune switch (SIT_Updater_ImagePrune): $pruneNow (read back, audited)" $(if ($pruneNow -eq 'on') { 'OK' } else { 'WARN' })
+        }
+        $ip = Invoke-SitImagePatchStep -Account $acct -ResourceGroupId $rgId -Pull (Get-SitLastPull) -Auth $auth -Audit ${function:Audit} -Prune $pruneNow -Queue "$env:SIT_IMAGEPATCH_QUEUE"
+        foreach ($l in $ip.Lines) { Write-SitLog $l.Text $l.Level }
+        if ($ip.Failed) { $failed++ }
+    } catch { $failed++; Write-SitLog "image-only release: $(("$($_.Exception.Message)" -split "`n")[0]) - the next run tries again" ERROR }
+}
+
+if ($failed) { exit 1 }
+Write-SitLog 'SUCCESS' OK
+exit 0
