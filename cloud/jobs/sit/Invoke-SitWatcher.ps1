@@ -554,7 +554,9 @@ try {
         $portalOk = [bool]($pr -and ([int]$pr.StatusCode -in 200, 401 -or ([int]$pr.StatusCode -eq 302 -and "$($pr.Headers.Location)" -match '^https://login\.microsoftonline\.com/')))
     }
     $mf = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailfail'" -Auth $auth)
-    $setupSteps = @(Get-SitSetupSteps -List $list -Runs $runs -Agents $agents -Alerts @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey ge '$($days[0])' and PartitionKey lt 'u'" -Auth $auth) -PortalOk $portalOk -AlertFrom $env:SIT_ALERT_FROM -LastMailFailedUtc $(if ($mf) { $mf[0].LastFailedUtc }) -NowUtc $nowUtc)
+    # 1.2.31 (f): the image patch job's self-update (the updater's copy of its record); none yet = no step
+    $ipSelf = $null; try { $sb = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-self.json' -Auth $auth; if ($sb) { $ipSelf = $sb.Content | ConvertFrom-Json } } catch { }
+    $setupSteps = @(Get-SitSetupSteps -List $list -Runs $runs -Agents $agents -Alerts @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey ge '$($days[0])' and PartitionKey lt 'u'" -Auth $auth) -PortalOk $portalOk -AlertFrom $env:SIT_ALERT_FROM -LastMailFailedUtc $(if ($mf) { $mf[0].LastFailedUtc }) -NowUtc $nowUtc -ImagePatchSelf $ipSelf)
     Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setup'; Steps = ($setupSteps | ConvertTo-Json -Depth 4 -Compress -AsArray); AtUtc = [datetime]::UtcNow } -Auth $auth
 } catch { Write-SitLog "setup checks: $($_.Exception.Message)" WARN }
 # ---- MAIL-2 point 8 (1.2.19): while a REQUIRED Get Started step is open, ONE mail a day to the alert recipients (the
@@ -652,9 +654,28 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
         }
         if ($forcedDue -or -not $state.ContainsKey('hb') -or $state['hb'].Hour -ne $hour) {
             $msc = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailscope'" -Auth $auth)
+            # 1.2.31 (n) + review M1: what each job / app RUNS - ONLY what the writers of the images recorded after they read the
+            # image back (the deploys, caj-sit-imagepatch through the updater's copy): releases/running-images.json, newest
+            # record per component; never the shipped Dockerfiles' pins (at a customer the images change only at a deploy and
+            # by the image patch). A component with no record is left out; the watcher holds no ARM read (no new right).
+            $runImgs = @()
+            try {
+                $ib = Get-SitBlob -Account $acct -Container releases -Name 'running-images.json' -Auth $auth
+                $imgRec = if ($ib -and $ib.Content) { ($ib.Content | ConvertFrom-Json -AsHashtable).components } else { @{} }
+                $szNames = @(); if ($env:SIT_SIZING) { try { $szNames = @(($env:SIT_SIZING | ConvertFrom-Json).items | Where-Object { $_.kind -in 'app', 'job' } | ForEach-Object { "$($_.name)" }) } catch { } }
+                $cloudJobs = @($list.jobs | Where-Object { $_.runner -eq 'cloud' -and $_.containerJob })
+                $runImgs = New-SitRunningImages -Components (@('caj-sit-watcher') + $szNames + @($cloudJobs | ForEach-Object { "$($_.containerJob)" })) -Records $imgRec
+            } catch { Write-SitLog "uplink: the running images could not be listed ($(("$_" -split "`n")[0])) - left out" WARN }
+            # 1.2.31 (o): the user jobs' last 24 h (RELEASE-KPI-GATE-1) - the same planned times as the MISSED check above
+            $userRuns = $null
+            try { $userRuns = New-SitUserRuns24h -List $list -Runs $runs -NowUtc $nowUtc -QuietHosts $quietHosts -Version $prodVer } catch { Write-SitLog "uplink: the user runs of the last 24 h could not be counted ($(("$_" -split "`n")[0])) - left out" WARN }
+            # Jobs[] carries at most 60 (Invardia's contract max), the enabled jobs first (Select-SitHeartbeatJobs): more enabled
+            # jobs than that is said, so Invardia can be asked to raise the max (its release KPI gate judges from Jobs[])
+            $hbSel = Select-SitHeartbeatJobs -List $list
+            if ($hbSel.Over) { Write-SitLog "uplink: $($hbSel.Enabled) enabled jobs, but the heartbeat's Jobs[] carries at most 60 (Invardia's contract max) - $($hbSel.Enabled - 60) enabled job(s) are not reported; ask Invardia to raise the max" WARN }
             # Mail.restriction: failed when EITHER sending identity (the watcher, the mail-send runner) may send as any mailbox
             $hb = New-SitUplinkHeartbeat -MailRestriction (Get-SitMailRestriction -Watcher $(if ($msc) { "$($msc[0].State)" } else { '' }) -MailSend $(if ($msView) { "$($msView.State)" } else { '' })) -List $list -Runs $runs -Alerts @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey ge '$($days[0])' and PartitionKey lt 'u'" -Auth $auth) -Install $inst -NowUtc $nowUtc -LastMailFailedUtc $(if ($state['mailfail']) { $state['mailfail'].LastFailedUtc }) `
-                -Edition (Get-SitHeartbeatEdition $edState) -AlertBlock $(if ($openOk) { $dk = @{}; foreach ($x in $decisions) { $dk[[string]$x.Key] = $true }
+                -Edition (Get-SitHeartbeatEdition $edState) -Licence (Get-SitHeartbeatLicence $edState) -UserRuns $userRuns -RunningImages $runImgs -AlertBlock $(if ($openOk) { $dk = @{}; foreach ($x in $decisions) { $dk[[string]$x.Key] = $true }
                     New-SitHeartbeatAlerts -Open (@($decisions | ForEach-Object Row) + @($openRows | Where-Object { -not $dk.ContainsKey([string]$_.RowKey) })) -Level $alertLevel.Level -NowUtc $nowUtc })
             $hb.setupSteps = $setupSteps
             # SIZING-1 + WEBAPP-ONDEMAND-1 point 4: the Sizing block on EVERY heartbeat (the owner: at least daily), as the last
@@ -674,7 +695,8 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             $dbh = Get-SitSqlHealth -Auth $auth
             if ($dbh) {
                 $hb.Database = $dbh
-                $cnt = [ordered]@{}; if ($dbh.Contains('usedMb')) { $cnt.sqlUsedMb = $dbh.usedMb }; if ($dbh.Contains('maxSizeMb')) { $cnt.sqlMaxMb = $dbh.maxSizeMb }
+                $cnt = if ($hb.Contains('Counts') -and $hb.Counts) { $hb.Counts } else { [ordered]@{} }   # keeps the userRuns24h* keys (1.2.31 (o))
+                if ($dbh.Contains('usedMb')) { $cnt.sqlUsedMb = $dbh.usedMb }; if ($dbh.Contains('maxSizeMb')) { $cnt.sqlMaxMb = $dbh.maxSizeMb }
                 if ($cnt.Count) { $hb.Counts = $cnt }
             }
             # framework 12.6b: an identified heartbeat names the installed licence (a lower-case GUID; left out without one)
@@ -691,6 +713,13 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             }
             if ($code -ge 200 -and $code -lt 300) {
                 Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'hb'; Hour = $hour; SentUtc = [datetime]::UtcNow } -Auth $auth
+                # 1.2.31 (p), framework 12.6b: the answer names the licence that supersedes the installed one (supersededBy) -
+                # noted for the updater, which asks Invardia for it on its next run (the watcher may not write releases/)
+                $supBy = ConvertFrom-SitUplinkSupersededBy -Body $script:uplinkBody
+                if ($supBy -and $supBy -ne "$lid") {
+                    try { $null = Save-SitSupersededHint -Account $acct -SupersededBy $supBy -LicenceId "$lid" -Auth $auth -NowUtc $nowUtc; Write-SitLog "uplink: Invardia says the installed licence $(if ($lid) { $lid } else { '(none named)' }) was re-issued as $supBy - the updater fetches it on its next run" OK }
+                    catch { Write-SitLog "uplink: Invardia re-issued the licence as $supBy, but the note for the updater could not be written ($(("$_" -split "`n")[0]))" WARN }
+                }
                 if ($forcedDue -and $hb.Contains('Update')) { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = $(if ($silentDue) { 'forcedsilent' } else { 'forced' }); Key = $forcedKey; SentUtc = [datetime]::UtcNow } -Auth $auth; Write-SitLog "uplink: heartbeat sent OUT OF CYCLE for the forced update ($($forced.lastResult): $($forced.reason))" OK }
                 else { Write-SitLog "uplink: heartbeat $hour sent" OK }
             }

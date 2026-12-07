@@ -276,6 +276,75 @@ function Get-SitMissedStarts {
     $missed = @($Planned | Sort-Object | Where-Object { -not $last -or $_ -gt $last.AddMinutes(2) })
     [pscustomobject]@{ Count = $missed.Count; First = $(if ($missed) { $missed[0] } else { $null }) }
 }
+function New-SitUserRuns24h {
+    <# Pure. RELEASE-KPI-GATE-1 (1.2.31 (o), owner 2026-12-07): the last 24 h of USER jobs (the system jobs $script:SitSystemJobs
+       left out) -> [ordered]@{ started; succeeded; failed; missed; lateStarts; version }.
+         started    runs that STARTED in the window (running ones included)
+         succeeded  of those, ended Succeeded or Warning
+         failed     of those, ended Failed / Refused / TimedOut / Blocked (a run a machine restart interrupted is not a failure)
+         missed     planned starts in the window (older than 15 min) with no run started from 2 min before them until the
+                    next planned start - an interval job: until everyMinutes x 3 + 5 min, as Test-SitIntervalMissed - that
+                    another planned start has not already used (1.2.31 review R6: one start, one planned start); the same
+                    jobs and planned times as the watcher's MISSED check (enabled, scheduled, not on a paused server, after
+                    enabledSinceUtc, not inside a maintenance window)
+         lateStarts planned starts whose run started more than 5 min after the planned time (and before the next planned one)
+                    (a start counts for at most ONE planned time - 1.2.31 review R6)
+         version    -Version (the version the install runs now)
+       Times on the Copenhagen wall clock, as the schedules. -QuietHosts = the servers that are not Active. #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$List, [object[]]$Runs = @(), [datetime]$NowUtc = [datetime]::UtcNow,
+        [string[]]$QuietHosts = @(), [string]$Version = '')
+    $now = $NowUtc.ToUniversalTime(); $from = $now.AddHours(-24)
+    $get = { param($o, $n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $user = @($Runs | Where-Object { $_ -and "$(& $get $_ 'JobId')" -notin $script:SitSystemJobs })
+    $inWin = @($user | Where-Object { $s = ConvertTo-SitUtc (& $get $_ 'StartUtc'); $s -and $s -gt $from -and $s -le $now })
+    $out = [ordered]@{ started = $inWin.Count
+        succeeded = @($inWin | Where-Object { "$(& $get $_ 'Status')" -in 'Succeeded', 'Warning' }).Count
+        failed = @($inWin | Where-Object { "$(& $get $_ 'Status')" -in 'Failed', 'Refused', 'TimedOut', 'Blocked' -and "$(& $get $_ 'Interrupted')" -notin 'True', 'true', '1' }).Count
+        missed = 0; lateStarts = 0; version = $Version }
+    $nowL = ConvertTo-SitCphWall $now; $fromL = ConvertTo-SitCphWall $from; $judgeTo = $nowL.AddMinutes(-15)
+    $quiet = @($QuietHosts | ForEach-Object { "$_".ToLowerInvariant() })
+    foreach ($j in @($List['jobs'])) {
+        if (-not $j -or -not (& $get $j 'enabled')) { continue }
+        $sch = & $get $j 'schedule'
+        if (-not $sch -or "$(& $get $sch 'type')" -eq 'manual' -or "$(& $get $j 'id')" -in $script:SitSystemJobs) { continue }
+        if ("$(& $get $j 'runner')" -ne 'cloud' -and "$(& $get $j 'host')".ToLowerInvariant() -in $quiet) { continue }
+        # only planned times after the job was activated in ScheduleIT count (the watcher's rule; none recorded = none)
+        $es = & $get $j 'enabledSinceUtc'
+        if (-not $es) { continue }
+        $since = ConvertTo-SitCphWall (ConvertTo-SitUtc $es)
+        $cal = Get-SitJobCalendar $j $List
+        $days = @($fromL.Date.AddDays(-1), $fromL.Date, $nowL.Date, $nowL.Date.AddDays(1) | Sort-Object -Unique)
+        $all = @(@(foreach ($d in $days) { Get-SitRunTimesOnDate $sch $d $cal }) | Sort-Object -Unique)
+        $starts = @($user | Where-Object { "$(& $get $_ 'JobId')" -eq "$(& $get $j 'id')" } | ForEach-Object { $s = ConvertTo-SitUtc (& $get $_ 'StartUtc'); if ($s) { ConvertTo-SitCphWall $s } } | Sort-Object)
+        $isInt = "$(& $get $sch 'type')" -eq 'interval'
+        $every = [math]::Max(1, [int]"$(& $get $sch 'everyMinutes')")
+        $k = 0
+        for ($i = 0; $i -lt $all.Count; $i++) {
+            $pt = $all[$i]
+            if ($pt -lt $fromL -or $pt -gt $judgeTo -or $pt -lt $since) { continue }
+            if (Test-SitInMaintenance $List $j (ConvertFrom-SitCphWall $pt)) { continue }
+            $next = if ($i + 1 -lt $all.Count) { $all[$i + 1] } else { [datetime]::MaxValue }
+            $missEnd = if ($isInt) { $pt.AddMinutes(3 * $every + 5) } else { $next }
+            while ($k -lt $starts.Count -and $starts[$k] -lt $pt.AddMinutes(-2)) { $k++ }
+            $s = if ($k -lt $starts.Count -and $starts[$k] -lt $missEnd) { $starts[$k] } else { $null }
+            if (-not $s) { if (-not ($isInt -and $missEnd -ge $nowL)) { $out.missed++ }; continue }   # an interval slot still inside its limit is not judged yet
+            if ($s -gt $pt.AddMinutes(5) -and $s -lt $next) { $out.lateStarts++ }
+            # 1.2.31 review R6: a start satisfies at most ONE planned time - it is used up, so one start never counts for two
+            # slots (an interval job's run 1 min before its next slot was that slot's late start AND the next one's on-time
+            # start). Per planned time otherwise; the watcher's MISSED alert keeps its own rule (Test-SitIntervalMissed).
+            $k++
+        }
+    }
+    $out
+}
+function ConvertTo-SitUserRunsCounts {
+    <# Pure. New-SitUserRuns24h -> the heartbeat's Counts keys. Invardia's uplink takes Counts as a FLAT map of whole numbers
+       (uplink.ts: keys ^[a-z][A-Za-z0-9]{0,30}$, values numbers; a nested object refuses the whole heartbeat), so the block is
+       sent as userRuns24hStarted / Succeeded / Failed / Missed / LateStarts; its version is the heartbeat's own Version. #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$UserRuns)
+    [ordered]@{ userRuns24hStarted = [int]$UserRuns.started; userRuns24hSucceeded = [int]$UserRuns.succeeded; userRuns24hFailed = [int]$UserRuns.failed
+        userRuns24hMissed = [int]$UserRuns.missed; userRuns24hLateStarts = [int]$UserRuns.lateStarts }
+}
 function New-SitHeartbeatAlerts {
     <# The heartbeat's Alerts block (framework HEARTBEAT-FIELDS, ALERT-MAIL-1 point 4; pure): { open [<= 20] { type, object,
        severity critical | warning | info, firstUtc, lastUtc, count, mailed }, resolved24h, level } from the alerts table's open

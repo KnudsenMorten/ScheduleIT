@@ -44,6 +44,11 @@
   (Get-SitReleaseBaseDigests), then rebuilds / swaps / proves / rolls back exactly as above on those bases. No Invardia
   board: every outcome is a line here and the release record on caj-sit-updater's tags (Set-SitReleaseRecord), which the
   updater audits and reports. After a proven release: the IMAGE-PRUNE clean-up (Invoke-SitImagePrune) in both modes.
+  SELF-UPDATE (customer, 1.2.31 (f), owner decision a5491fd1): once the release verified, a job whose own image is not the
+  release's commit builds sit-imagepatch:<commit> from the release's image-patch folder, PUTs ITS OWN job with only the
+  image changed, reads trigger / scale rule / identity / timeout back field by field (the saved definition is put back on
+  any difference), once per release sequence (marker: sit-patch-self on caj-sit-updater), keeps N and N-1 in its registry,
+  and ends; the next wake patches the other jobs with the new code (Invoke-SitSelfUpdate).
   Exit 0 = nothing to do / done / waiting; 4 = rolled back or stopped (a task says why); 1 = any other failure.
 
   -Library defines the functions only (the Pester suite; no call leaves the process).
@@ -461,6 +466,156 @@ function Step-SitPruneBeat {
     $true
 }
 
+# ---------------------------------------------------------------- the SELF-UPDATE (1.2.31, pure, tested)
+# REQUIREMENTS 1.2.31 (f), owner decision a5491fd1 (2026-12-07, the ONE new right: Container Apps Jobs Contributor on
+# caj-sit-imagepatch itself for id-sit-imagepatch). A support session cannot redeploy this job (the Support app holds no
+# Azure RBAC at an install), so a CUSTOMER install's image patch job redeploys ITSELF from the signed release it was woken
+# with: after the release verified (signature with the pinned key, SHA-256, a sequence newer than the last one it took),
+# it builds sit-imagepatch:<the release's commit> in its own registry from the release's own image-patch folder, GETs its
+# own job and PUTs it back with ONLY template.containers[0].image changed (2025-01-01), reads back trigger / scale rule /
+# identity / timeout field by field and PUTs the saved definition back on any difference. One self-update per release
+# sequence: the marker is the tag sit-patch-self on caj-sit-updater (the release record's place - this identity holds no
+# storage right, and a second new right was not asked for). The other jobs are patched on the NEXT wake, by the new image.
+$script:SelfJob = 'caj-sit-imagepatch'
+$script:SelfRepo = 'sit-imagepatch'
+function ConvertFrom-SitSelfTag {
+    # caj-sit-updater's tags -> the last self-update { Sequence; State; Commit; Prev; Why; At } or $null (pure). The tag
+    # sit-patch-self = '<sequence>;<started|ok|failed|rolledback>;<commit>'. Twin: src/ScheduleIT/ScheduleIT.ImagePatch.ps1
+    # ConvertFrom-SitSelfUpdateTag (the updater's copy; a test keeps them equal).
+    param($Tags)
+    $get = { param($k) if ($Tags -is [System.Collections.IDictionary]) { if ($Tags.Contains($k)) { "$($Tags[$k])" } } elseif ($Tags -and $Tags.PSObject.Properties[$k]) { "$($Tags.$k)" } }
+    if ("$(& $get 'sit-patch-self')" -notmatch '^(\d{1,12});(started|ok|failed|rolledback);([0-9a-f]{7,40})$') { return $null }
+    [pscustomobject]@{ Sequence = [long]$Matches[1]; State = $Matches[2]; Commit = $Matches[3]; Prev = "$(& $get 'sit-patch-self-prev')"; Why = "$(& $get 'sit-patch-self-why')"; At = "$(& $get 'sit-patch-self-at')" }
+}
+function New-SitSelfTags {
+    # the marker / record of one self-update on caj-sit-updater's tags (pure; each value <= 256)
+    param([Parameter(Mandatory)][long]$Sequence, [Parameter(Mandatory)][ValidateSet('started', 'ok', 'failed', 'rolledback')][string]$State, [Parameter(Mandatory)][string]$Commit,
+          [AllowEmptyString()][string]$Prev = '', [AllowEmptyString()][string]$Why = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $w = if ("$Why".Trim()) { "$Why".Trim() } else { '-' }
+    @{ 'sit-patch-self' = "$Sequence;$State;$Commit"; 'sit-patch-self-prev' = $(if ($Prev) { $Prev } else { '-' }); 'sit-patch-self-why' = $w.Substring(0, [math]::Min(256, $w.Length))
+       'sit-patch-self-at' = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+}
+function ConvertTo-SitCodeVersion([AllowEmptyString()][string]$Version) {
+    # a version (1.2.31 or 1.2.31.1) as four parts for the comparison (1.2.31 = 1.2.31.0); $null when it is not one (pure)
+    $v = "$Version".Trim()
+    if ($v -notmatch '^\d{1,6}(\.\d{1,6}){2,3}$') { return $null }
+    $p = @($v -split '\.'); while ($p.Count -lt 4) { $p += '0' }
+    [version]($p -join '.')
+}
+function Get-SitSelfBaseDigest {
+    <# 1.2.31 review L2 (pure): the release's deploy/image-patch/Dockerfile, as the three image Dockerfiles are checked
+       (Get-SitReleaseBaseDigests): EVERY FROM pinned by @sha256, the last on mcr.microsoft.com/dotnet/sdk:10.0-noble. -> the
+       base digest it builds on, or a throw that says why the self-update is refused. #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    $froms = @("$Text" -split "`r?`n" | Where-Object { $_ -match '^\s*FROM\s' })
+    if (-not $froms) { throw 'deploy/image-patch/Dockerfile names no FROM' }
+    foreach ($f in $froms) { if ($f -notmatch '@sha256:[0-9a-f]{64}(\s|$)') { throw "deploy/image-patch/Dockerfile: '$($f.Trim())' is not pinned by @sha256" } }
+    if ($froms[-1] -notmatch '^\s*FROM\s+(--platform=\S+\s+)?mcr\.microsoft\.com/dotnet/sdk:10\.0-noble@(sha256:[0-9a-f]{64})(\s|$)') { throw "deploy/image-patch/Dockerfile: its last stage is not FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:<digest> ('$($froms[-1].Trim())')" }
+    $Matches[2]
+}
+function Get-SitPatchImageRecords {
+    <# 1.2.31 review M1 (pure): what a PROVEN patch set, per image repository: the resources -Live (each marked released) ->
+       records { repo; tag (the patched image's tag); base (the digest of sit-patch-base, the base it was rebuilt on);
+       components } for New-SitImageRecord. A resource whose base tag is not a pinned digest gives a record without a base
+       (its components are then left out of the heartbeat, never reported on an older base). #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Res, [string[]]$Live = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $by = [ordered]@{}
+    foreach ($n in @($Live)) {
+        $img = try { Split-SitImage "$($Res[$n].Image)" } catch { $null }
+        if (-not $img) { continue }
+        $base = if ("$($Res[$n].Tags['sit-patch-base'])" -match '@(sha256:[0-9a-f]{64})$') { $Matches[1] } else { '' }
+        $k = "$($img.Repo)|$($img.Tag)|$base"
+        if (-not $by.Contains($k)) { $by[$k] = @{ Repo = $img.Repo; Tag = $img.Tag; Base = $base; Components = [System.Collections.Generic.List[string]]::new() } }
+        $by[$k].Components.Add($n)
+    }
+    foreach ($v in $by.Values) { New-SitImageRecord -Repo $v.Repo -Tag $v.Tag -Base $v.Base -Components @($v.Components) -By 'imagepatch' -NowUtc $NowUtc }
+}
+function Get-SitSelfUpdatePlan {
+    <# Is a self-update due for this verified release? (pure) -Commit: the signed archive's COMMIT; -OwnImage: what the job
+       runs now (its own GET); -WakeSequence: the release's signed sequence; -Marker: ConvertFrom-SitSelfTag; -HasFiles: the
+       release carries deploy/image-patch/Dockerfile + Invoke-SitImagePatch.ps1 and src/ScheduleIT.Common.
+       -ReleaseVersion: the signed release's version; -OwnVersion: the VERSION baked into this job's image (1.2.31 review L1:
+       a replay of an OLDER signed release with a fresh, unsigned 'at' is refused - older or equal is never taken; an image
+       without a baked VERSION, built before 1.2.31, is judged by the commit and the marker as before).
+       -> @{ Due; Why; Tag (the new image tag = the commit's first 12); Image; PrevTag } #>
+    param([AllowEmptyString()][string]$Commit = '', [AllowEmptyString()][string]$OwnImage = '', [Parameter(Mandatory)][string]$AcrHost, [long]$WakeSequence = 0, $Marker, [bool]$HasFiles = $true,
+          [AllowEmptyString()][string]$ReleaseVersion = '', [AllowEmptyString()][string]$OwnVersion = '')
+    $c = "$Commit".Trim().ToLowerInvariant()
+    $no = { param($w) @{ Due = $false; Why = $w; Tag = ''; Image = ''; PrevTag = '' } }
+    if ($c -notmatch '^[0-9a-f]{7,40}$') { return (& $no "the release names no valid commit ('$Commit')") }
+    if (-not $HasFiles) { return (& $no 'the release carries no image patch folder (deploy/image-patch, src/ScheduleIT.Common)') }
+    $rv = ConvertTo-SitCodeVersion $ReleaseVersion; $ov = ConvertTo-SitCodeVersion $OwnVersion
+    if ("$ReleaseVersion" -and -not $rv) { return (& $no "the release's version '$ReleaseVersion' is not a version - refused") }
+    if ($rv -and $ov -and $rv -le $ov) { return (& $no "the signed release $ReleaseVersion is not newer than the code this job runs ($OwnVersion) - refused (a replay of an older release)") }
+    $own = try { Split-SitImage $OwnImage } catch { $null }
+    if (-not $own) { return (& $no "this job's own image could not be read ('$OwnImage')") }
+    if ($own.Registry -ne $AcrHost -or $own.Repo -ne $script:SelfRepo) { return (& $no "this job runs $OwnImage, not $AcrHost/$($script:SelfRepo) - only the installer moves it") }
+    $tag = $c.Substring(0, [math]::Min(12, $c.Length))
+    $have = "$($own.Tag)".ToLowerInvariant()
+    if ($have -match '^[0-9a-f]{7,40}$' -and ($c.StartsWith($have) -or $have.StartsWith($tag))) { return (& $no "this job already runs the release's code ($($own.Tag))") }
+    if ($Marker -and [long]$Marker.Sequence -ge $WakeSequence) { return (& $no "release sequence $WakeSequence was already taken for a self-update (last: sequence $($Marker.Sequence), $($Marker.State)) - one self-update per release sequence") }
+    @{ Due = $true; Why = "this job runs $($own.Tag), the signed release (sequence $WakeSequence) carries $tag"; Tag = $tag; Image = "$AcrHost/$($script:SelfRepo):$tag"; PrevTag = "$($own.Tag)" }
+}
+function New-SitSelfPutBody {
+    <# The PUT of this job's OWN definition with ONLY template.containers[0].image changed (pure): the GET's location, tags,
+       identity (the user-assigned identities by id), environmentId, workloadProfileName, configuration and template, without
+       the read-only parts. A job with secrets is refused (a GET carries no secret values, so a PUT would drop them). #>
+    param([Parameter(Mandatory)]$Job, [Parameter(Mandatory)][string]$Image)
+    $j = $Job | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable
+    $p = $j.properties
+    if (-not $p -or -not $p.template -or @($p.template.containers).Count -ne 1) { throw "the job's definition has $(@($p.template.containers).Count) containers - expected 1" }
+    if (@($p.configuration.secrets | Where-Object { $_ }).Count) { throw 'the job has secrets: a PUT from its GET would drop their values - refused' }
+    $t = $p.template; $t.containers[0].image = $Image; $t.Remove('revisionSuffix')
+    $cfg = $p.configuration; $cfg.Remove('secrets')
+    $props = [ordered]@{ environmentId = $p.environmentId; configuration = $cfg; template = $t }
+    if ($p.workloadProfileName) { $props.workloadProfileName = $p.workloadProfileName }
+    $b = [ordered]@{ location = $j.location; properties = $props }
+    if ($j.tags) { $b.tags = $j.tags }
+    if ($j.identity) {
+        $id = [ordered]@{ type = $j.identity.type }
+        if ($j.identity.userAssignedIdentities) { $u = [ordered]@{}; foreach ($k in @($j.identity.userAssignedIdentities.Keys)) { $u[$k] = @{} }; $id.userAssignedIdentities = $u }
+        $b.identity = $id
+    }
+    $b
+}
+function Get-SitFlatJson {
+    # an object as path -> text (pure): the read-back compares definitions field by field. Nulls and empty lists are left out.
+    param($Value, [string]$Path = '')
+    $o = [ordered]@{}
+    if ($null -eq $Value) { return $o }
+    if ($Value -is [string] -or $Value -is [ValueType]) { $o[$Path] = "$Value"; return $o }
+    if ($Value -is [System.Collections.IDictionary]) { foreach ($k in @($Value.Keys | Sort-Object)) { $s = Get-SitFlatJson $Value[$k] $(if ($Path) { "$Path.$k" } else { "$k" }); foreach ($x in $s.Keys) { $o[$x] = $s[$x] } }; return $o }
+    if ($Value -is [pscustomobject]) { foreach ($pp in @($Value.PSObject.Properties | Sort-Object Name)) { $s = Get-SitFlatJson $pp.Value $(if ($Path) { "$Path.$($pp.Name)" } else { $pp.Name }); foreach ($x in $s.Keys) { $o[$x] = $s[$x] } }; return $o }
+    if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) { $i = 0; foreach ($e in $Value) { $s = Get-SitFlatJson $e "$Path[$i]"; foreach ($x in $s.Keys) { $o[$x] = $s[$x] }; $i++ }; return $o }
+    $o[$Path] = "$Value"
+    $o
+}
+function Compare-SitSelfJob {
+    <# The field-by-field read-back of the self-update (pure): the trigger (type, its config, the scale rule with its
+       identity), the identity, the timeouts, the registries, the environment and the whole template but the image must be
+       what was saved; the image must be the new one. -> the differences ('path: saved x, now y'); none = in step. #>
+    param([Parameter(Mandatory)]$Saved, [Parameter(Mandatory)]$Now, [Parameter(Mandatory)][string]$Image)
+    $roots = 'properties.configuration.triggerType', 'properties.configuration.eventTriggerConfig', 'properties.configuration.manualTriggerConfig',
+        'properties.configuration.scheduleTriggerConfig', 'properties.configuration.replicaTimeout', 'properties.configuration.replicaRetryLimit',
+        'properties.configuration.registries', 'properties.environmentId', 'properties.workloadProfileName', 'identity.type', 'identity.userAssignedIdentities', 'properties.template'
+    $pick = { param($flat) $r = [ordered]@{}; foreach ($k in $flat.Keys) { if (@($roots | Where-Object { $k -eq $_ -or $k.StartsWith("$_.") -or $k.StartsWith("$_[") }).Count -and $k -ne 'properties.template.containers[0].image' -and $k -notmatch '\.(principalId|clientId)$' -and $k -ne 'properties.template.revisionSuffix') { $r[$k] = $flat[$k] } }; $r }
+    $a = & $pick (Get-SitFlatJson ($Saved | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable)); $b = & $pick (Get-SitFlatJson ($Now | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable))
+    $d = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in @(@($a.Keys) + @($b.Keys) | Sort-Object -Unique)) { if ("$($a[$k])" -cne "$($b[$k])") { $d.Add("$k`: saved '$($a[$k])', now '$($b[$k])'") } }
+    $img = "$($Now.properties.template.containers[0].image)"
+    if ($img -ne $Image) { $d.Add("properties.template.containers[0].image: expected '$Image', now '$img'") }
+    @($d)
+}
+function Get-SitSelfKeep {
+    # the images of THIS job the clean-up keeps (pure; 1.2.31 (f): N and N-1): what it runs now (its own GET), the image
+    # before the last self-update (the marker's prev tag) and - only when its own GET failed - the deployed SIT_SELF_IMAGE
+    param([AllowEmptyString()][string]$OwnImage = '', [AllowEmptyString()][string]$PrevTag = '', [AllowEmptyString()][string]$EnvSelf = '', [Parameter(Mandatory)][string]$AcrHost)
+    $k = [System.Collections.Generic.List[string]]::new()
+    if ($OwnImage) { $k.Add($OwnImage) } elseif ($EnvSelf) { $k.Add($EnvSelf) }
+    if ($PrevTag -match '^[0-9a-zA-Z._-]{1,128}$' -and $PrevTag -ne '-') { $k.Add("$AcrHost/$($script:SelfRepo):$PrevTag") }
+    @($k | Select-Object -Unique)
+}
+
 function Start-SitHardStop {
     <# Framework JOB-RUN-LIMIT §12.24 (1.2.21 review F2 M3): this job runs WITHOUT the runner's watchdog, and its replica
        limit is Azure's 7 days (604800 s), so a hung run would block every later security patch (maxExecutions 1) for up to
@@ -512,6 +667,23 @@ $script:KeepExtra = @(@("$env:SIT_PATCH_KEEP" -split ',') + @("$env:SIT_SELF_IMA
 $script:ReadGaps = [System.Collections.Generic.List[string]]::new()   # in-scope resources that could not be read: no image is deleted then
 $script:PruneSwitch = ''   # the message's SIT_Updater_ImagePrune (customer); empty = the job's env, default on
 $script:PruneReport = $null; $script:PatchVersion = ''
+# the code this job runs (1.2.31 review L1): the VERSION baked into its image (deploy/image-patch/Dockerfile; Deploy-SitImagePatchJob
+# and the self-update write it into the build context); '' for an image built before 1.2.31
+$script:OwnVersion = $(try { $vf = Join-Path $PSScriptRoot 'VERSION'; if (Test-Path -LiteralPath $vf -PathType Leaf) { "$(Get-Content -LiteralPath $vf -TotalCount 1)".Trim() } else { '' } } catch { '' })
+
+function Add-SitImageRecord([object[]]$Records) {
+    # 1.2.31 review M1: what this job set and read back, on caj-sit-updater's tags (sit-img-<repo>), which the updater copies to
+    # releases/running-images.json (the heartbeat's Update.runningImages). Never fails the patch: said loudly when not written.
+    $recs = @($Records | Where-Object { $_ })
+    if (-not $recs) { return }
+    if ('caj-sit-updater' -notin $jobNames) { Say "image record NOT written: caj-sit-updater is not in this job's scope ($(@($recs.repo) -join ', '))"; return }
+    try {
+        $t = @{}; foreach ($r in $recs) { $x = ConvertTo-SitImageRecordTags $r; foreach ($k in $x.Keys) { $t[$k] = $x[$k] } }
+        $u = Get-Resource 'jobs' 'caj-sit-updater'; $img = "$($u.properties.template.containers[0].image)"
+        Set-Image 'jobs' 'caj-sit-updater' $img $t $img
+        Say "image record written: $(@($recs | ForEach-Object { "$($_.repo):$($_.tag) on $(if ($_.base) { $_.base.Substring(0, 19) } else { 'an unknown base' }) ($(@($_.components) -join ', '))" }) -join '; ')"
+    } catch { Say "image record NOT written: $((("$($_.Exception.Message)") -split "`n")[0]) - the heartbeat reports the earlier record until the next deploy or patch" }
+}
 
 function Invoke-Inv([string]$Method, [string]$Path, $Body) {
     $h = @{ Authorization = "Bearer $(Get-SitAccessToken -Resource $audience -Auth $mi)"; Accept = 'application/json' }
@@ -768,8 +940,12 @@ function Invoke-Proof([System.Collections.IDictionary]$Res, [string[]]$Live, [st
     $summary = Get-SitPatchSummary $Res $Live
     $ev = "released ($summary): first green executions $(@($proof.Green.Keys | ForEach-Object { "$_ $($proof.Green[$_])" }) -join ', ')$(if ($script:WebProof) { "; $($script:WebProof)" })"
     # mark 'released' BEFORE the close: a resource left in 'proof' after a close would read as a lost task (see the start)
-    $marked = 0
-    foreach ($n in $Live) { try { Set-Image $Res[$n].Kind $n $Res[$n].Image @{ 'sit-patch-state' = 'released' } $Res[$n].Image; $marked++ } catch { Say "marking $n released: $_ (the start treats a done task's live patch as released)" } }
+    $marked = 0; $markedLive = [System.Collections.Generic.List[string]]::new()
+    foreach ($n in $Live) { try { Set-Image $Res[$n].Kind $n $Res[$n].Image @{ 'sit-patch-state' = 'released' } $Res[$n].Image; $marked++; $markedLive.Add($n) } catch { Say "marking $n released: $_ (the start treats a done task's live patch as released)" } }
+    # 1.2.31 review M1: the image record - ONLY now, after the green proof and the read-back (Set-Image reads every resource back
+    # on its image): a failed or rolled-back patch records nothing, so the heartbeat keeps reporting the base that still runs.
+    # Review round 2: only the components whose 'released' marking (and read-back) went through are recorded
+    if ($markedLive.Count) { Add-SitImageRecord @(Get-SitPatchImageRecords -Res $Res -Live @($markedLive)) }
     # IMAGE-PRUNE (framework, 1.2.23): only after the swap is PROVEN and every resource holds 'released' (the release record,
     # written before the first delete; else a later red would lack its way back) - current only, every repository we made
     # a customer install: the release record BEFORE the first delete (IMAGE-PRUNE point 5; product review of 75e54db), again after with the totals
@@ -1091,7 +1267,120 @@ function Get-SitReleaseFiles([string]$ArchivePath, [string]$Version, [string]$Wo
     $c = Join-Path $WorkDir 'c'; Expand-Archive -LiteralPath $cz -DestinationPath $c -Force
     $texts = [ordered]@{}
     foreach ($p in $script:ImageDockerfiles.Values) { $f = Join-Path $c "repo/$p"; if (Test-Path -LiteralPath $f -PathType Leaf) { $texts[$p] = Get-Content -LiteralPath $f -Raw } }
-    [pscustomobject]@{ Doc = $doc; Dockerfiles = $texts }
+    # the release's commit (the archive's COMMIT, signed with it) and its cloud part: the self-update's source (1.2.31 (f))
+    $cm = Join-Path $x 'COMMIT'
+    [pscustomobject]@{ Doc = $doc; Dockerfiles = $texts; CloudDir = $c; Commit = $(if (Test-Path -LiteralPath $cm -PathType Leaf) { "$(Get-Content -LiteralPath $cm -Raw)".Trim() } else { '' }) }
+}
+function Get-SitSelfImageNow {
+    # what THIS job runs now (its own GET - the 1.2.31 right); '' when it cannot be read (an install before the right)
+    try { "$((Get-Resource 'jobs' $script:SelfJob).properties.template.containers[0].image)" }
+    catch { Say "self-update: this job cannot read its own definition ($((("$($_.Exception.Message)") -split "`n")[0])) - the installer grants the right (1.2.31)"; '' }
+}
+function Update-SitSelfKeep {
+    # the clean-up's extra keep list (customer): SIT_PATCH_KEEP + this job's own N and N-1 (Get-SitSelfKeep). Its own image
+    # comes from its GET, never only from SIT_SELF_IMAGE: after a self-update that env still names the deployed image
+    $marker = try { ConvertFrom-SitSelfTag (Get-Resource 'jobs' 'caj-sit-updater').tags } catch { $null }
+    $self = @(Get-SitSelfKeep -OwnImage (Get-SitSelfImageNow) -PrevTag "$(if ($marker) { $marker.Prev })" -EnvSelf "$env:SIT_SELF_IMAGE" -AcrHost $acrHost)
+    $script:KeepExtra = @(@("$env:SIT_PATCH_KEEP" -split ',') + $self | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
+}
+function Set-SitSelfRecord([hashtable]$Tags) {
+    # the self-update's marker / record on caj-sit-updater's tags (the release record's place, read by the updater: the
+    # heartbeat's setupStep image-patch-self). A record that cannot be written stops the self-update.
+    if ('caj-sit-updater' -notin $jobNames) { throw "the self-update record cannot be written: caj-sit-updater is not in this job's scope" }
+    $u = Get-Resource 'jobs' 'caj-sit-updater'; $img = "$($u.properties.template.containers[0].image)"
+    Set-Image 'jobs' 'caj-sit-updater' $img $Tags $img
+}
+function Invoke-SitSelfBuild([string]$Dir, [string]$Tag) {
+    # the ACR quick build of sit-imagepatch:<tag> from -Dir (Dockerfile, the entry, ScheduleIT.Common) -> the image digest
+    $tgz = "$Dir.tar.gz"
+    try {
+        & tar -czf $tgz -C $Dir . ; if ($LASTEXITCODE) { throw 'tar failed' }
+        $up = Invoke-SitRest -Method POST -Uri "$arm$acrId/listBuildSourceUploadUrl?api-version=2019-06-01-preview" -Auth $mi
+        Invoke-WebRequest -Method PUT -Uri $up.uploadUrl -InFile $tgz -Headers @{ 'x-ms-blob-type' = 'BlockBlob' } | Out-Null
+    } finally { Remove-Item -LiteralPath $tgz -Force -ErrorAction SilentlyContinue }
+    $run = Invoke-SitRest -Method POST -Uri "$arm$acrId/scheduleRun?api-version=2019-06-01-preview" -Auth $mi -Body @{
+        type = 'DockerBuildRequest'; sourceLocation = $up.relativePath; dockerFilePath = 'Dockerfile'; imageNames = @("$($script:SelfRepo):$Tag")
+        isPushEnabled = $true; noCache = $true; platform = @{ os = 'Linux'; architecture = 'amd64' }; timeout = 1200 }
+    Say "self-update: ACR build $($run.properties.runId) for $($script:SelfRepo):$Tag"
+    Wait-AcrBuild $run.properties.runId ([datetime]::UtcNow.AddMinutes(20))
+}
+function Wait-SitSelfJob([string]$Image) {
+    # this job's own definition read back Succeeded on -Image (at most 3 min) -> the GET
+    for ($i = 0; $i -lt 36; $i++) {
+        Start-Sleep 5
+        $b = Get-Resource 'jobs' $script:SelfJob; $st = "$($b.properties.provisioningState)"
+        if ($st -eq 'Failed') { throw "$($script:SelfJob) provisioning Failed on $Image" }
+        if ($st -eq 'Succeeded' -and "$($b.properties.template.containers[0].image)" -eq $Image) { return $b }
+    }
+    throw "$($script:SelfJob) does not read back Succeeded on $Image"
+}
+function Invoke-SitSelfUpdate {
+    <# 1.2.31 (f): the self-update from the VERIFIED release (Test-SitPatchWake + Assert-SitArchive ran first). -> updated |
+       skipped | rolledback | failed. Only 'updated' ends the run; the other jobs are patched on the next wake by the new
+       image. A refused or failed self-update is said loudly, recorded, and this run goes on with its current code. #>
+    param([Parameter(Mandatory)]$Wake, [Parameter(Mandatory)][string]$CloudDir, [AllowEmptyString()][string]$Commit = '')
+    $src = Join-Path $CloudDir 'repo'
+    $has = (Test-Path -LiteralPath (Join-Path $src 'deploy/image-patch/Dockerfile') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $src 'deploy/image-patch/Invoke-SitImagePatch.ps1') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $src 'src/ScheduleIT.Common/ScheduleIT.Common.psm1') -PathType Leaf)
+    $marker = ConvertFrom-SitSelfTag (Get-Resource 'jobs' 'caj-sit-updater').tags
+    $own = Get-SitSelfImageNow
+    $plan = Get-SitSelfUpdatePlan -Commit $Commit -OwnImage $own -AcrHost $acrHost -WakeSequence ([long]$Wake.Sequence) -Marker $marker -HasFiles $has -ReleaseVersion "$($Wake.Version)" -OwnVersion "$($script:OwnVersion)"
+    if (-not $plan.Due) { Say "self-update: not needed - $($plan.Why)"; return 'skipped' }
+    Say "self-update: $($plan.Why)"
+    # the marker FIRST: one self-update per release sequence, also when this run dies part-way
+    Set-SitSelfRecord (New-SitSelfTags -Sequence ([long]$Wake.Sequence) -State started -Commit $plan.Tag -Prev $plan.PrevTag -Why "building $($plan.Image)")
+    $uri = "$arm$rgId/providers/Microsoft.App/jobs/$($script:SelfJob)?api-version=2025-01-01"
+    $saved = $null
+    try {
+        # 1.2.31 review L2: the release's own image-patch Dockerfile builds only on a base pinned by @sha256 (as the three
+        # image Dockerfiles, Get-SitReleaseBaseDigests) - else refused before anything is built
+        $selfBase = Get-SitSelfBaseDigest (Get-Content -LiteralPath (Join-Path $src 'deploy/image-patch/Dockerfile') -Raw)
+        $ctx = Join-Path ([IO.Path]::GetTempPath()) "sitself-$($plan.Tag)-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        try {
+            New-Item -ItemType Directory -Force $ctx | Out-Null
+            Copy-Item -LiteralPath (Join-Path $src 'deploy/image-patch/Dockerfile'), (Join-Path $src 'deploy/image-patch/Invoke-SitImagePatch.ps1') -Destination $ctx
+            Copy-Item -LiteralPath (Join-Path $src 'src/ScheduleIT.Common') -Destination (Join-Path $ctx 'ScheduleIT.Common') -Recurse
+            # the code version the new image runs = the SIGNED release's version (1.2.31 review L1: its next self-update refuses
+            # this release or an older one)
+            Set-Content -LiteralPath (Join-Path $ctx 'VERSION') -Value "$($Wake.Version)" -Encoding ascii
+            $digest = Invoke-SitSelfBuild $ctx $plan.Tag
+        } finally { Remove-Item -LiteralPath $ctx -Recurse -Force -ErrorAction SilentlyContinue }
+        Say "self-update: built $($plan.Image) ($digest)"
+        # GET, then PUT of its OWN job with ONLY the image changed (2025-01-01: an older version drops the scale rule's identity)
+        $saved = Get-Resource 'jobs' $script:SelfJob
+        if ("$($saved.properties.template.containers[0].image)" -ne $own) { $saved = $null; throw "$($script:SelfJob) changed meanwhile (runs $($own)) - nothing written" }
+        Invoke-SitRest -Method PUT -Uri $uri -Auth $mi -Body (New-SitSelfPutBody -Job $saved -Image $plan.Image) | Out-Null
+        $now = Wait-SitSelfJob $plan.Image
+        $diff = @(Compare-SitSelfJob -Saved $saved -Now $now -Image $plan.Image)
+        if ($diff.Count) {
+            Say "self-update: the read-back differs from the saved definition ($($diff -join '; ')) - the saved definition is put back"
+            Invoke-SitRest -Method PUT -Uri $uri -Auth $mi -Body (New-SitSelfPutBody -Job $saved -Image $own) | Out-Null
+            $null = Wait-SitSelfJob $own
+            $why = "self-update refused / rolled back: $($diff[0])$(if ($diff.Count -gt 1) { " (+$($diff.Count - 1) more)" }); back on $own"
+            Set-SitSelfRecord (New-SitSelfTags -Sequence ([long]$Wake.Sequence) -State rolledback -Commit $plan.Tag -Prev $plan.PrevTag -Why $why)
+            Say "SELF-UPDATE REFUSED / ROLLED BACK: $why - this run patches with its current code"
+            return 'rolledback'
+        }
+        # the record ok + the image record of this job (1.2.31 review M1: read back above; built on the release's pinned base)
+        Set-SitSelfRecord ((New-SitSelfTags -Sequence ([long]$Wake.Sequence) -State ok -Commit $plan.Tag -Prev $plan.PrevTag -Why "runs $($plan.Image); trigger, scale rule, identity and timeout read back unchanged") +
+            (ConvertTo-SitImageRecordTags (New-SitImageRecord -Repo $script:SelfRepo -Tag $plan.Tag -Base $selfBase -Components @($script:SelfJob) -By 'imagepatch-self')))
+        Say "self-update OK: $($script:SelfJob) runs $($plan.Image) (was $own); trigger, scale rule, identity and timeout read back unchanged"
+        # the registry keeps N and N-1 of this job's images (the clean-up's one keep set: Update-SitSelfKeep)
+        Update-SitSelfKeep
+        $null = Invoke-SitRegistryClean -When 'after the self-update' -Repos @($script:SelfRepo) -Intended ([ordered]@{ $script:SelfRepo = @(@($plan.Tag, $plan.PrevTag) | Where-Object { $_ }) })
+        Say "self-update: $($script:PurgeResult)"
+        'updated'
+    } catch {
+        $e = (("$($_.Exception.Message)") -split "`n")[0]
+        # a PUT that went out but did not read back: the saved definition is put back (it is what ran before)
+        if ($saved) {
+            try { $cur = Get-Resource 'jobs' $script:SelfJob; if ("$($cur.properties.template.containers[0].image)" -ne $own) { Invoke-SitRest -Method PUT -Uri $uri -Auth $mi -Body (New-SitSelfPutBody -Job $saved -Image $own) | Out-Null; $null = Wait-SitSelfJob $own; Say "self-update: the saved definition is back ($own)" } }
+            catch { Say "self-update: the saved definition could NOT be put back: $((("$($_.Exception.Message)") -split "`n")[0]) - support redeploys the job (Deploy-SitImagePatchJob)" }
+        }
+        Say "SELF-UPDATE REFUSED / ROLLED BACK: $e - this run patches with its current code"
+        try { Set-SitSelfRecord (New-SitSelfTags -Sequence ([long]$Wake.Sequence) -State failed -Commit $plan.Tag -Prev $plan.PrevTag -Why "self-update refused / rolled back: $e") } catch { Say "the self-update record could not be written: $((("$($_.Exception.Message)") -split "`n")[0])" }
+        'failed'
+    }
 }
 function Invoke-SitCustomerPatch {
     <# One run at a customer install: the signed release FIRST (nothing is read or changed before it verifies), then the
@@ -1109,8 +1398,11 @@ function Invoke-SitCustomerPatch {
     $script:tid = $w.TaskId; $tid = $w.TaskId; $script:PruneSwitch = $w.Prune; $script:PatchVersion = $w.Version; $script:PatchSequence = $w.Sequence
     if ($rv.Done) { Say "$($w.Version): $($rv.Why) - its release record is written again"; Set-SitReleaseRecord $tid $lt.State "$($lt.Why)" -KeepPrune; return 0 }
     if (-not $rv.Go) { Say "REFUSED: $($rv.Why)"; return 0 }
+    # this job's own images in the clean-up's keep set: N and N-1 from its own GET (1.2.31 (f))
+    Update-SitSelfKeep
     Set-SitReleaseRecord $tid 'running' "applying $($w.Version) ($($rv.Why))"   # the updater spends no wake while this runs
     $work = Join-Path ([IO.Path]::GetTempPath()) "sitpatch-$tid-$([guid]::NewGuid().ToString('N').Substring(0, 8))"; New-Item -ItemType Directory -Force $work | Out-Null   # this run's own (1.2.29)
+    $selfDone = $false
     try {
         # the archive by the release's own download link, accepted only when its bytes are the signed ones (SHA-256, size)
         $url = if ($w.DownloadUrl.StartsWith('/')) { "$inv$($w.DownloadUrl)" } else { $w.DownloadUrl }
@@ -1124,7 +1416,20 @@ function Invoke-SitCustomerPatch {
         $from = Test-SitImageOnlyDoc -Doc $rf.Doc -Version $w.Version
         $bases = Get-SitReleaseBaseDigests $rf.Dockerfiles
         Say "release $($w.Version) patches $from; its bases: $(@($bases.Keys | ForEach-Object { "$_ $($bases[$_].Substring(0, 19))" }) -join ', ')"
+        # 1.2.31 (f): the SELF-UPDATE first, from this verified release's own image patch folder - never while a patch is in
+        # proof (that is proven first; the next wake of this release updates). On success this run ends here: the next wake
+        # patches the other jobs with the new code.
+        $inProof = try { @((Get-SitPatchState (Read-All)).Live) } catch { @('unknown') }
+        if ($inProof.Count) { Say "self-update: a patch is in proof ($($inProof -join ', ')) - it is proven first; the self-update waits for the next wake" }
+        elseif (@(Invoke-SitSelfUpdate -Wake $w -CloudDir $rf.CloudDir -Commit $rf.Commit)[-1] -eq 'updated') { $selfDone = $true }
     } finally { Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($selfDone) {
+        # the release record goes back to what it was before this run's 'running', so the updater wakes the NEW image for this
+        # release at its next run (it never waits 65 min on a run that has ended)
+        Restore-SitReleaseRecord $lt
+        Say "self-update done: the next wake patches the images of $($w.Version) with the new code"
+        return 0
+    }
     $res = Read-All
     $state = Get-SitPatchState $res
     if ($state.Tasks.Count -gt 1) { throw "resources are in proof for $($state.Tasks.Count) releases ($($state.Tasks -join ', ')) - support must sort it out" }
@@ -1164,12 +1469,20 @@ function Set-SitReleaseRecord([string]$TaskId, [string]$State, [string]$Why, [sw
         Set-Image 'jobs' 'caj-sit-updater' $img $t $img
     } catch { $e = (("$($_.Exception.Message)") -split "`n")[0]; Say "the release record could NOT be written on caj-sit-updater: $e"; throw "the release record could not be written: $e" }
 }
+function Restore-SitReleaseRecord($Last) {
+    # caj-sit-updater's release record back to the values read before this run (Get-SitLastRelease .Raw); '' = it had none
+    $t = @{}; foreach ($k in $script:ReleaseRecordKeys) { $t[$k] = $(if ($Last -and $Last.Raw -and $Last.Raw.Contains($k)) { "$($Last.Raw[$k])" } else { '' }) }
+    try { $u = Get-Resource 'jobs' 'caj-sit-updater'; $img = "$($u.properties.template.containers[0].image)"; Set-Image 'jobs' 'caj-sit-updater' $img $t $img }
+    catch { $e = (("$($_.Exception.Message)") -split "`n")[0]; Say "the release record could NOT be put back on caj-sit-updater: $e"; throw "the release record could not be put back: $e" }
+}
+$script:ReleaseRecordKeys = 'sit-patch-release', 'sit-patch-release-why', 'sit-patch-release-at', 'sit-patch-release-version', 'sit-patch-release-seq'
 function Get-SitLastRelease {
-    # the release this install's image patch last recorded (caj-sit-updater's tags): { Version; Sequence; State; Why }
+    # the release this install's image patch last recorded (caj-sit-updater's tags): { Version; Sequence; State; Why; Raw }
     $x = Get-Resource 'jobs' 'caj-sit-updater'; $g = { param($k) if ($x.tags -and $x.tags.PSObject.Properties[$k]) { "$($x.tags.$k)" } else { '' } }
     $st = ''; $ti = ''; if ((& $g 'sit-patch-release') -match '^(rel-[0-9-]{7,40});(running|released|rolledback|failed)$') { $ti = $Matches[1]; $st = $Matches[2] }
     $sq = 0L; [void][long]::TryParse((& $g 'sit-patch-release-seq'), [ref]$sq)
-    [pscustomobject]@{ TaskId = $ti; Version = (& $g 'sit-patch-release-version'); Sequence = $sq; State = $st; Why = (& $g 'sit-patch-release-why') }
+    $raw = @{}; foreach ($k in $script:ReleaseRecordKeys) { if ($x.tags -and $x.tags.PSObject.Properties[$k]) { $raw[$k] = "$($x.tags.$k)" } }
+    [pscustomobject]@{ TaskId = $ti; Version = (& $g 'sit-patch-release-version'); Sequence = $sq; State = $st; Why = (& $g 'sit-patch-release-why'); Raw = $raw }
 }
 function Save-SitCappedDownload([string]$Uri, [string]$OutFile, [long]$MaxBytes) {
     # the archive, streamed to disk and stopped beyond -MaxBytes (security review of 75e54db, LOW-2) -> the HTTP status

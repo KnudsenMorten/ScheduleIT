@@ -10,7 +10,8 @@
 #      it nor hold an older release in place: the next pull writes the ring's release again); a manual step or a
 #      minFromVersion above the installed version HOLDS the release
 #   4. the archive downloaded by its 15-minute link and checked (Assert-SitArchive); it must hold cloud-<v>.zip and
-#      agent-<v>.zip (Publish-SitRelease.ps1 builds it)
+#      agent-<v>.zip (Publish-SitRelease.ps1 builds it) - or, a Community release, BE the public source tree: then the two
+#      parts are built from its files (ConvertFrom-SitPublicTree, ScheduleIT.Common; l31)
 #   5. into 'releases': the archive, the two inner zips (cloud-<v>-s<seq>.zip, agent-<v>-s<seq>.zip: a new name per
 #      sequence, so a run that is reading the previous one never finds other bytes under its name), then the pointers
 #      cloud-latest.json and latest-canary.json WITH the signed manifest. The cloud runner and the agent verify that
@@ -173,15 +174,23 @@ function Invoke-SitProPull {
         if ([int]$d.StatusCode -ne 200) { throw "archive download HTTP $([int]$d.StatusCode)" }
         Assert-SitArchive -Path $a -Manifest $m
         $x = Join-Path $WorkDir 'x'; Expand-Archive -LiteralPath $a -DestinationPath $x -Force
+        # the folder holding the parts: a Pro package carries them; a Community release IS the public source tree (framework
+        # PUB-6) - its parts are built from the files of the archive just checked (ConvertFrom-SitPublicTree, l31)
+        $px = $x
+        if ($Source -eq 'community' -and -not (Test-Path -LiteralPath (Join-Path $x "cloud-$ver.zip") -PathType Leaf) -and (Get-SitPublicTreeRoot -Dir $x)) {
+            $px = Join-Path $WorkDir 'parts'
+            $null = ConvertFrom-SitPublicTree -TreeDir $x -OutDir $px -Version $ver
+            Write-SitLog "$chan`: $archive is the public source tree - its cloud and agent parts were built from it"
+        }
         $parts = @{}
         foreach ($p in 'cloud', 'agent') {
-            $f = Join-Path $x "$p-$ver.zip"
+            $f = Join-Path $px "$p-$ver.zip"
             if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "$archive has no $p-$ver.zip" }
             $parts[$p] = @{ path = $f; name = "$p-$ver-s$seq.zip"; sha256 = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
         }
         # an IMAGE-ONLY release (1.2.23): image-only.json inside the verified archive (the release tool writes it)
         $io = Join-Path $x 'image-only.json'; if (Test-Path -LiteralPath $io -PathType Leaf) { $script:SitLastPull.Marker = Get-SitImageOnlyMarker -Text (Get-Content -LiteralPath $io -Raw) -Version $ver }
-        $commit = if (Test-Path (Join-Path $x 'COMMIT')) { "$(Get-Content (Join-Path $x 'COMMIT') -TotalCount 1)".Trim() } else { '' }
+        $commit = if (Test-Path (Join-Path $px 'COMMIT')) { "$(Get-Content (Join-Path $px 'COMMIT') -TotalCount 1)".Trim() } else { '' }
         if ($commit -notmatch '^[0-9a-f]{7,40}$') { $commit = '' }
 
         Send-SitBlobFile -Account $Account -Container releases -Name $archive -InFile $a -ContentType 'application/zip' -Auth $Auth
@@ -374,7 +383,9 @@ function Invoke-SitLicenceKnock {
     <#
     .SYNOPSIS
     caj-sit-updater, every run of a Pro customer install (SIT_CHANNEL pro): knocks for its licence, pulls it once approved,
-    claims its install key and stores it in the install's own vault. Returns has-key | waiting | rejected | claimed.
+    claims its install key and stores it in the install's own vault. Returns has-key | waiting | rejected | claimed - and, once
+    the key is held (1.2.31 (p), Invoke-SitLicenceRenewal): has-key | pending | rejected | no newer licence | renewed <old>-><new>
+    | superseded <old>-><new>.
     Throws a plain-words reason on a refusal. -Http is a test seam (Method, Uri, Headers, Body -> StatusCode, Content,
     RetryAfter); every other call is the module's own.
     #>
@@ -397,7 +408,8 @@ function Invoke-SitLicenceKnock {
     # 1. a real key = nothing to claim (the internal install; a customer that claimed already) - never claimed twice
     $key = try { "$(Get-SitKeyVaultSecret -VaultName $VaultName -Name 'invardia-install-key' -Auth $Auth)".Trim() } catch { if ("$($_.Exception.Message)" -match '(?i)SecretNotFound|404|not found') { '' } else { throw } }
     $hasKey = [bool]($key -and $key -ne 'not-issued'); $key = $null
-    if ($hasKey) { return 'has-key' }
+    # 1.2.31 (p): with the key the install still asks for a RENEWED or RE-ISSUED licence when one is due (never claims again)
+    if ($hasKey) { return (Invoke-SitLicenceRenewal -Account $Account -VaultName $VaultName -TenantId $TenantId -InstallId $InstallId -Version $Version -Auth $Auth -BaseUrl $BaseUrl -NowUtc $NowUtc -Http $Http -Audit $Audit) }
     $sb = Get-SitBlob -Account $Account -Container releases -Name $script:SitLicenceStateBlob -Auth $Auth
     $st = if ($sb -and "$($sb.Content)".Trim()) { "$($sb.Content)" | ConvertFrom-Json -AsHashtable } else { @{} }
     $st.Remove('pullToken')   # never in the state blob: the token lives in the vault only
@@ -523,4 +535,252 @@ function Invoke-SitLicenceKnock {
     & $Audit 'installkey.claim' 'the install key was claimed at Invardia and stored in the install''s own vault (not shown)'
     Write-SitLog 'install key: claimed and stored in the install''s own vault - the Pro channel from this run on' OK
     'claimed'
+}
+
+# ---- 1.2.31 (p): the licence's renewal and re-issue (2026-12-07: a customer install's re-issued Pro Business licence never arrived) --
+# Before 1.2.31 the knock returned 'has-key' at once once the install key was claimed, so the updater never asked Invardia
+# again: no renewal before the end, no re-issued (superseded / upgraded) licence. Invardia's contract (licencerequests.ts,
+# framework 12.6b / CR8 B2): a knock that names its licence (currentLicenceId) and PROVES it holds it (the id and the SHA-256
+# of the licence file it keeps, currentLicenceSha256) gets the newest licence that supersedes it, or a licence that ends later
+# (a renewal), approved automatically - no owner mail. Without a newer licence the request waits for the owner (Pending), so
+# the install knocks only when one is DUE, never as a blind daily check (each such knock would put a decision before the owner
+# that, approved, signs a second licence). The uplink heartbeat's answer names a re-issue (supersededBy, uplink.ts): the
+# watcher leaves it for the updater (it may not write releases/), the updater records it in releases/licence-request.json.
+$script:SitSupersededHintBlob = 'uplink/licence-superseded.json'   # in the logs container: the watcher writes, the updater reads
+$script:SitGuidPattern = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+function ConvertFrom-SitUplinkSupersededBy {
+    <# Pure. The licence id in an uplink report answer's supersededBy (uplink.ts: 202 { supersededBy: <licenceId>, ... }) -
+       a lower-case GUID, else '' (no answer, not JSON, another shape, anything that is not one GUID). #>
+    param([AllowNull()]$Body)
+    try {
+        $j = if ($null -eq $Body) { $null } elseif ($Body -is [string]) { if ("$Body".Trim()) { $Body | ConvertFrom-Json -ErrorAction Stop } else { $null } } else { $Body }
+        if ($null -eq $j) { return '' }
+        $v = if ($j -is [System.Collections.IDictionary]) { $j['supersededBy'] } elseif ($j.PSObject.Properties['supersededBy']) { $j.supersededBy } else { $null }
+        if ($v -isnot [string]) { return '' }
+        $v = $v.Trim().ToLowerInvariant()
+        if ($v -match $script:SitGuidPattern) { $v } else { '' }
+    } catch { '' }
+}
+function Get-SitLicenceFileSha256 {
+    <# Pure. The proof of possession's hash (CR8 B2): SHA-256, 64 lower-case hex, of the licence file as the install keeps it -
+       UTF-8, a leading byte-order mark left out, trimmed (Invardia accepts that form next to the raw bytes'). '' = no text. #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    $t = "$Text".TrimStart([char]0xFEFF).Trim()
+    if (-not $t) { return '' }
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($t))).ToLowerInvariant()
+}
+function ConvertTo-SitKnockEdition {
+    <# Pure. The catalogue edition a knock names for the licence the install holds (validateLicenceRequest takes a paid catalogue
+       id): sku Pro -> pro-single-tenant, Pro-Business -> pro-business, Pro-MSP -> pro-msp; anything else (a 60-day trial, a
+       design-partner sku) -> pro-single-tenant. It decides only what the owner sees when no newer licence exists. #>
+    param([AllowEmptyString()][AllowNull()][string]$Sku)
+    switch -Regex ("$Sku".Trim().ToLowerInvariant()) { '^pro-business$' { 'pro-business' } '^pro-msp$' { 'pro-msp' } default { 'pro-single-tenant' } }
+}
+function Get-SitLicenceRenewalDue {
+    <# Pure. Does an install that holds its install key knock again this run? -> { Action = none | wait | knock | pull; Reason =
+       superseded | renewal | ''; Why }.
+         a licence that cannot prove anything (no verified id, another tenant / product) -> none
+         Reason superseded: the state's supersededBy (the uplink's word) is a licence id other than the stored one
+         Reason renewal:    the stored licence ends within 30 days, or is in grace / expired
+         neither -> none (no blind knock: it would reach the owner as a request)
+         a request open at Invardia (Pending / Signing, its pull token held, knocked < 30 days ago) -> pulled at its poll time
+                  with its OWN token, whatever the reason now (review round 2 M-a: a new knock would replace the request and
+                  its token, so an approval of the old one could never be collected) - as the first-claim path
+         a back-off after a refusal (422 / 429) -> wait until renewRetryAfterUtc
+         rejected -> asked again after 7 days; any knock within 24 h -> wait. No exception for a NEW supersededBy (review
+                  round 2: the note's blob is writable by servers and package runners, so a forged note must cause at most
+                  one proven knock a day) #>
+    param($Licence, [hashtable]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [bool]$HasPullToken = $false)
+    $NowUtc = $NowUtc.ToUniversalTime()
+    $o = { param($a, $r, $w) [pscustomobject]@{ Action = $a; Reason = $r; Why = $w } }
+    $at = { param($k) if (-not ($State.Contains($k) -and "$($State[$k])")) { return $null }; $v = $State[$k]; if ($v -is [datetime]) { return $v.ToUniversalTime() }; try { [datetime]::Parse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $null } }
+    $id = if ($Licence) { "$($Licence.LicenceId)".ToLowerInvariant() } else { '' }
+    if (-not $Licence -or "$($Licence.Status)" -notin 'Valid', 'Grace', 'Expired' -or $id -notmatch $script:SitGuidPattern) { return (& $o 'none' '' 'no verified licence of this tenant to renew') }
+    $status = "$($State['renewStatus'])"
+    $knocked = & $at 'renewKnockedUtc'
+    if ($HasPullToken -and $status -in 'Pending', 'Signing' -and $knocked -and ($NowUtc - $knocked).TotalDays -lt 30) {
+        $pr = "$($State['renewReason'])"
+        $next = & $at 'renewNextPollUtc'
+        if ($next -and $NowUtc -lt $next) { return (& $o 'wait' $pr 'poll') }
+        return (& $o 'pull' $pr 'a request is open at Invardia')
+    }
+    $hint = "$($State['supersededBy'])".ToLowerInvariant()
+    $to = if ($Licence.ValidTo) { ([datetime]$Licence.ValidTo).ToUniversalTime() } else { $null }
+    $reason = if ($hint -match $script:SitGuidPattern -and $hint -ne $id) { 'superseded' }
+              elseif ("$($Licence.Status)" -in 'Grace', 'Expired' -or ($to -and $to -le $NowUtc.AddDays(30))) { 'renewal' } else { '' }
+    if (-not $reason) { return (& $o 'none' '' "the licence is valid until $(if ($to) { $to.ToString('yyyy-MM-dd') }) and not re-issued") }
+    $retry = & $at 'renewRetryAfterUtc'
+    if ($retry -and $NowUtc -lt $retry) { return (& $o 'wait' $reason 'backoff') }
+    if ($status -eq 'Rejected') { $rj = & $at 'renewRejectedUtc'; if ($rj -and ($NowUtc - $rj).TotalDays -lt 7) { return (& $o 'wait' $reason 'rejected') } }
+    if ($knocked -and ($NowUtc - $knocked).TotalHours -lt 24) { return (& $o 'wait' $reason 'asked within 24 h') }
+    & $o 'knock' $reason $(if ($reason -eq 'superseded') { "Invardia re-issued the licence as $hint" } else { "the licence ends $(if ($to) { $to.ToString('yyyy-MM-dd') })" })
+}
+function Read-SitSupersededHint {
+    <# The watcher's note of the uplink answer's supersededBy (logs/uplink/licence-superseded.json { supersededBy, licenceId,
+       seenUtc }): the id when it is a GUID and was seen within the last 3 h (the watcher sends a heartbeat every hour) and not
+       later than now + 5 min (a note dated in the future is not believed), else ''. The note is NOT trusted: the logs
+       container is writable by servers and package runners, so it only ever leads to a proven knock (at most one a day,
+       Get-SitLicenceRenewalDue) and every delivered licence is verified in full.
+       Never throws: a note that cannot be read = none (the next knock that is due still names the licence). #>
+    param([Parameter(Mandatory)][string]$Account, [hashtable]$Auth = @{ Kind = 'Auto' }, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $b = Get-SitBlob -Account $Account -Container logs -Name $script:SitSupersededHintBlob -Auth $Auth
+        if (-not $b -or -not "$($b.Content)".Trim()) { return '' }
+        $j = "$($b.Content)" | ConvertFrom-Json -AsHashtable
+        $id = ConvertFrom-SitUplinkSupersededBy -Body $j
+        $seen = $j['seenUtc']; $seen = if ($seen -is [datetime]) { $seen.ToUniversalTime() } else { [datetime]::Parse("$seen", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) }
+        $now = $NowUtc.ToUniversalTime()
+        if ($id -and $seen -le $now.AddMinutes(5) -and ($now - $seen).TotalHours -le 3) { $id } else { '' }
+    } catch { '' }
+}
+function Save-SitSupersededHint {
+    <# The watcher: the uplink answer named a licence that supersedes the installed one - noted for the updater (non-secret:
+       two licence ids and a time), in the logs container the watcher may write. -> $true when written. #>
+    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$SupersededBy, [AllowEmptyString()][string]$LicenceId = '', [hashtable]$Auth = @{ Kind = 'Auto' }, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($SupersededBy -notmatch $script:SitGuidPattern) { return $false }
+    $c = [ordered]@{ supersededBy = $SupersededBy.ToLowerInvariant(); licenceId = "$LicenceId".ToLowerInvariant(); seenUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress
+    Set-SitBlob -Account $Account -Container logs -Name $script:SitSupersededHintBlob -Content $c -ContentType 'application/json' -Auth $Auth | Out-Null
+    $true
+}
+function Invoke-SitLicenceRenewal {
+    <#
+    .SYNOPSIS
+    1.2.31 (p), from Invoke-SitLicenceKnock once the install key is held: asks Invardia for a renewed or re-issued licence WHEN
+    ONE IS DUE (Get-SitLicenceRenewalDue), pulls it with the pull token, verifies it exactly like the first one and stores it in
+    invardia-licence (the same secret). The install key is never claimed again. Returns
+      has-key            nothing due (the old answer: nothing sent)
+      pending            asked / waiting for Invardia (the stored licence stays and works)
+      rejected           Invardia rejected the request (asked again after 7 days)
+      no newer licence   Invardia delivered nothing newer than the stored licence (nothing stored)
+      renewed <old>-><new> / superseded <old>-><new>   the new licence is stored; the caller publishes the edition again
+    Throws (the stored licence kept) on a licence that does not verify, a 422 (asked again after 1 h, at once when Invardia's
+    back office changed), and an answer it does not know.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$VaultName, [Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$InstallId,
+          [string]$Version = '', [hashtable]$Auth = @{ Kind = 'Auto' }, [string]$BaseUrl = 'https://invardia.com', [datetime]$NowUtc = [datetime]::UtcNow,
+          [Parameter(Mandatory)][scriptblock]$Http, [scriptblock]$Audit = { param($Action, $Details, $More) })
+    $TenantId = $TenantId.ToLowerInvariant()
+    $lic = Read-SitLicenceText -VaultName $VaultName -Account $Account -Auth $Auth -Channel 'pro'
+    if (-not ($lic.Trim() -and $lic.Trim() -ne 'not-issued')) { return 'has-key' }   # nothing held = nothing to prove with
+    $cur = ConvertFrom-SitLicence -Text $lic -TenantId $TenantId -NowUtc $NowUtc
+    $curId = "$($cur.LicenceId)".ToLowerInvariant()
+    $sb = Get-SitBlob -Account $Account -Container releases -Name $script:SitLicenceStateBlob -Auth $Auth
+    $st = if ($sb -and "$($sb.Content)".Trim()) { "$($sb.Content)" | ConvertFrom-Json -AsHashtable } else { @{} }
+    $st.Remove('pullToken')
+    $tokName = 'invardia-licence-pull-token'
+    $getTok = { $v = try { "$(Get-SitKeyVaultSecret -VaultName $VaultName -Name $tokName -Auth $Auth)".Trim() } catch { if ("$($_.Exception.Message)" -match '(?i)SecretNotFound|404|not found') { '' } else { throw } }; if ($v -in 'not-issued', 'none') { '' } else { $v } }
+    $setTok = { param($v) $null = Invoke-SitRest -Method PUT -Uri "https://$VaultName.vault.azure.net/secrets/$tokName`?api-version=7.4" -Resource KeyVault -Auth $Auth -Body @{ value = $(if ($v) { $v } else { 'none' }); contentType = 'text/plain'; tags = @{ purpose = 'the licence request pull token (UPLINK)' } } }
+    $save = { Set-SitBlob -Account $Account -Container releases -Name $script:SitLicenceStateBlob -Content ($st | ConvertTo-Json -Depth 4) -ContentType 'application/json' -Auth $Auth | Out-Null }
+    $iso = { param($d) $d.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    $poll = { param($a, [int]$def) $NowUtc.AddSeconds($(if ($a.PSObject.Properties['pollAfterSeconds'] -and [int]$a.pollAfterSeconds -gt 0) { [int]$a.pollAfterSeconds } else { $def })) }
+    # the watcher's note of the uplink's supersededBy -> recorded in the state (non-secret); cleared once it IS the stored licence
+    $hint = Read-SitSupersededHint -Account $Account -Auth $Auth -NowUtc $NowUtc
+    if ($hint -and $hint -ne $curId -and $hint -ne "$($st['supersededBy'])") {
+        $st.supersededBy = $hint; $st.supersededSeenUtc = & $iso $NowUtc
+        if ($hint -ne "$($st['supersededNotedId'])") { $st.supersededNotedId = $hint; Write-SitLog "licence: Invardia says the licence $curId was re-issued as $hint - asked for when due (at most once a day)" OK }
+        & $save
+    }
+    if ("$($st['supersededBy'])" -and "$($st['supersededBy'])" -eq $curId) { $st.Remove('supersededBy'); $st.Remove('supersededSeenUtc'); & $save }
+    # review round 2: the recorded supersededBy is cleared after EVERY answer that is not a stored licence (Pending, Rejected,
+    # no newer licence, refused) - a forged note never keeps a reason alive; a genuine one is noted again by the next heartbeat
+    $clearHint = { $st.Remove('supersededBy'); $st.Remove('supersededSeenUtc') }
+    $hasTok = [bool](& $getTok)
+    $due = Get-SitLicenceRenewalDue -Licence $cur -State $st -NowUtc $NowUtc -HasPullToken $hasTok
+    $what = if ($due.Reason -eq 'superseded') { "the re-issued licence$(if ("$($st['supersededBy'])") { " $($st['supersededBy'])" })" } else { 'a renewed licence' }
+    if ($due.Action -eq 'wait' -and $due.Why -eq 'backoff' -and "$($st['renewRefusedKind'])" -eq 'validation' -and "$($st['renewRefusedBoVersion'])") {
+        # as the first knock (Invardia ruling 2026-12-05): a validation 422 is asked again at once when the back office changed
+        $bo = Get-SitBackOfficeVersion -BaseUrl $BaseUrl -Http $Http
+        if ($bo -and $bo -ne "$($st['renewRefusedBoVersion'])") {
+            Write-SitLog "licence: Invardia's back office is $bo now ($($st['renewRefusedBoVersion']) refused the renewal request as invalid) - asking again at once" OK
+            $st.Remove('renewRetryAfterUtc'); $due = Get-SitLicenceRenewalDue -Licence $cur -State $st -NowUtc $NowUtc -HasPullToken $hasTok
+        }
+    }
+    switch ($due.Action) {
+        'none' { return 'has-key' }
+        'wait' { return $(if ($due.Why -eq 'rejected') { 'rejected' } elseif ("$($st['renewStatus'])" -eq 'NoNewer') { 'no newer licence' } else { 'pending' }) }
+    }
+    if ($due.Action -eq 'knock') {
+        # the proof of possession (CR8 B2): the stored licence's id AND the SHA-256 of its file; its end (renewalFor's "ends later")
+        $body = [ordered]@{ product = 'scheduleit'; version = $Version; tenantId = $TenantId; installId = $InstallId.ToLowerInvariant(); edition = (ConvertTo-SitKnockEdition $cur.Sku)
+            currentLicenceId = $curId; currentValidTo = ([datetime]$cur.ValidTo).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture); currentLicenceSha256 = (Get-SitLicenceFileSha256 $lic) } | ConvertTo-Json -Compress
+        $r = & $Http 'POST' "$BaseUrl/api/licence-requests" @{} $body
+        if ($r.StatusCode -eq 202 -or $r.StatusCode -eq 200) {
+            $a = $r.Content | ConvertFrom-Json
+            if (-not "$($a.pullToken)") { Write-SitLog "licence: Invardia answered the renewal request without a pull token ($($a.status)) - asked again in 24 h" WARN; $st.renewKnockedUtc = & $iso $NowUtc; & $clearHint; & $save; return 'pending' }
+            & $setTok "$($a.pullToken)"
+            foreach ($k in 'renewRetryAfterUtc', 'renewRefusedKind', 'renewRefusedBoVersion', 'renewRefusedUtc', 'renewRejectedUtc') { $st.Remove($k) }
+            $st.renewRequestId = "$($a.requestId)"; $st.renewStatus = "$($a.status)"; $st.renewReason = $due.Reason; $st.renewKnockedUtc = & $iso $NowUtc
+            $st.renewNextPollUtc = & $iso (& $poll $a 1800)
+            if ("$($a.status)" -ne 'Approved') { & $clearHint }
+            & $save
+            & $Audit 'licence.request' "ScheduleIT Pro asked Invardia for $what (request $($a.requestId), $($a.status); its licence $curId named and proven)"
+            Write-SitLog "licence: asked Invardia for $what ($($due.Why); request $($a.requestId), $($a.status))" OK
+            if ("$($a.status)" -ne 'Approved') { return 'pending' }
+        } elseif ($r.StatusCode -eq 429) {
+            $st.renewRetryAfterUtc = & $iso $NowUtc.AddSeconds([math]::Max(60, [int]$r.RetryAfter)); & $save
+            Write-SitLog "licence: $(ConvertTo-SitUplinkError request 429 $r.Content) - the licence $curId stays" WARN; return 'pending'
+        } elseif ($r.StatusCode -eq 422) {
+            $ej = try { "$($r.Content)" | ConvertFrom-Json } catch { $null }
+            $kind = if ($ej -and $ej.PSObject.Properties['error'] -and "$($ej.error)" -eq 'invalid') { 'validation' } else { 'other' }
+            $st.renewRetryAfterUtc = & $iso $NowUtc.AddHours(1); $st.renewRefusedKind = $kind; $st.renewRefusedUtc = & $iso $NowUtc
+            $st.renewRefusedBoVersion = $(if ($kind -eq 'validation') { Get-SitBackOfficeVersion -BaseUrl $BaseUrl -Http $Http } else { '' }); & $save
+            $why = ConvertTo-SitUplinkError request 422 $r.Content
+            Write-SitLog "licence: $why - asked again in 1 h; the licence $curId stays" WARN
+            throw $why
+        } elseif ($r.StatusCode -eq 0 -or $r.StatusCode -ge 500) {
+            Write-SitLog "licence: $(ConvertTo-SitUplinkError request $r.StatusCode $r.Content) - the licence $curId stays" WARN; return 'pending'
+        } else { throw (ConvertTo-SitUplinkError request $r.StatusCode $r.Content) }
+    }
+    # the pull: the request's pull token (the vault only), never logged
+    $tok = & $getTok
+    if (-not $tok) { $st.Remove('renewStatus'); & $save; return 'pending' }
+    $r = & $Http 'POST' "$BaseUrl/api/licence-requests/pull" @{ 'X-Invardia-Pull-Token' = $tok } '{}'
+    $tok = $null
+    if ($r.StatusCode -eq 401) { & $setTok ''; $st.Remove('renewStatus'); & $save; Write-SitLog 'licence: the renewal request is no longer known at Invardia - asked again when due' WARN; return 'pending' }
+    if ($r.StatusCode -in 0, 429 -or $r.StatusCode -ge 500) { Write-SitLog "licence: $(ConvertTo-SitUplinkError pull $r.StatusCode $r.Content) - the licence $curId stays" WARN; return 'pending' }
+    if ($r.StatusCode -ne 200) { throw (ConvertTo-SitUplinkError pull $r.StatusCode $r.Content) }
+    $a = $r.Content | ConvertFrom-Json
+    switch ("$($a.status)") {
+        'Pending' { $st.renewStatus = 'Pending'; $st.renewNextPollUtc = & $iso (& $poll $a 1800); & $clearHint; & $save; Write-SitLog "licence: $what is pending at Invardia - the licence $curId stays in use" OK; return 'pending' }
+        'Rejected' {
+            & $setTok ''; $st.renewStatus = 'Rejected'; $st.renewRejectedUtc = & $iso $NowUtc; & $clearHint; & $save
+            Write-SitLog "licence: Invardia rejected the request for $what$(if ($a.PSObject.Properties['reason'] -and $a.reason) { ": $($a.reason)" }) - the licence $curId stays; asked again in 7 days" WARN
+            return 'rejected'
+        }
+        'Approved' { }
+        default { throw "Invardia's licence pull answered status '$($a.status)'" }
+    }
+    $b64 = if ($a.PSObject.Properties['licence'] -and $a.licence -and $a.licence.PSObject.Properties['contentBase64']) { "$($a.licence.contentBase64)".Trim() } else { '' }
+    if (-not $b64) { $st.renewStatus = 'Signing'; $st.renewNextPollUtc = & $iso (& $poll $a 300); & $save; Write-SitLog "licence: $what is approved and being signed - asked again at $($st.renewNextPollUtc)" OK; return 'pending' }
+    # every check BEFORE anything is stored; a refusal clears the token (the request is spent) and keeps the stored licence
+    $refuse = { param($why) & $setTok ''; $st.renewStatus = 'Refused'; $st.renewRefusedWhy = $why; $st.renewRefusedUtc = & $iso $NowUtc; & $clearHint; & $save; throw "$why - not stored; the licence $curId stays" }
+    $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+    if ($a.licence.PSObject.Properties['sha256'] -and "$($a.licence.sha256)" -match '^[0-9a-fA-F]{64}$') {
+        $h = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
+        if ($h -ne "$($a.licence.sha256)".ToUpperInvariant()) { & $refuse 'the delivered licence is not the bytes Invardia named (SHA-256)' }
+    }
+    # verified exactly like the first licence: Invardia's signature, ScheduleIT, the REAL tenant, the dates, a Pro / trial sku
+    $new = ConvertFrom-SitLicence -Text $text -TenantId $TenantId -NowUtc $NowUtc
+    if ("$($new.Status)" -notin 'Valid', 'Grace') { & $refuse "the delivered licence does not verify ($($new.Status): $($new.Reason))" }
+    if ("$($new.Sku)" -notmatch '^(?i)(pro|trial)(-.+)?$') { & $refuse "the delivered licence is a '$($new.Sku)' licence, not Pro" }
+    $newId = "$($new.LicenceId)".ToLowerInvariant()
+    $succ = "$($st['supersededBy'])".ToLowerInvariant()
+    $isSuccessor = [bool]($succ -and $newId -eq $succ)
+    $older = $cur.ValidTo -and $new.ValidTo -and ([datetime]$new.ValidTo) -lt ([datetime]$cur.ValidTo)
+    if ($newId -eq $curId -or ($older -and -not $isSuccessor)) {
+        & $setTok ''; $st.renewStatus = 'NoNewer'; & $clearHint; & $save
+        Write-SitLog "licence: Invardia delivered no newer licence ($newId, valid to $(([datetime]$new.ValidTo).ToString('yyyy-MM-dd'))) - the licence $curId stays" WARN
+        return 'no newer licence'
+    }
+    $null = Invoke-SitRest -Method PUT -Uri "https://$VaultName.vault.azure.net/secrets/invardia-licence?api-version=7.4" -Resource KeyVault -Auth $Auth `
+        -Body @{ value = $text; contentType = 'text/plain'; tags = @{ purpose = 'Invardia licence file (sitlicense), sent with every manifest pull'; state = 'approved' } }
+    if ((Read-SitLicenceText -VaultName $VaultName -Auth $Auth) -cne $text) { throw "the $(if ($isSuccessor) { 're-issued' } else { 'renewed' }) licence did not read back from the install's vault - asked again on the next run" }
+    & $setTok ''
+    $kind = if ($isSuccessor -or $due.Reason -eq 'superseded') { 'superseded' } else { 'renewed' }
+    foreach ($k in 'supersededBy', 'supersededSeenUtc', 'renewStatus', 'renewNextPollUtc', 'renewRefusedWhy', 'renewRefusedUtc', 'renewKnockHint') { $st.Remove($k) }
+    $st.renewedUtc = & $iso $NowUtc; $st.renewedFrom = $curId; $st.renewedTo = $newId; & $save
+    & $Audit 'licence.install' "the signed licence $newId is stored ($($new.Sku), valid to $(([datetime]$new.ValidTo).ToString('yyyy-MM-dd'))); it replaces $curId ($kind)"
+    Write-SitLog "licence: $kind $curId -> $newId ($($new.Sku), valid to $(([datetime]$new.ValidTo).ToString('yyyy-MM-dd'))) - stored; the edition is published again" OK
+    "$kind $curId->$newId"
 }

@@ -22,11 +22,11 @@ public static class Edition {
         ["jobs"] = "all", ["run-control"] = "all", ["retries-chains"] = "all", ["today-history"] = "all", ["health"] = "all",
         ["maintenance-once"] = "all", ["alerts-basic"] = "all", ["servers"] = "all", ["runas-gmsa"] = "all", ["roles-audit"] = "all",
         ["security"] = "all",
-        ["packages"] = "pro", ["cloud-jobs"] = "pro", ["remote-trigger"] = "pro", ["advanced-scheduling"] = "pro",
+        ["packages"] = "pro", ["cloud-jobs"] = "pro", ["advanced-scheduling"] = "pro",
         ["advanced-alerting"] = "pro", ["run-options"] = "pro",
     };
     static readonly Dictionary<string, string> Names = new() {
-        ["packages"] = "script packages", ["cloud-jobs"] = "Azure jobs", ["remote-trigger"] = "the remote trigger",
+        ["packages"] = "script packages", ["cloud-jobs"] = "Azure jobs",
         ["advanced-scheduling"] = "advanced scheduling", ["advanced-alerting"] = "advanced alerting", ["run-options"] = "run with options",
     };
 
@@ -75,19 +75,17 @@ public static class Edition {
         return $"{UpgradeText}: {n}{(what != "" ? $" ({what})" : "")}. This install runs ScheduleIT Community - a ScheduleIT Pro licence adds it. Nothing that already runs is changed.";
     }
 
-    /// A run a person or an application starts: run now of any job is in every edition; run with options, a dry run, a
-    /// test run and the remote trigger need Pro.
-    public static string? RunRefusal(State s, string action, bool hasParams, bool remote) {
-        var f = RunFeatures(action, hasParams, remote);
+    /// A run a person starts: run now of any job is in every edition; run with options, a dry run and a test run need Pro.
+    public static string? RunRefusal(State s, string action, bool hasParams) {
+        var f = RunFeatures(action, hasParams);
         return f.Count > 0 && Gates(s) ? UpgradeMessage(f) : null;
     }
     /// The Pro features a run would use - pure, so the caller reads the edition only when this is not empty (review 1.2.17
     /// M1: never for stop or a plain run now).
-    public static List<string> RunFeatures(string action, bool hasParams, bool remote) {
+    public static List<string> RunFeatures(string action, bool hasParams) {
         var f = new List<string>();
         if (action == "dryrun" || hasParams) f.Add("run-options");
         if (action == "test-run") f.Add("packages");
-        if (remote) f.Add("remote-trigger");
         return f;
     }
 
@@ -107,8 +105,7 @@ public static class Edition {
         if (job is not JsonObject j) return f;
         if (S(j, "runner") == "cloud") f.Add("cloud-jobs");
         if (j["tasks"] is JsonArray ts && ts.Any(t => S(t, "type") == "package")) f.Add("packages");
-        // the trigger list is not counted: the trigger is off (1.2.23) and a clone never copies a job's trigger list (ScheduleIT.psm1
-        // clone), so a clone's refusal never names - or sells - the remote trigger (1.2.23 review LOW)
+        // a trigger list saved before 1.2.31 is not counted: the remote trigger is gone (1.2.31) and a clone never copies it
         var p = j["policy"] as JsonObject;
         if (p is not null) {
             if (!Empty(p["after"]) || !string.IsNullOrEmpty(S(p["sla"], "finishBy")) || !string.IsNullOrEmpty(S(p["calendar"], "name"))) f.Add("advanced-scheduling");
@@ -134,10 +131,6 @@ public static class Edition {
             case "cloud-add": f.Add("cloud-jobs"); break;
             case "add": case "task-add": if (S(edit, "type") == "package") f.Add("packages"); break;
             case "clone": f.AddRange(JobFeatures(cur)); break;
-            case "set-triggers": {
-                var have = (cur?["triggers"] as JsonArray ?? []).Select(t => (S(t, "principalId") ?? "").ToLowerInvariant()).ToHashSet();
-                if ((edit["triggers"] as JsonArray ?? []).Any(t => !have.Contains((S(t, "principalId") ?? "").ToLowerInvariant()))) f.Add("remote-trigger");
-                break; }
             case "set-policy": {
                 var np = edit["policy"] as JsonObject; var cp = cur?["policy"] as JsonObject;
                 if (np is null) break;

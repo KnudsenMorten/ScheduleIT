@@ -1,5 +1,5 @@
 # ScheduleIT.ps1 - ScheduleIT admin cmdlets
-# Version: 1.1.2 (2026-12-06)
+# Version: 1.1.3 (2026-12-07)
 # Latest:  https://invardia.com/support/sit/ScheduleIT.ps1
 #Requires -Version 7.5
 <#
@@ -213,85 +213,6 @@ function Start-SitJob { param([Parameter(Mandatory, ValueFromPipelineByPropertyN
 function Stop-SitJob { param([Parameter(Mandatory, ValueFromPipelineByPropertyName)][string[]]$Id) process { Send-SitCommand stop $Id } }
 function Get-SitRun { param([string]$Id, [int]$Days = 1, [string]$Status) Invoke-SitApi "/api/runs?days=$Days$(if ($Id) { "&job=$Id" })$(if ($Status) { "&status=$Status" })" | Sort-Object StartUtc -Descending | Select-Object JobId, Status, ExitCode, StartUtc, DurationSec, Trigger, TriggeredBy, Message, PartitionKey, RowKey }
 function Get-SitRunLog { param([Parameter(Mandatory, ValueFromPipelineByPropertyName)][string]$PartitionKey, [Parameter(Mandatory, ValueFromPipelineByPropertyName)][string]$RowKey) process { (Invoke-SitApi "/api/log?pk=$PartitionKey&rk=$([uri]::EscapeDataString($RowKey))").text } }
-# ---- remote trigger (unattended): the CALLER's own identity, never a person, never a secret ----------------------
-function Get-SitAppToken {
-    param([string]$Resource, [switch]$ManagedIdentity, [string]$ClientId, [string]$CertificateThumbprint, [string]$TenantId = $script:Sit.TenantId)
-    if ($ManagedIdentity) {
-        if ($env:IDENTITY_ENDPOINT -and $env:IDENTITY_HEADER) {   # Container Apps / App Service / Functions
-            return (Invoke-RestMethod -Uri "$($env:IDENTITY_ENDPOINT)?api-version=2019-08-01&resource=$([uri]::EscapeDataString($Resource))$(if ($ClientId) { "&client_id=$ClientId" })" -Headers @{ 'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER }).access_token
-        }
-        if ($env:IDENTITY_ENDPOINT -or (Get-Service himds -ErrorAction SilentlyContinue)) {   # Azure Arc
-            $ep = if ($env:IDENTITY_ENDPOINT) { $env:IDENTITY_ENDPOINT } else { 'http://localhost:40342/metadata/identity/oauth2/token' }
-            $u = "$($ep)?api-version=2020-06-01&resource=$([uri]::EscapeDataString($Resource))"
-            $f = Invoke-WebRequest -Uri $u -Headers @{ Metadata = 'true' } -SkipHttpErrorCheck
-            if ("$($f.Headers['WWW-Authenticate'])" -match 'realm=(.+)$') { return (Invoke-RestMethod -Uri $u -Headers @{ Metadata = 'true'; Authorization = "Basic $(Get-Content $Matches[1].Trim() -Raw)" }).access_token }
-        }
-        return (Invoke-RestMethod -Uri "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=$([uri]::EscapeDataString($Resource))$(if ($ClientId) { "&client_id=$ClientId" })" -Headers @{ Metadata = 'true' }).access_token
-    }
-    if (-not ($ClientId -and $CertificateThumbprint)) { throw 'use -ManagedIdentity, or -ClientId + -CertificateThumbprint (an app registration with a certificate - never a secret)' }
-    $cert = @(Get-ChildItem Cert:\CurrentUser\My, Cert:\LocalMachine\My -ErrorAction SilentlyContinue | Where-Object Thumbprint -eq $CertificateThumbprint.ToUpperInvariant())[0]
-    if (-not $cert) { throw "certificate $CertificateThumbprint not found in CurrentUser\My or LocalMachine\My" }
-    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    $h = ConvertTo-SitB64Url ([Text.Encoding]::UTF8.GetBytes((@{ alg = 'RS256'; typ = 'JWT'; x5t = (ConvertTo-SitB64Url $cert.GetCertHash()) } | ConvertTo-Json -Compress)))
-    $c = ConvertTo-SitB64Url ([Text.Encoding]::UTF8.GetBytes((@{ aud = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token"; iss = $ClientId; sub = $ClientId; jti = [guid]::NewGuid().ToString(); nbf = $now - 60; exp = $now + 600 } | ConvertTo-Json -Compress)))
-    $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-    $sig = ConvertTo-SitB64Url $rsa.SignData([Text.Encoding]::UTF8.GetBytes("$h.$c"), [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
-    (Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token" -ContentType 'application/x-www-form-urlencoded' -Body @{
-        client_id = $ClientId; grant_type = 'client_credentials'; scope = "$Resource/.default"; client_assertion_type = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'; client_assertion = "$h.$c.$sig" }).access_token
-}
-
-function Invoke-SitJobTrigger {
-    <#
-    .SYNOPSIS
-      Start a ScheduleIT job from another system, unattended and securely.
-    .DESCRIPTION
-      Signs in as THIS caller's own identity - a managed identity (-ManagedIdentity: Azure VM, Arc, Container Apps,
-      Functions...) or an app registration with a CERTIFICATE (-ClientId -CertificateThumbprint). Never a password or secret.
-      ScheduleIT accepts it only when that identity (1) holds the 'ScheduleIT.Trigger' app role on the ScheduleIT app
-      registration and (2) is on THIS job's allow-list (portal: job > Rules > Remote trigger, read-only while off). It can only start the
-      existing job with its approved script; 1 trigger per job per minute; recorded as 'remote:<name>'.
-      OFF since 1.2.23 (owner 2026-12-05): the remote trigger is off at every installation and answers 404 - this command
-      then says so. A replacement based on a queue is being designed.
-    .EXAMPLE
-      Invoke-SitJobTrigger -Portal https://<portal> -JobId nightly-export -ManagedIdentity -Wait
-      Invoke-SitJobTrigger -Portal https://<portal> -JobId nightly-export -ClientId <app id> -CertificateThumbprint <thumbprint> -Reason 'after deploy'
-    #>
-    [CmdletBinding(DefaultParameterSetName = 'MI')]
-    param(
-        [Parameter(Mandatory)][string]$JobId, [string]$Reason = '',
-        [Parameter(ParameterSetName = 'MI', Mandatory)][switch]$ManagedIdentity, [Parameter(ParameterSetName = 'MI')][string]$ManagedIdentityClientId,
-        [Parameter(ParameterSetName = 'Cert', Mandatory)][string]$ClientId, [Parameter(ParameterSetName = 'Cert', Mandatory)][string]$CertificateThumbprint,
-        [switch]$Wait, [int]$TimeoutMinutes = 120, [string]$Portal = $script:Sit.Portal
-    )
-    if (-not $Portal) { throw 'give -Portal https://<your ScheduleIT portal>' }
-    $ids = Resolve-SitPortal $Portal.TrimEnd('/'); $script:Sit.TenantId = $ids.TenantId
-    $resource = "api://$($ids.ClientId)"
-    $tok = if ($ManagedIdentity) { Get-SitAppToken -Resource $resource -ManagedIdentity -ClientId $ManagedIdentityClientId } else { Get-SitAppToken -Resource $resource -ClientId $ClientId -CertificateThumbprint $CertificateThumbprint }
-    $h = @{ Authorization = "Bearer $tok"; 'X-Requested-With' = 'XMLHttpRequest' }
-    $r = $null
-    for ($i = 1; $i -le 6; $i++) {
-        $r = Invoke-WebRequest -Method Post -Uri "$($Portal.TrimEnd('/'))/api/trigger" -Headers $h -ContentType 'application/json' -Body (@{ jobId = $JobId; reason = $Reason } | ConvertTo-Json) -SkipHttpErrorCheck
-        if ([int]$r.StatusCode -notin 502, 503, 504) { break }; Start-Sleep 5   # the portal scales to zero
-    }
-    $d = try { $r.Content | ConvertFrom-Json } catch { $null }
-    if ([int]$r.StatusCode -eq 404) { throw 'the remote trigger is off at this installation (owner decision 2026-12-05; a queue-based replacement is being designed) - the job was not started' }
-    if ([int]$r.StatusCode -ne 202) { throw "ScheduleIT refused the trigger (HTTP $([int]$r.StatusCode)): $($d.error)" }
-    Write-Host "queued $JobId as $($d.triggeredBy)" -ForegroundColor Green
-    if (-not $Wait) { return $d }
-    $hostName, $rk = $d.queued -split '\|', 2
-    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep 10
-        $s = Invoke-RestMethod -Uri "$($Portal.TrimEnd('/'))/api/trigger/$hostName/$rk" -Headers $h
-        if ($s.command -eq 'Rejected') { throw "the ScheduleIT agent rejected it: $($s.result)" }
-        if ($s.run -and $s.run.status -ne 'Running') {
-            Write-Host "$JobId -> $($s.run.status) (exit $($s.run.exitCode), $($s.run.durationSec) s)" -ForegroundColor $(if ($s.run.status -eq 'Succeeded') { 'Green' } else { 'Red' })
-            return $s.run
-        }
-    }
-    throw "$JobId did not finish within $TimeoutMinutes minutes"
-}
-
 # ---- rules, maintenance --------------------------------------------------------------------------------------------
 function Set-SitJobPolicy {
     <# Set one part of a job's rules: -Retry @{count=2;delayMinutes=5} | -Chain @{onSuccess=@('x')} | -Calendar @{holidays='dk'}
@@ -303,7 +224,6 @@ function Set-SitJobPolicy {
     foreach ($k in $Clear) { $p[$k] = $null }
     Send-SitCommand edit $Id @{ op = 'set-policy'; policy = $p }
 }
-function Set-SitJobTrigger { param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Allow) Send-SitCommand edit @($Id) @{ op = 'set-triggers'; triggers = $Allow } }
 function Add-SitMaintenance {
     <# e.g. Add-SitMaintenance -Scope group -Name BACKUP -From '2026-11-22 20:00' -To '2026-11-22 23:00' -Reason 'patching'  (times = this PC's local time) #>
     param([ValidateSet('all', 'group', 'host')][string]$Scope = 'all', [string]$Name = '', [Parameter(Mandatory)][datetime]$From, [Parameter(Mandatory)][datetime]$To, [string]$Reason = '')

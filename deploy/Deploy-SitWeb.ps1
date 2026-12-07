@@ -165,6 +165,14 @@ if (-not $regOwner) {
     else { Write-SitLog "the app registration ScheduleIT ($appId) is as this release wants it - owned by id-sit-updater, not changed by the Support app" OK }
 }
 if ($regOwner) {
+# 1.2.31 (SEC-DEVIATION-1 b): the remote trigger is gone, so its app role ScheduleIT.Trigger leaves the registration.
+# Entra refuses removing an ENABLED role: a registration that still has it enabled gets it disabled first, then the PATCH
+# below leaves it out (Get-SitTriggerRoleRemoval; every other app role is kept)
+$roleCut = Get-SitTriggerRoleRemoval -AppRoles @((Invoke-SitGraphNewObjectCall -What 'the portal''s app roles' -Call { Invoke-SitGraph -Path "applications/$($app.id)?`$select=appRoles" -Auth $auth }).appRoles)
+if ($null -ne $roleCut.Disable) {
+    $null = Invoke-SitGraphNewObjectCall -What 'the retired app role ScheduleIT.Trigger' -Call { Invoke-SitGraph -Method PATCH -Path "applications/$($app.id)" -Auth $auth -Body @{ appRoles = @($roleCut.Disable) } }
+    Write-SitLog 'the retired app role ScheduleIT.Trigger disabled (removed next)' OK
+}
 # every Graph write below names an object this run may have created moments ago (the app, its service principal): through
 # Invoke-SitGraphNewObjectCall - a 404 / NoBackingApplicationObject is Entra replication, tried again 5 s apart for about a
 # minute (customer installs 2026-12-05: the app PATCH answered 404 after the GET wait had passed); any other error at once
@@ -173,10 +181,8 @@ $null = Invoke-SitGraphNewObjectCall -What 'the portal''s app registration' -Cal
     web = @{ redirectUris = @("$url/.auth/login/aad/callback"); logoutUrl = "$url/.auth/logout"; implicitGrantSettings = @{ enableIdTokenIssuance = $true; enableAccessTokenIssuance = $false } }
     # public client for the admin script's browser sign-in (auth code + PKCE on http://localhost)
     publicClient = @{ redirectUris = @('http://localhost') }; isFallbackPublicClient = $false
-    # the remote trigger: ONE app role for applications only ("may trigger jobs it is allowed on"); a caller must be
-    # ASSIGNED this role (assignment required) and be on the job's own allow-list. Fixed id = the same everywhere.
-    appRoles = @(@{ id = 'b8d1c0a4-5f3e-4c2a-9d7b-1e6f0a2c3b4d'; allowedMemberTypes = @('Application'); value = 'ScheduleIT.Trigger'; isEnabled = $true
-        displayName = 'Trigger ScheduleIT jobs'; description = 'Lets an application start ScheduleIT jobs whose allow-list names it (Invoke-SitJobTrigger).' })
+    # no app role: the remote trigger and its role ScheduleIT.Trigger are gone (1.2.31); any other role is kept
+    appRoles = @($roleCut.Final)
     # idtyp in access tokens: the API tells an app-only token from a user token with certainty
     optionalClaims = @{ accessToken = @(@{ name = 'idtyp'; essential = $false; additionalProperties = @() }) }
 } }
@@ -248,11 +254,11 @@ $releaseEnv = $installEnv + @(@{ name = 'SIT_VERSION'; value = $rv.Version }, @{
 # one, read from Microsoft's registry NOW (anonymous REST), from the Dockerfiles of the released commit. The portal never
 # calls out; between deploys Invardia's image-patch notice detects a newer image. A failed read is shown as "not
 # checked", never a failed deploy.
-# the vendor's tree only (a release package ships no tools/): without it the card says "not checked"
-if (Test-Path -LiteralPath (Join-Path $repo 'tools\Get-SitBaseImages.ps1')) { . (Join-Path $repo 'tools\Get-SitBaseImages.ps1') }
+# the functions ship in ScheduleIT.Common (ScheduleIT.BaseImages.ps1, imported above) - also in a release package, which has
+# no tools/ (1.2.31 (g): the installer said "base images not checked: Get-SitBaseImages is not recognized")
 $baseImages = try {
     $dockerfiles = @{}
-    foreach ($p in $script:SitBaseImageParts) { $t = Get-SitTreeText -Repo $repo -Commit $webCommit -Path $p.file; if ($null -ne $t) { $dockerfiles[$p.file] = $t } }
+    foreach ($p in (Get-SitBaseImageParts)) { $t = Get-SitTreeText -Repo $repo -Commit $webCommit -Path $p.file; if ($null -ne $t) { $dockerfiles[$p.file] = $t } }
     $bi = Get-SitBaseImages -Dockerfiles $dockerfiles
     foreach ($r in $bi.parts) { Write-SitLog "base image $($r.label): $($r.image) $($r.state)$(if ($r.error) { " ($($r.error))" })" $(if ($r.state -eq 'current') { 'OK' } else { 'WARN' }) }
     ConvertTo-SitBaseImagesSetting -State $bi
@@ -310,6 +316,17 @@ $body = @{
 Retry409 { Invoke-SitRest -Method PUT -Uri "$arm$appPath`?api-version=2025-01-01" -Body $body -Auth $auth } | Out-Null
 for ($i = 0; $i -lt 60; $i++) { $s = (Invoke-SitRest -Uri "$arm$appPath`?api-version=2025-01-01" -Auth $auth).properties.provisioningState; if ($s -eq 'Succeeded') { break }; if ($s -eq 'Failed') { throw 'ca-sit-web provisioning failed' }; Start-Sleep 5 }
 Write-SitLog "ca-sit-web running image $Tag" OK
+# the image record (1.2.31 review M1): the image the app READS BACK, with the base it was built on - the FROM pin of this run's
+# build context (web/Dockerfile); -SkipBuild = an image built earlier, its base not known here (the heartbeat leaves it out)
+try {
+    $webRb = "$((Invoke-SitRest -Uri "$arm$appPath`?api-version=2025-01-01" -Auth $auth).properties.template.containers[0].image)"
+    if ($webRb -ne $image) { Write-SitLog "image record: ca-sit-web reads back '$webRb', not $image - not recorded" WARN }
+    else {
+        $webBase = if ($SkipBuild) { '' } else { Get-SitDockerfileBase (Get-Content -LiteralPath (Join-Path $repo 'web\Dockerfile') -Raw) }
+        $null = Update-SitImageRecordBlob -Account $base.storageAccount -Auth $auth -Records @(New-SitImageRecord -Repo 'sit-web' -Tag $Tag -Base $webBase -Components @('ca-sit-web') -By 'Deploy-SitWeb')
+        Write-SitLog "image record: ca-sit-web runs sit-web:$Tag on $(if ($webBase) { $webBase } else { 'a base not known to this deploy (-SkipBuild)' })" OK
+    }
+} catch { Write-SitLog "image record NOT written ($(("$($_.Exception.Message)" -split "`n")[0])) - the heartbeat may report an earlier image for ca-sit-web; re-run the deploy" ERROR }
 
 # ---- 3b. the updater's ONE right on this app (framework WEBAPP-ALWAYSON-APPLY-1 §12.4e; owner 2026-12-04, decision
 # 371a80f9): exactly the rights file's '<ca>/ca-sit-web' rights of role 'updater' (Container Apps Contributor), so the
@@ -407,7 +424,7 @@ foreach ($o in $old) {
 $hc.Dispose()
 Write-SitLog "after the swap: Single, 1 active revision $($active[0].name) at 100 %; $($old.Count) older revision hostname(s) do not answer" OK
 
-$out = $inst.WebFile   # the install's own portal facts (Grant-SitTrigger reads them)
+$out = $inst.WebFile   # the install's own portal facts
 @{ url = $url; appId = $appId; appObjectId = $app.id; servicePrincipalId = $sp.id; image = $image; webAppAlwaysOn = [bool]$wao.Value; minReplicas = $minReplicas
    appOwnerUpdater = $(if ($webOwner) { [bool]$webOwner.UpdaterOwner }); supportAppOwnerRemoved = $(if ($webOwner) { $webOwner.SupportRemoved }); supportSpOwnerRemoved = $(if ($webOwner -and $webOwner.PSObject.Properties['SpSupportRemoved']) { $webOwner.SpSupportRemoved }); ownerAction = $(if ($webOwner) { $webOwner.Action }) } | ConvertTo-Json | Set-Content $out -Encoding utf8
 Write-SitLog "PORTAL: $url" OK

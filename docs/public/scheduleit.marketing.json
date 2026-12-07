@@ -90,7 +90,7 @@
   "editionFeatures": {
     "community": {
       "items": [
-        "Free: a complete scheduler on up to 2 of your own Windows servers, installed in your own Azure",
+        "Free: a complete scheduler on up to 2 of your own Windows servers - coming soon",
         "Jobs in PowerShell 7, Windows PowerShell 5.1, Python, batch and programs",
         "Daily, weekly, interval and monthly schedules; groups; retries and chains",
         "The Today board, live logs and the run history with trends",
@@ -193,8 +193,8 @@
     }
   },
   "comingNext": [
-    "The Community scripts published on GitHub",
+    "The free Community edition, installed from GitHub",
     "A 60-day Pro trial in your own Azure"
   ],
-  "featureNote": "Security is never the upsell: script approval before a script runs, no stored passwords, package isolation, roles and audit, automatic security updates with the Security page, and signed releases are in both editions. The free Community edition is a complete scheduler on up to 2 of your own Windows servers, installed in your own Azure subscription with the same installer as Pro - no license needed. Pro adds script packages, jobs in Azure, advanced scheduling, run with options and advanced alerting. Pro includes 5 servers; extra servers come in packs of 10. Only the Windows servers that run jobs count - jobs in Azure are not counted."
+  "featureNote": "Security is never the upsell: script approval before a script runs, no stored passwords, package isolation, roles and audit, automatic security updates with the Security page, and signed releases are in both editions. The free Community edition is a complete scheduler on up to 2 of your own Windows servers - it is coming soon and cannot be installed yet. Pro adds script packages, jobs in Azure, advanced scheduling, run with options and advanced alerting. Pro includes 5 servers; extra servers come in packs of 10. Only the Windows servers that run jobs count - jobs in Azure are not counted."
 }

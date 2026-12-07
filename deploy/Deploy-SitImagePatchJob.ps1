@@ -49,7 +49,8 @@ if (-not $id.clientId) { throw "id-sit-imagepatch is not in $($inst.FactsLabel) 
 $role = $rights.roles | Where-Object role -eq 'image-patch'
 if (-not $role) { throw "the rights file has no role image-patch for install '$($inst.Name)'" }
 # the jobs + the app it may PATCH = exactly its granted scopes (the rights file, as this install uses it, is the source)
-$jobs = @($role.rights.azure | Where-Object { $_ -match '^Container Apps Jobs Contributor@<caj>/(caj-sit-[a-z0-9-]+)$' } | ForEach-Object { $Matches[1] })
+# (never caj-sit-imagepatch itself: its right on its own job is the self-update's, 1.2.31 - granted below, never patched)
+$jobs = @($role.rights.azure | Where-Object { $_ -match '^Container Apps Jobs Contributor@<caj>/(caj-sit-[a-z0-9-]+)$' } | ForEach-Object { $Matches[1] } | Where-Object { $_ -ne 'caj-sit-imagepatch' })
 $apps = @($role.rights.azure | Where-Object { $_ -match '^Container Apps Contributor@<ca>/(ca-sit-[a-z0-9-]+)$' } | ForEach-Object { $Matches[1] })
 if (-not $jobs -or $apps.Count -ne 1) { throw "the rights file grants imagepatch $($jobs.Count) job(s) and $($apps.Count) app(s) - expected the caj-sit-* jobs and ca-sit-web" }
 if ($customer -and @($jobs | Where-Object { $_ -in $script:SitPatchExcludedJobs }).Count) { throw "the image patch would hold a right on $(@($jobs | Where-Object { $_ -in $script:SitPatchExcludedJobs }) -join ', ') - refused (Invardia ruling 2026-12-05)" }
@@ -70,12 +71,14 @@ if (-not $SkipBuild) {
         # a verified release package: its files ARE the release's commit (the installer checked the signature and SHA-256)
         Copy-Item (Join-Path $repo 'deploy\image-patch\Dockerfile'), (Join-Path $repo 'deploy\image-patch\Invoke-SitImagePatch.ps1') $ctx
         Copy-Item (Join-Path $repo 'src\ScheduleIT.Common') "$ctx\ScheduleIT.Common" -Recurse
+        Copy-Item (Join-Path $repo 'VERSION') "$ctx\VERSION"   # the code version the job runs (1.2.31 review L1)
     } else {
         # from the COMMITTED tree, never the working copy
-        $zip = "$ctx.zip"; & git -C $repo archive --format=zip -o $zip HEAD deploy/image-patch src/ScheduleIT.Common; if ($LASTEXITCODE) { throw 'git archive failed' }
+        $zip = "$ctx.zip"; & git -C $repo archive --format=zip -o $zip HEAD deploy/image-patch src/ScheduleIT.Common VERSION; if ($LASTEXITCODE) { throw 'git archive failed' }
         Expand-Archive -LiteralPath $zip -DestinationPath "$ctx\tree" -Force; Remove-Item $zip
         Copy-Item "$ctx\tree\deploy\image-patch\Dockerfile", "$ctx\tree\deploy\image-patch\Invoke-SitImagePatch.ps1" $ctx
         Copy-Item "$ctx\tree\src\ScheduleIT.Common" "$ctx\ScheduleIT.Common" -Recurse
+        Copy-Item "$ctx\tree\VERSION" "$ctx\VERSION"   # the code version the job runs (1.2.31 review L1)
         Remove-Item "$ctx\tree" -Recurse -Force
     }
     & tar.exe -czf $tgz -C $ctx . ; if ($LASTEXITCODE) { throw 'tar failed' }
@@ -165,6 +168,13 @@ for ($i = 0; $i -lt 30; $i++) { $b = Invoke-SitRest -Uri $uri -Auth $auth; if ("
 $c = $b.properties.configuration
 Write-SitLog "caj-sit-imagepatch read back: $($b.properties.provisioningState), environment $($b.properties.environmentId.Split('/')[-1]), $($c.triggerType), timeout $($c.replicaTimeout) s, image $($b.properties.template.containers[0].image), identity id-sit-imagepatch, mode $(if ($customer) { 'customer' } else { 'internal' }), patches $($jobs -join ', ') + $($apps[0])" $(if ("$($b.properties.provisioningState)" -eq 'Succeeded') { 'OK' } else { 'ERROR' })
 if ("$($b.properties.provisioningState)" -ne 'Succeeded' -or "$($b.properties.template.containers[0].image)" -ne $image -or "$($b.properties.environmentId)" -ne $EnvironmentId -or "$($c.replicaTimeout)" -ne '604800' -or "$($c.replicaRetryLimit)" -ne '0' -or ($profiled -and "$($b.properties.workloadProfileName)" -ne 'Consumption')) { throw 'caj-sit-imagepatch did not read back - the registry is not cleaned' }
+# the image record (1.2.31 review M1): what the job runs now, read back above, and the base it was built on - this run's build
+# context's FROM pin; -SkipBuild = an image built earlier, its base not known here (the heartbeat then leaves the job out)
+try {
+    $ipBase = if ($SkipBuild) { '' } else { Get-SitDockerfileBase (Get-Content -LiteralPath (Join-Path $repo 'deploy\image-patch\Dockerfile') -Raw) }
+    $null = Update-SitImageRecordBlob -Account $base.storageAccount -Auth $auth -Records @(New-SitImageRecord -Repo 'sit-imagepatch' -Tag $Tag -Base $ipBase -Components @('caj-sit-imagepatch') -By 'Deploy-SitImagePatchJob')
+    Write-SitLog "image record: caj-sit-imagepatch runs sit-imagepatch:$Tag on $(if ($ipBase) { $ipBase } else { 'a base not known to this deploy (-SkipBuild)' })" OK
+} catch { Write-SitLog "image record NOT written ($(("$($_.Exception.Message)" -split "`n")[0])) - the heartbeat may report an earlier image for caj-sit-imagepatch; re-run the deploy" ERROR }
 if (-not $Manual) {
     $sc = $c.eventTriggerConfig.scale; $rule = @($sc.rules)[0]
     $et = $c.eventTriggerConfig
@@ -198,6 +208,11 @@ $ipP = "$($id.principalId)"
 if ($ipP -notmatch '^[0-9a-fA-F-]{36}$') { throw "id-sit-imagepatch has no principal id in $($inst.FactsLabel) - run deploy\Deploy-ScheduleITBase.ps1 first" }
 $want = @(foreach ($j in $jobs) { foreach ($rn in @(Get-SitJobScopedRights -Rights $rights -Role 'image-patch' -Job $j)) { [pscustomobject]@{ Scope = "$rgId/providers/Microsoft.App/jobs/$j"; Role = $rn; What = $j } } }) +
     @(foreach ($a in $apps) { foreach ($rn in @(Get-SitAppScopedRights -Rights $rights -Role 'image-patch' -App $a)) { [pscustomobject]@{ Scope = "$rgId/providers/Microsoft.App/containerApps/$a"; Role = $rn; What = $a } } })
+# 1.2.31 (f), owner decision a5491fd1 (2026-12-07): the ONE right on ITS OWN job - the self-update from a signed release (GET +
+# PUT of its own definition, only the image changed). A customer install; granted now the job exists, read back below.
+$selfRights = @(Get-SitJobScopedRights -Rights $rights -Role 'image-patch' -Job 'caj-sit-imagepatch')
+if ($customer -and ($selfRights -join ',') -ne 'Container Apps Jobs Contributor') { throw "the rights file gives id-sit-imagepatch '$($selfRights -join ', ')' on caj-sit-imagepatch - expected exactly Container Apps Jobs Contributor (owner decision a5491fd1)" }
+$want += @(foreach ($rn in $selfRights) { [pscustomobject]@{ Scope = "$rgId/providers/Microsoft.App/jobs/caj-sit-imagepatch"; Role = $rn; What = 'caj-sit-imagepatch (its own job: the self-update, owner decision a5491fd1)' } })
 foreach ($w in $want) {
     if ($w.Role -notin $script:SitPatchRolesAllowed) { throw "role image-patch names '$($w.Role)' on $($w.What) - only the ruled built-in roles are granted (Invardia ruling 2026-12-05)" }
     $exists = try { Invoke-SitRest -Uri "$arm$($w.Scope)?api-version=2025-01-01" -Auth $auth } catch { $null }

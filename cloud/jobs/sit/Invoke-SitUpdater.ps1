@@ -132,6 +132,7 @@ foreach ($h in $todo) {
 # the watcher. A licence or tenant that cannot be read keeps the published edition (never a downgrade by accident). The
 # licence text never reaches a log.
 $kv = if ($env:SIT_KEYVAULT) { $env:SIT_KEYVAULT } elseif ("$acct" -match '^stsit([0-9a-f]{6})$') { "kv-sit-$($Matches[1])" }
+$ed = $null
 if ($kv) {
     try {
         $ed = Publish-SitEdition -Account $acct -VaultName $kv -Auth $auth
@@ -313,14 +314,26 @@ if ($kv) {
     } catch { Write-SitLog "environment name: $(Hide-SitInstallKey ($_.Exception.Message -split "`n")[0]) - the last good value stays" WARN }
     finally { $ek = $null }
     # a Pro CUSTOMER install (SIT_CHANNEL pro, SIT-CUSTOMER-INSTALL-1): knock for its licence, pull it once approved, claim
-    # its install key into its own vault (the UPLINK every Pro product runs). A real key already there = nothing to do.
+    # its install key into its own vault (the UPLINK every Pro product runs). A real key already there = never claimed again;
+    # 1.2.31 (p): the licence is still renewed / re-issued when due (Invoke-SitLicenceRenewal: 'renewed' / 'superseded <old>-><new>'
+    # re-publishes the edition below)
     if ("$env:SIT_CHANNEL" -eq 'pro') {
+        $kr = ''
         try {
             $tidK = Get-SitTokenTenant (Get-SitAccessToken -Resource Storage -Auth $auth)
             if ("$env:SIT_INSTALL_ID" -notmatch '^[0-9a-fA-F-]{36}$' -or -not $tidK) { throw 'no install id (SIT_INSTALL_ID) or tenant - run deploy/Deploy-SitCloudJobs.ps1' }
             $kr = Invoke-SitLicenceKnock -Account $acct -VaultName $kv -TenantId $tidK -InstallId $env:SIT_INSTALL_ID -Version "$env:SIT_PRODUCT_VERSION" -Auth $auth -Audit ${function:Audit}
             if ($kr -ne 'has-key') { Write-SitLog "licence / install key: $kr" }
-        } catch { $failed++; Write-SitLog "licence / install key: $(Hide-SitInstallKey ($_.Exception.Message -split "`n")[0])" ERROR }
+        } catch { $failed++; if (-not $kr) { $kr = 'failed' }; Write-SitLog "licence / install key: $(Hide-SitInstallKey ($_.Exception.Message -split "`n")[0])" ERROR }
+        # 1.2.31 (h): the edition was published FIRST (above); a knock that claimed the key or stored the licence changes it,
+        # so it is published AGAIN in this run - never 'community' / waiting for another 15 min (Test-SitEditionRepublish)
+        if (Test-SitEditionRepublish -Knock $kr -Published $ed) {
+            try {
+                $before = if ($ed) { "$($ed.edition)/$($ed.status)" } else { 'none' }
+                $ed = Publish-SitEdition -Account $acct -VaultName $kv -Auth $auth
+                if ("$($ed.edition)/$($ed.status)" -ne $before) { Write-SitLog "edition: re-published after the licence knock ($kr): $before -> $($ed.edition)/$($ed.status)$(if ($ed.validTo) { ", valid to $($ed.validTo)" })" OK }
+            } catch { $failed++; Write-SitLog "edition (after the licence knock): $(($_.Exception.Message -split "`n")[0])" ERROR }
+        }
         # support access (SUPPORT-ACCESS-1, SECAUDIT-1a 4b; part D 1.2.18): the updater is the ONE writer of the customer's
         # level - read from Invardia with this install's own key, applied through the signed procedures. Unreachable = the
         # last level stays. Then the sweep: whatever is past its time is closed, also when Invardia cannot be reached.
@@ -445,7 +458,26 @@ if ("$env:SIT_IMAGEPATCH_QUEUE") {
         foreach ($l in $ip.Lines) { Write-SitLog $l.Text $l.Level }
         if ($ip.Failed) { $failed++ }
     } catch { $failed++; Write-SitLog "image-only release: $(("$($_.Exception.Message)" -split "`n")[0]) - the next run tries again" ERROR }
+    # the image patch job's SELF-UPDATE record (1.2.31 (f)) -> releases/imagepatch-self.json, the heartbeat's setupStep
+    # image-patch-self (the watcher). Never fails this run: the job itself says a refused self-update.
+    try {
+        $ss = Sync-SitSelfUpdateState -ReadTags { (Invoke-SitRest -Uri "https://management.azure.com$rgId/providers/Microsoft.App/jobs/caj-sit-updater?api-version=2025-01-01" -Auth $auth).tags } `
+            -ReadState { $b = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-self.json' -Auth $auth; if ($b) { $b.Content | ConvertFrom-Json } } `
+            -WriteState { param($S) Set-SitBlob -Account $acct -Container releases -Name 'imagepatch-self.json' -Content ($S | ConvertTo-Json -Compress) -Auth $auth | Out-Null }
+        foreach ($l in $ss.Lines) { Write-SitLog $l.Text $l.Level }
+    } catch { Write-SitLog "image patch self-update record: $(("$($_.Exception.Message)" -split "`n")[0])" WARN }
 }
+# the image records of caj-sit-imagepatch (1.2.31 review M1): what a proven patch / a self-update set, left on THIS job's tags
+# (sit-img-<repo>) -> releases/running-images.json, the heartbeat's Update.runningImages (the watcher). Every install, both
+# modes; the newest record per component wins, so a copy taken again changes nothing. Never fails this run.
+try {
+    $imgTags = (Invoke-SitRest -Uri "https://management.azure.com$rgId/providers/Microsoft.App/jobs/caj-sit-updater?api-version=2025-01-01" -Auth $auth).tags
+    $imgRecs = @(ConvertFrom-SitImageRecordTags $imgTags)
+    if ($imgRecs.Count) {
+        $ir = Update-SitImageRecordBlob -Account $acct -Auth $auth -Records $imgRecs
+        if ($ir.Changed) { Write-SitLog "running images: the image patch's records copied ($(@($imgRecs | ForEach-Object { "$($_.repo) $(if ($_.base) { $_.base.Substring(0, 19) } else { 'base unknown' }) on $(@($_.components).Count)" }) -join '; '))" OK }
+    }
+} catch { Write-SitLog "running images: the image patch's records could not be copied ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
 if ($failed) { exit 1 }
 Write-SitLog 'SUCCESS' OK

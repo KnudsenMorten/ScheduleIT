@@ -378,7 +378,7 @@ app.MapGet("/api/audit/export", async (HttpContext ctx, string? format) => {
 // dryrun (phase 4): a run of a package that supports it, where every change is only recorded. A server agent or cloud
 // worker that does not know it refuses it as an unknown action - it never becomes a real run.
 string[] runActions = ["run", "stop", "rerun", "dryrun"];
-string[] editOps = ["enable", "disable", "set-schedule", "clone", "remove", "rehash", "task-set", "set-props", "add", "task-add", "set-triggers", "set-policy",
+string[] editOps = ["enable", "disable", "set-schedule", "clone", "remove", "rehash", "task-set", "set-props", "add", "task-add", "set-policy",
     "move", "task-remove", "task-move", "runas-add", "runas-verify", "runas-remove", "set-maintenance", "cloud-add"];
 // the servers that take commands, freshest heartbeat first: a hosts row Active, or a server whose agent reports and that
 // has no hosts row (a server installed before the hosts table) - never a name written into the code (ADMIN-UX-1 phase 2)
@@ -500,7 +500,7 @@ app.MapPost("/api/commands", async (HttpContext ctx) => {
     var fallbackHost = active.FirstOrDefault() ?? "";   // a job with no server (a cloud job's list edit): the first active server
     // EDITIONS-1: run now / rerun / stop of any job is in every edition (a job keeps running after a lapse); run with
     // options and a dry run need Pro
-    var runPro = runActions.Contains(action) ? Edition.RunFeatures(action, body?["parameters"] is JsonObject gp && gp.Count > 0, false) : new List<string>();
+    var runPro = runActions.Contains(action) ? Edition.RunFeatures(action, body?["parameters"] is JsonObject gp && gp.Count > 0) : new List<string>();
     if (runPro.Count > 0 && Edition.Gates(await EditionNow())) return Upgrade(Edition.UpgradeMessage(runPro));
     var refusedRuns = new List<string>();
     if (runActions.Contains(action)) {
@@ -542,7 +542,7 @@ app.MapPost("/api/commands", async (HttpContext ctx) => {
         var op = edit?["op"]?.GetValue<string>() ?? "";
         if (!editOps.Contains(op)) return Results.BadRequest(new { error = "op" });
         // remove / reorder tasks change what runs: SuperAdmin, as a new task (ADMIN-UX-1 phase 2)
-        if (op is "remove" or "rehash" or "set-triggers" or "task-remove" or "task-move" && u.Value.role != "SuperAdmin") return Results.Json(new { error = "SuperAdmin only" }, statusCode: 403);
+        if (op is "remove" or "rehash" or "task-remove" or "task-move" && u.Value.role != "SuperAdmin") return Results.Json(new { error = "SuperAdmin only" }, statusCode: 403);
         // task-remove / task-move are phase-2 edits: the job's server must report Capabilities, like a move (review 1.2.16 H1 d)
         if (op is "task-remove" or "task-move")
             foreach (var th in ids.Select(i => (jobs[i]!["host"]?.GetValue<string>() ?? "").ToLowerInvariant()).Where(x => x != "").Distinct())
@@ -599,7 +599,7 @@ app.MapGet("/api/commands", async (HttpContext ctx, string keys) => {
 // code; caj-sit-updater (no internet) then grants that identity exactly the 'host' data rights. Remove is the reverse.
 string Sha(string s) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(s)));
 // the portal's ONE audit writer (framework AUDIT-1): an action from the closed list (web/src/AuditLog.cs), the verified
-// person as the actor, source web (api for an app's remote trigger). A failed write never fails the action it records (the
+// person as the actor, source web. A failed write never fails the action it records (the
 // change is made): it is logged as an error and counted on Health (auditWriteFailures), never swallowed.
 async Task Audit(string action, string who, string target, string details, string? reason = null, string outcome = "ok", object? before = null, object? after = null,
     string? correlationId = null, string source = "web", string? error = null) {
@@ -832,67 +832,6 @@ app.MapGet("/api/agent/package", async (HttpContext ctx, string? channel) => {
     ctx.Response.Headers["X-Sit-Sha256"] = latest["sha256"]!.GetValue<string>();
     var s = await rel.GetBlobClient(file).OpenReadAsync();
     return Results.Stream(s, "application/zip", file);
-});
-
-// ---- remote trigger: an APPLICATION (managed identity / app registration with a certificate) starts a job ---------
-// Accepted ONLY here: app-only Bearer token (signature, tenant, audience = this app, idtyp=app, role ScheduleIT.Trigger,
-// which Entra only issues to identities ASSIGNED that role) AND the caller's object id on the job's own allow-list.
-// It can only start an existing local job with its pinned script - no command line, no arguments. Rate limit 1/min/job.
-async Task<(string oid, string appId)?> VerifyAppAsync(HttpContext ctx) {
-    var authz = ctx.Request.Headers.Authorization.FirstOrDefault();
-    if (authz?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) != true) return null;
-    var p = await CheckToken(authz[7..], TokenCheck.AppAudiences(appId), "trigger", ctx.RequestAborted);   // Microsoft's library (1.2.24)
-    if (p is null || TokenCheck.AppOnlyRefusal(p, tenantId) is not null) return null;   // app-only tokens of this tenant only
-    if (!p.FindAll("roles").Any(c => c.Value == "ScheduleIT.Trigger")) return null;
-    return (TokenCheck.Claim(p, "oid")!, TokenCheck.AppIdOf(p));
-}
-app.MapPost("/api/trigger", async (HttpContext ctx) => {
-    if (!RemoteTrigger.EnabledNow()) return Results.NotFound();   // OFF by default (owner 2026-12-05, SEC-DEVIATION-1 b): no entry point before any token is read
-    var caller = await VerifyAppAsync(ctx);
-    if (caller is null) return Results.Json(new { error = "an app-only token with the ScheduleIT.Trigger role is required" }, statusCode: 401);
-    var b = await JsonNode.ParseAsync(ctx.Request.Body);
-    var jobId = b?["jobId"]?.GetValue<string>() ?? "";
-    var reason = (b?["reason"]?.GetValue<string>() ?? "").Trim(); if (reason.Length > 200) reason = reason[..200];
-    if (!idRx.IsMatch(jobId)) return Results.BadRequest(new { error = "jobId" });
-    var job = (await JobList())["jobs"]!.AsArray().FirstOrDefault(j => j?["id"]?.GetValue<string>() == jobId);
-    // the same answer for "no such job" and "not allowed": a caller learns nothing about jobs it may not start
-    var allowed = job?["triggers"]?.AsArray().Any(t => t?["principalId"]?.GetValue<string>()?.Equals(caller.Value.oid, StringComparison.OrdinalIgnoreCase) == true) == true;
-    if (job is null || !allowed) return Results.Json(new { error = "not allowed to trigger this job" }, statusCode: 403);
-    // EDITIONS-1: the remote trigger is Pro (the job itself keeps its schedule after a lapse)
-    if (Edition.RunRefusal(await EditionNow(), "run", false, true) is { } trw) return Upgrade(trw);
-    if (job["runner"]?.GetValue<string>() != "local") return Results.BadRequest(new { error = "cloud jobs cannot be triggered remotely yet" });
-    var name = job["triggers"]!.AsArray().First(t => t!["principalId"]!.GetValue<string>().Equals(caller.Value.oid, StringComparison.OrdinalIgnoreCase))!["name"]?.GetValue<string>() ?? caller.Value.appId;
-    var host = (job["host"]?.GetValue<string>() ?? "").ToLowerInvariant();
-    if (host == "") return Results.BadRequest(new { error = "this job has no server" });
-    // NO-SILENT-ACTION-1 (1.2.19): a paused server or a run already going is refused now, not queued to be refused later
-    var tg = await RunGuardFacts();
-    if (RunGuard.Refusal("run", jobId, host, tg.hostState.GetValueOrDefault(host), tg.running.Contains(jobId)) is { } twhy) return Results.Json(new { error = twhy, code = "refused" }, statusCode: 409);
-    var since = DateTime.UtcNow.AddSeconds(-60);
-    foreach (var c in await Query("commands", $"PartitionKey eq '{host}' and JobId eq '{Esc(jobId)}' and QueuedUtc ge datetime'{since:yyyy-MM-ddTHH:mm:ssZ}'"))
-        if ((Store.Str(c, "RequestedBy") ?? "").Contains(caller.Value.oid)) return Results.Json(new { error = "rate limit: this caller triggered this job less than a minute ago" }, statusCode: 429);
-    var rk = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff") + "-" + Guid.NewGuid().ToString("N")[..6];
-    var who = $"remote:{name} ({caller.Value.oid})";
-    await store.Put("commands", Row(host, rk, ("Action", "run"), ("JobId", jobId), ("RequestedBy", who), ("Reason", reason), ("Status", "Queued"), ("QueuedUtc", DateTime.UtcNow)), insertOnly: true);
-    await Audit("job.trigger", $"remote:{name} ({caller.Value.oid})", $"job|{jobId}", $"{jobId} triggered by the app {name} ({caller.Value.appId})", reason: reason, after: new { command = $"{host}|{rk}", host }, correlationId: $"{host}|{rk}", source: "api");
-    return Results.Json(new { queued = $"{host}|{rk}", jobId, triggeredBy = who }, statusCode: 202);
-});
-// status of the caller's OWN trigger: queued / started / rejected, then the run's outcome
-app.MapGet("/api/trigger/{host}/{rk}", async (HttpContext ctx, string host, string rk) => {
-    if (!RemoteTrigger.EnabledNow()) return Results.NotFound();   // OFF by default (owner 2026-12-05, SEC-DEVIATION-1 b): no entry point before any token is read
-    var caller = await VerifyAppAsync(ctx);
-    if (caller is null) return Results.Json(new { error = "app token required" }, statusCode: 401);
-    if (!Regex.IsMatch(host, "^[a-z0-9-]+$") || !Regex.IsMatch(rk, "^[0-9]{17}-[0-9a-f]{6}$")) return Results.BadRequest();
-    var cmd = await store.Get("commands", host, rk);
-    if (cmd is null || !(Store.Str(cmd, "RequestedBy") ?? "").Contains(caller.Value.oid)) return Results.NotFound();
-    object? run = null;
-    if (Store.Str(cmd, "Status") == "Done") {
-        var queued = Store.Date(cmd, "QueuedUtc") ?? DateTimeOffset.UtcNow;
-        var day = TimeZoneInfo.ConvertTimeFromUtc(queued.UtcDateTime, tz).ToString("yyyyMMdd");
-        foreach (var r in await Query("runs", $"PartitionKey eq '{day}' and JobId eq '{Esc(Store.Str(cmd, "JobId")!)}'"))
-            if ((Store.Str(r, "TriggeredBy") ?? "") == Store.Str(cmd, "RequestedBy") && Store.Date(r, "StartUtc") >= queued.AddSeconds(-5)) {
-                run = new { runId = Store.Str(r, "RowKey"), status = Store.Str(r, "Status"), exitCode = Store.Int(r, "ExitCode"), durationSec = Store.Int(r, "DurationSec"), message = Store.Str(r, "Message") }; break; }
-    }
-    return Results.Json(new { command = Store.Str(cmd, "Status"), result = Store.Str(cmd, "Result"), run });
 });
 
 // ---- script packages (part 2d) -------------------------------------------------------------------------------------
@@ -1171,8 +1110,8 @@ app.MapPost("/api/settings/alerts", async (HttpContext ctx) => {
 // (3) The support level (SUPPORT-ACCESS-1): the updater publishes releases/support-state.json (non-secret: the level, a
 // session open or not, until when) after it applied Invardia's answer; read here at most once a minute. No new right.
 JsonNode? supportState = null; var supportReadUtc = DateTime.MinValue;
-async Task<(string? level, string? until)> SupportNow() {
-    if (DateTime.UtcNow - supportReadUtc > TimeSpan.FromSeconds(60)) {
+async Task<(string? level, string? until)> SupportNow(bool fresh = false) {   // fresh: read the store now (SETTING-OFF-BAR-1)
+    if (fresh || DateTime.UtcNow - supportReadUtc > TimeSpan.FromSeconds(60)) {
         try {
             var bc = blobs.GetBlobContainerClient("releases").GetBlobClient("support-state.json");
             supportState = (await bc.ExistsAsync()).Value ? JsonNode.Parse((await bc.DownloadContentAsync()).Value.Content.ToString()) : null;
@@ -1236,6 +1175,60 @@ app.MapGet("/api/getstarted", async (HttpContext ctx) => {
     return Results.Json(new {
         steps = steps.Select(s => new { key = s.Key, title = s.Title, sentence = s.Sentence, required = s.Required, done = s.Done, state = s.State, save = s.Save }),
         done = steps.Count(s => s.Done == true), total = steps.Count, openRequired = GetStarted.OpenRequired(steps) }, jsonOpts);
+});
+
+// ---- SETTING-OFF-BAR-1 (framework, owner 2026-12-07: "it is important that all pages show if a setting is off") -------
+// The states of the settings the portal's pages depend on, READ FROM THE STORE - at most 10 seconds old (1.2.31 review L4:
+// ONE computed answer is kept for 10 s, the same for every caller - nothing per user is in it - so repeated calls cannot drive
+// load; a setting turned on shows on the next page load after those 10 s at the latest). The page's ONE bar
+// (wwwroot/setting-off.js) holds the mapping page -> settings -> text and decides what is "off"; this only reads. Read-only,
+// Reader-gated like every settings read (the gate runs before the cache); counts and states only - never an address, a role
+// holder's name or a secret. The maintenance windows come as stored (a repeating window is checked by the page's own window
+// rule, the agent's), the jobs' quiet hours / digest only for active jobs.
+var settingsOffCache = new System.Collections.Concurrent.ConcurrentDictionary<int, (DateTime At, object Body)>();
+var settingsOffOne = new System.Threading.SemaphoreSlim(1, 1);   // one computation at a time; the others take its answer
+var settingsOffFor = TimeSpan.FromSeconds(10);
+app.MapGet("/api/settings/off", async (HttpContext ctx) => {
+    if (await Gate(ctx, "Reader") is null) return Results.Empty;
+    if (settingsOffCache.TryGetValue(0, out var hit) && DateTime.UtcNow - hit.At < settingsOffFor) return Results.Json(hit.Body, jsonOpts);
+    await settingsOffOne.WaitAsync();
+    try {
+    if (settingsOffCache.TryGetValue(0, out hit) && DateTime.UtcNow - hit.At < settingsOffFor) return Results.Json(hit.Body, jsonOpts);
+    var m = await AlertMail(false);
+    string? senderState = null;
+    try {
+        if (Store.Str(await store.Get("alerts", "uplink", "setup"), "Steps") is { } js && JsonNode.Parse(js) is JsonArray arr
+            && arr.FirstOrDefault(x => x?["key"]?.GetValue<string>() == "mail-sender") is JsonObject ms) senderState = ms["state"]?.GetValue<string>();
+    } catch (Exception ex) when (ex is JsonException or InvalidOperationException) { }
+    var (level, _) = AlertLevel.Parse(store.IsSql ? (await store.Setting(AlertLevel.Setting))?.value : null);
+    var single = false; int? supers = null;
+    if (store.IsSql) { try { single = await store.SingleAdminMode(); } catch (Microsoft.Data.SqlClient.SqlException) { } }
+    try { supers = (await RoleView()).Count(r => Store.Str(r, "Role") == "SuperAdmin"); } catch (Exception ex) when (ex is RequestFailedException or Microsoft.Data.SqlClient.SqlException) { }
+    var sup = await SupportNow(fresh: true);
+    var runners = RightsProfiles()?["profiles"] is JsonArray pa ? pa.Count(x => x?["deployed"] is JsonValue dv && dv.TryGetValue<bool>(out var on) && on) : 0;
+    var ed = await EditionNow();
+    var onDemand = (await Query("hosts", "PartitionKey eq 'host'"))
+        .Where(h => Store.Str(h, "OnDemand") is "True" or "true" && Store.Str(h, "State") is not ("Removing" or "Revoke" or "Uninstalled" or "Removed"))
+        .Select(h => (Store.Str(h, "RowKey") ?? "").ToLowerInvariant()).Where(n => n != "").OrderBy(n => n).ToList();
+    var list = await JobList();
+    var jobAlerts = (list["jobs"] as JsonArray ?? []).OfType<JsonObject>()
+        .Where(j => j["enabled"] is JsonValue ev && ev.TryGetValue<bool>(out var en) && en)
+        .Select(j => (j, a: j["policy"]?["alerts"] as JsonObject))
+        .Where(t => t.a is not null && ((t.a["digestOnly"] is JsonValue dg && dg.TryGetValue<bool>(out var d) && d)
+            || (t.a["quietFrom"]?.ToString() is { Length: > 0 } && t.a["quietTo"]?.ToString() is { Length: > 0 })))
+        .Select(t => new { id = t.j["id"]?.ToString(), name = t.j["name"]?.ToString(), quietFrom = t.a!["quietFrom"]?.ToString(), quietTo = t.a!["quietTo"]?.ToString(),
+            digestOnly = t.a!["digestOnly"] is JsonValue dg2 && dg2.TryGetValue<bool>(out var d2) && d2 })
+        .ToList();
+    var answer = new {
+        alertMail = new { sender = m.from != "", recipients = m.to.Count, senderState },
+        alertLevel = level, mailProbeSet = store.IsSql ? (await MailProbe(false)).probe != "" : (bool?)null,
+        superAdmins = supers, singleAdmin = single, supportLevel = sup.level,
+        runnersDeployed = runners, cloudJobs = Edition.Has(ed, "cloud-jobs"),
+        onDemandServers = onDemand, maintenance = list["rules"]?["maintenance"] ?? new JsonArray(), jobAlerts,
+        readUtc = DateTime.UtcNow.ToString("o") };
+    settingsOffCache[0] = (DateTime.UtcNow, answer);
+    return Results.Json(answer, jsonOpts);
+    } finally { settingsOffOne.Release(); }
 });
 
 // ---- roles (SuperAdmin) -------------------------------------------------------------------------------------------

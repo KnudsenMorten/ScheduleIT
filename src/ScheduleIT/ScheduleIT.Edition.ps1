@@ -14,7 +14,7 @@
 #     stopped - existing jobs, including package jobs, Azure jobs and their advanced rules, keep their state and keep
 #     running on their schedule. Refused: every NEW Pro configuration (Test-SitEditionChange: a Pro setting that was not
 #     in the list before, or a changed one) and every Pro ACTION a person or an application starts (run with options, dry
-#     run, test run, the remote trigger, saving / approving a package version, package values). Removing or deactivating
+#     run, test run, saving / approving a package version, package values). Removing or deactivating
 #     Pro configuration is always allowed. Security features are never gated.
 
 # ---- the trusted licence signers (framework 12.6a + LIC-4: CN=Invardia-Licensing). A LIST, so a key can rotate without a
@@ -55,14 +55,13 @@ $script:SitFeatures = [ordered]@{
     'security' = 'all'              # script approval by SHA-256, no stored passwords, isolation, signed releases, security updates
     'packages' = 'pro'              # script packages and their approval workflow, values, library, convert, dry run, Developer, test runs
     'cloud-jobs' = 'pro'            # Azure cloud jobs and the shared runner
-    'remote-trigger' = 'pro'
     'advanced-scheduling' = 'pro'   # repeating windows, named calendars, wait-for, finish-by, catch-up
     'advanced-alerting' = 'pro'     # digest, quiet hours, findings, slow-run, recipients per group
     'run-options' = 'pro'           # run with options (parameters) and dry run
     # END SIT-FEATURES
 }
 $script:SitFeatureNames = @{
-    'packages' = 'script packages'; 'cloud-jobs' = 'Azure jobs'; 'remote-trigger' = 'the remote trigger'
+    'packages' = 'script packages'; 'cloud-jobs' = 'Azure jobs'
     'advanced-scheduling' = 'advanced scheduling'; 'advanced-alerting' = 'advanced alerting'; 'run-options' = 'run with options'
 }
 function Get-SitFeatureTable { $script:SitFeatures }
@@ -281,7 +280,6 @@ function Get-SitProUsage {
         $id = "$($j['id'])"
         if ("$($j['runner'])" -eq 'cloud') { $u["job:$id`:cloud:$(& $cj $j['cloud'])|$($j['containerJob'])"] = 'cloud-jobs' }
         foreach ($t in @($j['tasks'])) { if ($t -and "$($t['type'])" -eq 'package') { $u["job:$id`:package:$($t['name'])=$($t['package'])@$($t['version'])"] = 'packages' } }
-        foreach ($tr in @($j['triggers'])) { if ($tr -and "$($tr['principalId'])") { $u["job:$id`:trigger:$("$($tr['principalId'])".ToLowerInvariant())"] = 'remote-trigger' } }
         $pol = $j['policy']
         if ($pol -is [System.Collections.IDictionary]) {
             if ($pol['after'] -and @($pol['after']).Count) { $u["job:$id`:after:$(& $cj $pol['after'])"] = 'advanced-scheduling' }
@@ -332,15 +330,13 @@ function Test-SitEditionRun {
     <#
     .SYNOPSIS
     The gate on a run a person or an application starts (pure): $null = allowed. Run now / rerun / chain of any existing
-    job is in every edition (a job keeps running after a lapse); run with options, a dry run, a test run and a start by
-    the remote trigger need Pro.
+    job is in every edition (a job keeps running after a lapse); run with options, a dry run and a test run need Pro.
     #>
     param([Parameter(Mandatory)][string]$Action, [System.Collections.IDictionary]$Params, [string]$RequestedBy = '', $State)
     $f = @()
     if ($Action -in 'dryrun') { $f += 'run-options' }
     if ($Action -eq 'test-run') { $f += 'packages' }
     if ($Params -and $Params.Count) { $f += 'run-options' }
-    if ("$RequestedBy" -like 'remote:*') { $f += 'remote-trigger' }
     # a plain run / rerun / chain / stop never reads the edition (review 1.2.17 M1: a storage error must not fail it)
     if (-not $f) { return $null }
     if (-not (Test-SitEditionGates $State)) { return $null }
@@ -472,6 +468,24 @@ function Publish-SitEdition {
     & $write $sum
     $sum
 }
+function Test-SitEditionRepublish {
+    <# Pure. 1.2.31 (h) (trial install 2026-12-07): the updater publishes releases/edition.json FIRST, before the licence knock,
+       so the run that first pulls a licence (or claims the install key) left 'community' / waiting published until the next
+       run (~15 min of Pro features refused, a heartbeat that said community). Publish AGAIN in the same run when the knock
+       may have changed what the edition reads:
+         -Knock 'claimed'                 the install key was claimed (the licence is stored) -> yes
+         -Knock 'renewed <old>-><new>' / 'superseded <old>-><new>'  1.2.31 (p): a renewed or re-issued licence was stored
+                                          (an upgrade such as Pro -> Pro Business changes the edition while it stays Valid) -> yes
+         -Knock 'has-key'                 nothing was knocked -> no
+         any other result (waiting / pending / rejected / no newer licence / failed: a licence may have been stored before the
+                                          claim stopped) -> yes while the edition published this run is not Pro (Valid / Grace) or none was
+       #>
+    param([AllowEmptyString()][string]$Knock = '', $Published)
+    if ($Knock -eq 'claimed' -or $Knock -match '^(renewed|superseded) ') { return $true }
+    if (-not $Knock -or $Knock -eq 'has-key') { return $false }
+    $st = if ($null -eq $Published) { '' } elseif ($Published -is [System.Collections.IDictionary]) { "$($Published['status'])" } else { "$($Published.status)" }
+    $st -notin 'Valid', 'Grace'
+}
 function New-SitEditionUnreadable {
     <# The summary published when no summary exists yet and the licence cannot be read (pure): status Unreadable, edition
        community, the reason only - it gates exactly like Community (Get-SitEditionState / Test-SitEditionGates). #>
@@ -481,6 +495,26 @@ function New-SitEditionUnreadable {
         features = @(); signer = ''; checkedUtc = $NowUtc.ToUniversalTime().ToString('o'); lastProUtc = $null }
 }
 
+function Get-SitHeartbeatLicence {
+    <# Pure. The heartbeat's licence fields (1.2.31 (k), trial proof 2026-12-07: a trial in grace showed as plain 'trial'),
+       from Get-SitEditionState, in the shape Invardia's uplink validator takes (uplink.ts):
+         LicenceState  top-level, Invardia's CLOSED list valid | grace | expired | none - any other value refuses the WHOLE
+                       heartbeat, so 'waiting' (a Pro install before its licence) and 'unreadable' are NOT sent there;
+         LicenceStatus top-level detail field (kept in the record's Detail, never refused): the finer state - valid | grace |
+                       expired | waiting | unreadable | none - so Invardia sees waiting / unreadable too;
+         GraceUntil    top-level detail field, yyyy-MM-dd: the last day of the grace period of a verified licence.
+       Every field is left out while the edition is not known yet (no summary published). -> ordered dictionary. #>
+    param($State)
+    $o = [ordered]@{}
+    if (-not $State -or $State.known -eq $false) { return $o }
+    $st = "$($State.status)"
+    $fine = if ($State.waiting) { 'waiting' } elseif ($State.unreadable) { 'unreadable' } else {
+        switch ($st) { 'Valid' { 'valid' } 'Grace' { 'grace' } 'Expired' { 'expired' } default { 'none' } } }
+    if ($fine -in 'valid', 'grace', 'expired', 'none') { $o.LicenceState = $fine }
+    $o.LicenceStatus = $fine
+    if ($st -in 'Valid', 'Grace', 'Expired' -and "$($State.graceUntil)" -match '^\d{4}-\d{2}-\d{2}$') { $o.GraceUntil = "$($State.graceUntil)" }
+    $o
+}
 function Get-SitHeartbeatLicenceId {
     <# 12.6b: an identified heartbeat names the installed licence (a lower-case GUID), left OUT when there is none (pure). #>
     param($Summary)

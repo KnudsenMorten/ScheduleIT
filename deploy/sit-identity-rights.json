@@ -36,26 +36,26 @@
           "Storage Table Data Contributor@<st>/tables/audit",
           "Storage Table Data Contributor@<st>/tables/runs",
           "Storage Table Data Contributor@<st>/tables/commands",
-          "Container Apps Jobs Contributor@<caj>/caj-sit-intune-check [only jobs whose identity holds nothing the updater lacks; every other caj-sit-* is separated by design (an override start runs under the job's identity)]",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-intune-check",
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Blob Data Reader@<st>/containers/config",
           "Role Based Access Control Administrator@<st> [condition: may only add/remove Storage Table Data Contributor + Storage Blob Data Contributor for ServicePrincipal principals]",
-          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-proof [only jobs whose identity holds nothing the updater lacks; every other caj-sit-* is separated by design (an override start runs under the job's identity)]",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-proof",
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-none",
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-graph-read",
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-intune-read",
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-azure-reader",
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-mail-send",
-          "Storage Queue Data Message Sender@<st>/queues/sit-imagepatch [Invardia ruling 2026-12-05: within EVENTS-WAKE-1 / STANDING-PERMISSION-1, a dedicated queue, never a package runner's queue; wakes the install's own image patch job with the signed image-only release (a queue right, never a right on that job); customer installs, 1.2.23]",
+          "Storage Queue Data Message Sender@<st>/queues/sit-imagepatch",
           "Key Vault Secrets User@<kv>/secrets/invardia-install-key",
           "Key Vault Secrets User@<kv>/secrets/invardia-licence",
-          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-install-key [claims and stores its own install key, UPLINK; the only reader; customer installs, 1.2.18]",
-          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-licence [the approved licence, UPLINK; the only reader; customer installs, 1.2.18]",
-          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-licence-pull-token [the licence request's pull token, UPLINK; the only reader; customer installs, 1.2.18]",
+          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-install-key",
+          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-licence",
+          "Key Vault Secrets Officer@kv-sit-<t>/secrets/invardia-licence-pull-token",
           "Container Apps Contributor@<ca>/ca-sit-web",
-          "ScheduleIT SQL Audit Writer (<t>)@<sql> [custom role, named per install with its global token <t> (a role name is unique per tenant): extendedAuditingSettings read/write + server/database read only; owner 2026-12-05 + Invardia ruling: narrower than SQL Security Manager, which includes firewall and Entra-only]",
-          "Container Apps Jobs Contributor@<caj>/caj-sit-updater [only jobs whose identity holds nothing the updater lacks; every other caj-sit-* is separated by design (an override start runs under the job's identity)]",
-          "Container Apps Jobs Contributor@<caj>/caj-sit-events [only jobs whose identity holds nothing the updater lacks; every other caj-sit-* is separated by design (an override start runs under the job's identity)]"
+          "ScheduleIT SQL Audit Writer (<t>)@<sql>",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-updater",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-events"
         ],
         "graph": [],
         "exchange": []
@@ -89,7 +89,7 @@
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-mail-send"
         ],
         "graph": [
-          "User.ReadBasic.All [owner decision 41752ba0, granted 2026-12-05T03:14:19Z (framework PEOPLE-SEARCH-1 point 5 + RIGHTS-1): APPLICATION permission on id-sit-commands only; on an install where it is not granted yet a directory lookup ends as 'notgranted', the portal says so and the people ScheduleIT knows still work. The narrowest that works: the basic profile only (id, displayName, userPrincipalName, mail) - enough for /users?$filter=startswith(displayName|userPrincipalName|mail,'x') and 'userPrincipalName in (...)'; never User.Read.All or Directory.Read.All. Groups (GroupMember.Read.All) are NOT asked: no ScheduleIT field picks a group]"
+          "User.ReadBasic.All"
         ],
         "exchange": []
       }
@@ -154,8 +154,8 @@
         "azure": [
           "AcrPull@<acr>",
           "Container Registry Tasks Contributor@<acr>",
-          "Storage Queue Data Message Processor@<st>/queues/sit-imagepatch [Invardia ruling 2026-12-05: within EVENTS-WAKE-1 / STANDING-PERMISSION-1, a dedicated queue, never a package runner's queue; takes its wake off its own queue; customer installs, 1.2.23]",
-          "Storage Queue Data Reader@<st>/queues/sit-imagepatch [Invardia ruling 2026-12-05: within EVENTS-WAKE-1 / STANDING-PERMISSION-1, a dedicated queue, never a package runner's queue; the Event trigger's queue count; customer installs, 1.2.23]",
+          "Storage Queue Data Message Processor@<st>/queues/sit-imagepatch",
+          "Storage Queue Data Reader@<st>/queues/sit-imagepatch",
           "Container Apps Jobs Contributor@<caj>/caj-sit-updater",
           "Container Apps Jobs Contributor@<caj>/caj-sit-watcher",
           "Container Apps Jobs Contributor@<caj>/caj-sit-commands",
@@ -169,7 +169,8 @@
           "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-graph-read",
           "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-intune-read",
           "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-azure-reader",
-          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-mail-send"
+          "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-mail-send",
+          "Container Apps Jobs Contributor@<caj>/caj-sit-imagepatch"
         ],
         "graph": [],
         "exchange": []
@@ -369,8 +370,8 @@
           "Storage Blob Data Reader@<st>/containers/releases",
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Table Data Contributor@<st>/tables/runs",
-          "Storage Queue Data Message Processor@<st>/queues/sit-support [takes and deletes the one support request; customer installs, 1.2.18]",
-          "Storage Queue Data Reader@<st>/queues/sit-support [the queue length for its own event trigger; customer installs, 1.2.18]"
+          "Storage Queue Data Message Processor@<st>/queues/sit-support",
+          "Storage Queue Data Reader@<st>/queues/sit-support"
         ],
         "graph": [],
         "exchange": []
@@ -386,7 +387,7 @@
       "appId": "",
       "rights": {
         "azure": [
-          "Storage Queue Data Message Sender@<st>/queues/sit-support [sends the one support request to caj-sit-support; standing, with the customer's consent; customer installs, 1.2.18]"
+          "Storage Queue Data Message Sender@<st>/queues/sit-support"
         ],
         "graph": [],
         "exchange": []

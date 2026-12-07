@@ -1245,6 +1245,11 @@ $script:SitUpdateKeys = @{
 # the lowest signed release an install takes (review 2026-11-29, replay): 1.2.3 is the first signed release, and every
 # release from it has no unsigned path - so no signed release older than this one is ever installed again
 $script:SitMinSignedVersion = [version]'1.2.3'
+# what a release part holds, and a Community release's parts built from the public source tree (l31): the ONE definition,
+# shared with the Pro release build (deploy/SitBuild.ps1 dot-sources the same file)
+. (Join-Path $PSScriptRoot 'ScheduleIT.Ship.ps1')
+# the base images of the parts (the deploy's Security card, the heartbeat's Update.runningImages) - shipped, never tools/ (1.2.31 (g))
+. (Join-Path $PSScriptRoot 'ScheduleIT.BaseImages.ps1')
 function ConvertFrom-SitBase64Url([string]$Text) {
     $t = $Text.Replace('-', '+').Replace('_', '/')
     switch ($t.Length % 4) { 2 { $t += '==' } 3 { $t += '=' } 1 { throw 'not base64url' } }
@@ -1309,7 +1314,9 @@ function Get-SitSignedPart {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Pointer, [Parameter(Mandatory)][ValidateSet('cloud', 'agent')][string]$Part,
           [Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$OutDir, [hashtable]$Auth = @{ Kind = 'Auto' },
-          [hashtable]$Keys = $script:SitUpdateKeys)
+          [hashtable]$Keys = $script:SitUpdateKeys,
+          # a Community release (the public tree): where its built part is kept per archive SHA-256 (l31)
+          [string]$CacheRoot = [IO.Path]::GetTempPath())
     $s = $Pointer.signed
     # a Pro release (code) or a Community release (community, EDITIONS-1): both signed by Invardia's pinned update key
     $m = Test-SitSignedManifest -ManifestB64 "$($s.manifestB64)" -Signature "$($s.signature)" -KeyId "$($s.keyId)" -Keys $Keys -Kind 'code', 'community'
@@ -1323,6 +1330,36 @@ function Get-SitSignedPart {
     $x = Join-Path $OutDir 'archive'; Remove-Item $x -Recurse -Force -ErrorAction SilentlyContinue
     Expand-Archive -LiteralPath $a -DestinationPath $x -Force
     $inner = Join-Path $x "$Part-$($m.version).zip"
+    if (-not (Test-Path -LiteralPath $inner -PathType Leaf) -and "$($m.kind)" -eq 'community' -and (Get-SitPublicTreeRoot -Dir $x)) {
+        # a Community release IS the public source tree (framework PUB-6): its parts are built from the files of the signed
+        # archive just checked - never from a file beside it (l31). Only the part asked for, kept per archive SHA-256 under
+        # -CacheRoot: a later run on the SAME verified archive (checked again above) takes the part built from it
+        $sha = "$($m.sha256)".ToLowerInvariant()
+        $cache = Join-Path $CacheRoot "sit-parts-$sha"
+        $inner = Join-Path $cache "$Part-$($m.version).zip"
+        # the kept part counts only when its own SHA-256, written beside it at build time, still matches; else it is rebuilt
+        $sumFile = "$inner.sha256"
+        $kept = (Test-Path -LiteralPath $inner -PathType Leaf) -and (Test-Path -LiteralPath $sumFile -PathType Leaf) -and
+                ((Get-FileHash -LiteralPath $inner -Algorithm SHA256).Hash -eq "$(Get-Content -LiteralPath $sumFile -TotalCount 1)".Trim().ToUpperInvariant())
+        if (-not $kept) {
+            # built in a folder of THIS run only: two jobs in one container never share a build folder
+            $pd = Join-Path $OutDir "parts-$Part-$([guid]::NewGuid().ToString('N'))"
+            try {
+                $null = ConvertFrom-SitPublicTree -TreeDir $x -OutDir $pd -Version "$($m.version)" -Part $Part
+                New-Item -ItemType Directory -Force -Path $cache | Out-Null
+                # only the current archive's parts are kept: other sit-parts-* folders go, and .tmp files left by a run that
+                # stopped (older than 30 minutes, so a build running now keeps its own)
+                Get-ChildItem -LiteralPath $CacheRoot -Directory -Filter 'sit-parts-*' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne (Get-Item -LiteralPath $cache).FullName } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                Get-ChildItem -LiteralPath $cache -File -Filter '*.tmp' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt [datetime]::UtcNow.AddMinutes(-30) } | Remove-Item -Force -ErrorAction SilentlyContinue
+                $built = Join-Path $pd "$Part-$($m.version).zip"
+                $h = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
+                $g = [guid]::NewGuid().ToString('N')
+                Copy-Item -LiteralPath $built -Destination "$inner.$g.tmp"; Set-Content -LiteralPath "$sumFile.$g.tmp" -Value $h
+                Move-Item -LiteralPath "$inner.$g.tmp" -Destination $inner -Force   # whole, or not at all
+                Move-Item -LiteralPath "$sumFile.$g.tmp" -Destination $sumFile -Force
+            } finally { Remove-Item -LiteralPath $pd -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
     if (-not (Test-Path -LiteralPath $inner -PathType Leaf)) { throw "$archive has no $Part-$($m.version).zip" }
     [pscustomobject]@{ Version = "$($m.version)"; Sequence = [long]$m.sequence; Ring = "$(if ($m.PSObject.Properties['ring']) { $m.ring })"; Zip = $inner; Sha256 = (Get-FileHash -LiteralPath $inner -Algorithm SHA256).Hash }
 }
@@ -1343,4 +1380,7 @@ function New-SitTempPath {
 Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Invoke-SitSql, Test-SitSqlStore, ConvertTo-SitSqlWhere, Get-SitFinding, Get-SitFindingsHash, Get-SitRunCodeVersion, Write-SitLog, New-SitAuth, Get-SitAccessToken, Invoke-SitRest, Test-SitAcaWriteApi, Get-SitScaleRuleIdentity, Test-SitScaleRuleIdentity, Invoke-SitGraph, Get-SitKeyVaultSecret, Send-SitMail,
     Invoke-SitStorage, Set-SitTableEntity, Get-SitTableEntity, Remove-SitTableEntity, Request-SitCommandClaim, Get-SitBlob, Set-SitBlob, Add-SitAppendBlob, New-SitEmptyJobList, Read-SitJobListBlob, Test-SitJobListMissing,
     Save-SitBlobFile, Send-SitBlobFile, Test-SitSignedManifest, Test-SitImagePatchFrom, Assert-SitArchive, Get-SitSignedPart,
+    Get-SitPublicTreeRoot, Get-SitPublicTreeRefusal, ConvertFrom-SitPublicTree,
+    ConvertFrom-SitDockerfileFrom, New-SitMcrFetch, Get-SitImageDetail, Get-SitBaseImages, ConvertTo-SitBaseImagesSetting, Get-SitBaseImageParts, Get-SitBaseImageVersions, Get-SitBaseImagePins, Get-SitComponentPart, New-SitRunningImages,
+    ConvertTo-SitRecordTime, Get-SitDockerfileBase, New-SitImageRecord, ConvertTo-SitImageRecordTags, ConvertFrom-SitImageRecordTags, Merge-SitImageRecords, Update-SitImageRecordBlob,
     Test-SitDryRun, Get-SitDryRunChanges, Write-SitAudit, New-SitAuditEntity, Get-SitAuditActions, Hide-SitAuditSecret, Invoke-SitAuditRetention

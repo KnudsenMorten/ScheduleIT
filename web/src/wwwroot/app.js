@@ -933,14 +933,12 @@ async function renderDrawer() {
         <label>Extra days off</label><input id="cal-extra" placeholder="12-24, 12-31, 06-05" value="${esc((P.calendar?.extraDays || []).join(', '))}" ${dis}></div>${save('calendar')}</div>
       <div class="card"><h4>🎛 Run with options - parameters</h4><p class="muted">Values a person may choose at <b>Run with options</b>. PowerShell tasks get them as <span class="mono">-Name value</span>, every task also as <span class="mono">SIT_PARAM_NAME</span>. Only listed values or values matching the pattern are accepted.</p>
         ${rows('pp-list', P.params || [], [['name', 'Name', '1fr'], ['values', 'Allowed values (comma separated)', '2fr'], ['pattern', 'or a pattern, e.g. [0-9]{1,4}', '1.5fr']])}${save('params')}</div>
-      <div class="card"><h4>🔔 Alerts</h4><div class="form"><label>Also mail</label>${mailSelect('al-to', P.alerts?.to || [], dis)}
+      <div class="card"><h4>🔔 Alerts ${infoBtn('jobAlertQuiet')}</h4><div class="form"><label>Also mail</label>${mailSelect('al-to', P.alerts?.to || [], dis)}
         <label>Quiet hours</label><div style="display:flex;gap:6px;align-items:center"><input id="al-qf" type="time" value="${esc(P.alerts?.quietFrom || '')}" ${dis}><span>to</span><input id="al-qt" type="time" value="${esc(P.alerts?.quietTo || '')}" ${dis}><span class="muted">held, sent when they end</span></div>
         <label>Digest only</label><label class="tog"><input type="checkbox" id="al-dig" ${P.alerts?.digestOnly ? 'checked' : ''} ${dis}> no mail per failure - only the 07:00 daily digest</label>
         <label>Slow-run alert</label><div style="display:flex;gap:6px;align-items:center"><input id="al-df" type="number" step="0.5" min="1.5" value="${esc(P.alerts?.durationFactor ?? 3)}" style="width:90px" ${dis}><span class="muted">× its median duration</span></div></div>${save('alerts')}</div>
       <div class="card"><h4>🔐 Secrets</h4><p class="muted">Key Vault secrets the job gets as environment variables at run time, read with the server's own identity (grant it <b>Key Vault Secrets User</b> on the secret). Values never appear in the job list or the logs.</p>
-        ${rows('sc-list', P.secrets || [], [['vault', 'Key Vault name', '1fr'], ['name', 'Secret name', '1fr'], ['env', 'ENV_VARIABLE', '1fr']])}${save('secrets')}</div>
-      <div class="card"><h4>🛰 Remote trigger</h4><p class="warnbox" id="tr-off">The remote trigger is <b>off</b> at this installation (owner decision 2026-12-05): another system cannot start this job over the internet. A replacement based on a queue is being designed. The list below is what was saved before; it is kept, read-only.</p>
-        <div class="rowlist" id="tr-list">${(j.triggers || []).length ? (j.triggers || []).map(it => `<div class="row" style="grid-template-columns:2fr 1.5fr"><input data-f="principalId" value="${esc(it.principalId ?? '')}" disabled><input data-f="name" value="${esc(it.name ?? '')}" disabled></div>`).join('') : '<p class="muted">No application was allowed.</p>'}</div></div>`;
+        ${rows('sc-list', P.secrets || [], [['vault', 'Key Vault name', '1fr'], ['name', 'Secret name', '1fr'], ['env', 'ENV_VARIABLE', '1fr']])}${save('secrets')}</div>`;
     b.insertAdjacentHTML('beforeend', rulesDepthCards(j));   // wait-for + finish by (phase 5)
   } else if (S.drawerTab === 'runs') {
     b.innerHTML = '<p class="muted">Loading…</p>';
@@ -2843,12 +2841,12 @@ const gsGroups = () => [...new Set((S.list.jobs || []).map(j => j.group).filter(
 const gsOnlySuper = '<p class="muted">Only a SuperAdmin can change this. You see it as it is now.</p>';
 const GS_FORMS = {
   async admins() {
-    if (!can('SuperAdmin')) return gsOnlySuper;
+    if (!can('SuperAdmin')) return gsOnlySuper + `<p>${infoBtn('packageApproval')}</p>`;
     const rows = await loadPeople();   // the people ScheduleIT already knows, found by typing part of a name or address
     return `<div class="form"><label for="gs-upn">Person</label><div>${personSelect('gs-upn', rows)}
         <div class="hint">Search the people ScheduleIT knows, or type the sign-in address of someone new. They must also be allowed to sign in to ScheduleIT in Entra ID.</div></div>
       <label for="gs-role">Role</label><select id="gs-role" data-ss data-ss-ph="Search roles"><option>SuperAdmin</option><option>Operator</option><option>Developer</option><option>Reader</option></select></div>
-      <table class="grid"><thead><tr><th>Person</th><th>Role</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.RowKey)}</td><td>${badge(r.Role === 'SuperAdmin' ? 'Running' : 'none', r.Role)}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">Nobody yet</td></tr>'}</tbody></table>`;
+      <table class="grid"><thead><tr><th>Person</th><th>Role</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.RowKey)}</td><td>${badge(r.Role === 'SuperAdmin' ? 'Running' : 'none', r.Role)}</td></tr>`).join('') || '<tr><td colspan="2" class="muted">Nobody yet</td></tr>'}</tbody></table><p>${infoBtn('packageApproval')}</p>`;
   },
   async alerts() {
     let mail = null; try { mail = ((await api('/api/health')).steps || []).find(s => s.key === 'mail-sender'); } catch { }
@@ -2888,7 +2886,7 @@ const GS_FORMS = {
     let rp = { profiles: [] }; try { rp = await api('/api/rights-profiles'); } catch { }
     const ps = rp.profiles || [];
     return `${ps.length ? `<table class="grid"><thead><tr><th>Profile</th><th>What a job may reach</th><th>Set up</th></tr></thead><tbody>${ps.map(p => `<tr><td>${esc(p.name)}</td><td>${esc(p.plain || '')}</td><td>${p.deployed ? badge('Succeeded', 'yes') : badge('none', 'not yet')}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">No rights profiles are known to this installation.</p>'}
-      <p class="muted">Profiles are set up in Azure when ScheduleIT is installed or updated; ask Invardia's support to add one. A profile that sends mail sends only from the one shared mailbox chosen when it is set up.</p>`;
+      <p class="muted">Profiles are set up in Azure when ScheduleIT is installed or updated; ask Invardia's support to add one. A profile that sends mail sends only from the one shared mailbox chosen when it is set up.</p><p>${infoBtn('azureJobRights')}</p>`;
   },
   async licence() {
     let e = null; try { e = await api('/api/edition'); } catch { }
@@ -2900,7 +2898,7 @@ const GS_FORMS = {
   },
   async support() {
     return `<p>Invardia's support works in your installation only as far as you allow: <b>none</b>, <b>read</b>, <b>troubleshoot</b> or <b>setup</b>. With troubleshoot or setup, support gets admin rights only during a support session, for at most 8 hours.</p>
-      <p class="muted">You choose the level in the Invardia portal, under your installation. A new level reaches ScheduleIT within about 15 minutes. It cannot be changed here.</p>`;
+      <p class="muted">You choose the level in the Invardia portal, under your installation. A new level reaches ScheduleIT within about 15 minutes. It cannot be changed here.</p><p>${infoBtn('supportLevel')}</p>`;
   },
 };
 // the saves: null = saved (or nothing to save), { stay } = saved, stay on the step (the server's install command), else the reasons
@@ -3049,6 +3047,31 @@ document.addEventListener('click', async e => {
 // the consequence of switching a security-reducing setting ON, shown in its confirmation (SETTING-INFO-1)
 // the switch-on confirmation from the catalogue (confirm.on: its note, else the risk) - SETTING-INFO-1
 const infoRisk = async key => { const s = await settingInfo(key); return s ? `<p class="warnbox">${esc(s.confirm?.on?.note || s.info.risk)}</p>` : ''; };
+// ---- SETTING-OFF-BAR-1 (framework, owner 2026-12-07: "it is important that all pages show if a setting is off"): ONE bar
+// at the top of every page that depends on a setting which is off - the ONE shared component is setting-off.js (the
+// mapping page -> settings -> text, and the bar); this only reads the states and draws it. The states are read from the
+// store on EVERY page load (GET /api/settings/off; nothing kept between loads), so the bar is gone on the next load after
+// the setting is turned on. The setting's name is its label in settings-catalog.json, the Settings page's own words.
+async function settingOffBar(v) {
+  const bar = $('#off-bar'); if (!bar) return;
+  const clear = () => { bar.innerHTML = ''; bar.classList.add('hidden'); };
+  if (!sitOff.hasPage(v)) { clear(); return; }
+  let f = null; try { f = await api('/api/settings/off'); } catch { clear(); return; }   // the page works without the bar
+  if (S.view !== v) return;   // the person moved on while it loaded
+  const c = cphNow(), items = sitOff.offItems(v, f, { nowMs: Date.now(), cphMinutes: c.getUTCHours() * 60 + c.getUTCMinutes(), repeatNow: w => !!windowAt(w, c) });
+  const labels = {}; for (const it of items) labels[it.key] = (await settingInfo(it.key))?.label || it.key;
+  if (S.view !== v) return;
+  bar.innerHTML = sitOff.offBarHtml(items, labels, can('SuperAdmin'));
+  bar.classList.toggle('hidden', !items.length);
+}
+// the bar's link opens the setting: a Settings card, a Get Started step, a server list or a job's Rules
+$('#off-bar')?.addEventListener('click', e => {
+  const a = e.target.closest('a[data-off-go]'); if (!a) return;
+  e.preventDefault();
+  const href = a.getAttribute('href'), [v, q] = href.slice(1).split('?'), p = new URLSearchParams(q || '');
+  history.replaceState(null, '', href); show(v);
+  const job = p.get('job'); if (v === 'jobs' && job && jobById(job)) { openDrawer(job); S.drawerTab = p.get('tab') || 'overview'; renderDrawer(); }
+});
 function areaOf(v) { const a = $(`#nav a[data-view="${v}"]`); return a ? a.closest('.area') : null; }
 function markNav(v) {
   $$('#nav a[data-view]').forEach(a => a.classList.toggle('active', a.dataset.view === v));
@@ -3155,6 +3178,7 @@ function show(v) {
   // ScheduleIT knows and its directory store, PEOPLE-SEARCH-1; the alert sender and recipients; users and roles)
   if (v === 'settings') showSettings(setWant);
   if (v === 'help') openHelp(); if (v === 'audit') loadAudit(); if (v === 'health') loadHealth(); if (v === 'secrel') loadSecRel(); render(); updateActionbar();
+  settingOffBar(v);   // SETTING-OFF-BAR-1: the settings this page depends on that are off, read from the store now
 }
 $('#today-search').oninput = renderToday; $('#today-hideok').onchange = renderToday;
 $('#jobs-search').oninput = renderJobs;

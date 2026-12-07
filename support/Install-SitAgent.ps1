@@ -1,5 +1,5 @@
 # Install-SitAgent.ps1 - installs the ScheduleIT agent on a server and enrolls it
-# Version: 1.1.6 (2026-12-01)
+# Version: 1.1.7 (2026-12-07)
 # Latest:  https://invardia.com/support/sit/Install-SitAgent.ps1
 #Requires -Version 7.5
 #Requires -RunAsAdministrator
@@ -16,7 +16,8 @@
     * signs YOU in through the browser (a SuperAdmin; Conditional Access applies) and enrolls the server with the code
     * downloads the agent package to C:\Program Files\ScheduleIT: the Invardia-signed release (the signature checked with
       Invardia's update key built into this script, then the archive's SHA-256; the agent from inside the archive).
-      An unsigned package is refused unless -AllowUnsigned (an install from before the signed channel).
+      An unsigned package is refused unless -AllowUnsigned (an install from before the signed channel). A Community
+      release is the public source tree: the agent is built from its files by the tree's own code, after those checks.
     * creates C:\ProgramData\ScheduleIT (SYSTEM + Administrators only) and the job folder(s) jobs may run from
     * waits until ScheduleIT has granted this server its access (caj-sit-updater), then starts the agent task
   -Channel canary (Invardia's internal test server only): this server takes every agent release FIRST, from its own
@@ -55,6 +56,54 @@ if ($Name -ne $env:COMPUTERNAME.ToLowerInvariant()) { throw "-Name '$Name' must 
 function Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function B64Url([byte[]]$b) { [Convert]::ToBase64String($b).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
 
+# ---- a Community release is the public source tree (1.1.7, l31 2026-12-07) -------------------------------------------
+# The signed archive the portal serves is Invardia's package (agent-<v>.zip inside) - or, a Community release, the public
+# source tree. Then the agent part is built from the tree's files by the VERIFIED tree's own
+# ScheduleIT.Common (ConvertFrom-SitPublicTree, 1.2.31+), after the signature, SHA-256 and size checks. Still one file
+# without modules.
+function Get-SitAgentTreeRoot {
+    # the folder of the expanded archive that holds the tree: its root, or its one top folder; $null when neither has VERSION
+    param([Parameter(Mandatory)][string]$Dir)
+    if (Test-Path -LiteralPath (Join-Path $Dir 'VERSION') -PathType Leaf) { return $Dir }
+    $top = @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction SilentlyContinue)
+    if ($top.Count -eq 1 -and $top[0].PSIsContainer -and (Test-Path -LiteralPath (Join-Path $top[0].FullName 'VERSION') -PathType Leaf)) { return $top[0].FullName }
+    $null
+}
+function Get-SitAgentTreeRefusal {
+    # is -Root ScheduleIT's public source tree of the SIGNED -Version (reads files only)? -> $null, or why not in plain words
+    # (the same rule as the installer's Get-SitInstallTreeRefusal and the release's Get-SitPublicTreeRefusal)
+    param([AllowEmptyString()][AllowNull()][string]$Root, [Parameter(Mandatory)][string]$Version)
+    if (-not $Root -or -not (Test-Path -LiteralPath (Join-Path $Root 'VERSION') -PathType Leaf)) { return 'it has no VERSION file at its root' }
+    $v = "$(Get-Content -LiteralPath (Join-Path $Root 'VERSION') -TotalCount 1)".Trim()
+    if ($v -ne $Version) { return "its VERSION says '$v', not the signed $Version" }
+    $cf = Join-Path $Root 'COMMIT'
+    $c = if (Test-Path -LiteralPath $cf -PathType Leaf) { "$(Get-Content -LiteralPath $cf -TotalCount 1)".Trim() } else { '' }
+    if ($c -notmatch '^[0-9a-f]{40}$') { return 'it names no source commit (COMMIT) - this Community release is older than the installer; it needs 1.2.31 or later' }
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'LICENSE') -PathType Leaf)) { return 'it has no LICENSE' }
+    foreach ($d in 'src', 'cloud', 'deploy') { if (-not (Test-Path -LiteralPath (Join-Path $Root $d) -PathType Container)) { return "it has no $d folder" } }
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'src/ScheduleIT.Common/ScheduleIT.Common.psm1') -PathType Leaf)) { return 'it has no src/ScheduleIT.Common' }
+    $null
+}
+function Get-SitAgentPartZip {
+    <# The agent part of the VERIFIED archive (-Expanded, unpacked): agent-<v>.zip inside a package; a Community release
+       (-Kind community, the signed manifest's kind) that is the public tree gets ONLY its agent part built into
+       <-WorkDir>\parts by the tree's own ScheduleIT.Common. Anything else stops, in plain words. -> the zip's path #>
+    param([Parameter(Mandatory)][string]$Expanded, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$WorkDir)
+    $zip = Join-Path $Expanded "agent-$Version.zip"
+    if (Test-Path -LiteralPath $zip -PathType Leaf) { return $zip }
+    if ($Kind -ne 'community') { throw "the signed archive has no agent-$Version.zip - not installing" }
+    $tree = Get-SitAgentTreeRoot -Dir $Expanded
+    $why = Get-SitAgentTreeRefusal -Root $tree -Version $Version
+    if ($why) { throw "the signed archive has no agent-$Version.zip and is not ScheduleIT's public source tree either ($why) - not installing" }
+    $Package = $tree; $out = Join-Path $WorkDir 'parts'
+    & {
+        Import-Module (Join-Path $Package 'src\ScheduleIT.Common\ScheduleIT.Common.psm1') -Force
+        $mod = @(Get-Module -Name ScheduleIT.Common) | Select-Object -Last 1
+        if (-not ($mod -and $mod.ExportedCommands.ContainsKey('ConvertFrom-SitPublicTree'))) { throw "ScheduleIT Community $Version is a source tree its own code cannot build the agent from - this Community release is older than the installer; it needs 1.2.31 or later" }
+        $null = ScheduleIT.Common\ConvertFrom-SitPublicTree -TreeDir $Package -OutDir $out -Version $Version -Part agent   # the release's own, by its module
+    }
+    Join-Path $out "agent-$Version.zip"
+}
 # ---- 1. this server's managed identity ----------------------------------------------------------------------------
 Step 'Finding this server''s managed identity'
 $kind = $null
@@ -116,7 +165,9 @@ Write-Host "    enrolled (identity $($en.principalId)); ScheduleIT is granting a
 
 # ---- 4. agent package -----------------------------------------------------------------------------------------------
 Step 'Downloading the agent package'
-$tmp = Join-Path ([IO.Path]::GetTempPath()) "sit-install-$PID"; New-Item -ItemType Directory -Force $tmp | Out-Null
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "sit-install-$PID"
+Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue   # never a folder left by an earlier run with the same PID (1.1.7)
+New-Item -ItemType Directory -Force $tmp | Out-Null
 $zip = Join-Path $tmp 'agent.zip'
 $r = Invoke-WebRequest -Uri "$Portal/api/agent/package$(if ($Channel -eq 'canary') { '?channel=canary' })" -Headers $api -OutFile $zip -PassThru
 $ver = "$($r.Headers['X-Sit-Version'])"; $seq = $null
@@ -134,8 +185,8 @@ if ("$($r.Headers['X-Sit-Format'])" -eq 'signed') {
     if ("$($m.product)" -ne 'scheduleit' -or "$($m.kind)" -notin 'code', 'community' -or "$($m.version)" -ne $ver) { throw "the signed manifest is $($m.product)/$($m.kind) $($m.version), not ScheduleIT $ver - not installing" }
     if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne "$($m.sha256)".ToUpperInvariant() -or ($m.size -and (Get-Item $zip).Length -ne [long]$m.size)) { throw 'the package is not the signed archive - not installing' }
     Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'a') -Force
-    $zip = Join-Path $tmp "a\agent-$ver.zip"
-    if (-not (Test-Path -LiteralPath $zip)) { throw "the signed archive has no agent-$ver.zip - not installing" }
+    # a package carries agent-<v>.zip; a Community release that is the public tree gets it built (1.1.7)
+    $zip = Get-SitAgentPartZip -Expanded (Join-Path $tmp 'a') -Version $ver -Kind "$($m.kind)" -WorkDir $tmp
     $want = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash; $seq = [long]$m.sequence
 } else {
     # a release from before the signed channel: only with -AllowUnsigned (an install that has no signed release yet)

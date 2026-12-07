@@ -44,10 +44,15 @@ function Get-SitInternalValues {
 #   (image-patch was here until 1.2.22: since 1.2.23 every install has its OWN id-sit-imagepatch and caj-sit-imagepatch,
 #   Invardia ruling 2026-12-05 - built-in roles on its own registry / caj-sit-* / ca-sit-web only, see Get-SitInstallRights)
 $script:SitInternalOnlyRoles = @('watch-apis', 'dismiss-riskyuser', 'intune-check', 'pkgsync', 'events', 'invardia-security-scan')
+# ... and the container jobs of those roles (1.2.31, REQUIREMENTS (h) tail): a customer's rights file is the SHIPPED one, which
+# no longer has the vendor-only roles, so their job names are not in it - a right on one of these jobs is dropped by name
+# (a test keeps this list equal to the jobs of the roles above in the full file)
+$script:SitInternalOnlyJobs = @('caj-sit-watch-apis', 'caj-sit-dismiss-riskyuser', 'caj-sit-intune-check', 'caj-sit-events')
 # the container jobs a CUSTOMER's image patch never holds a right on (Invardia ruling 2026-12-05): the support grant job -
 # a start with an override would run as id-sit-support, which may open the Support app's just-in-time admin
 $script:SitPatchExcludedJobs = @('caj-sit-support')
-# the image patch's built-in roles at a customer install (Invardia ruling 2026-12-05, point 1): nothing else is granted
+# the image patch's built-in roles at a customer install (Invardia ruling 2026-12-05, point 1): nothing else is granted. Since
+# 1.2.31 one of them is on its OWN job caj-sit-imagepatch (owner decision a5491fd1: the self-update) - never in the scope it patches
 $script:SitPatchRolesAllowed = @('AcrPull', 'Container Registry Tasks Contributor', 'Container Apps Jobs Contributor', 'Container Apps Contributor')
 # rights a CUSTOMER install only gets (their rights-file text says "customer installs"): the UPLINK secrets the updater
 # writes - the internal install's key and licence are Invardia's, never written by its updater (install review L1)
@@ -392,7 +397,7 @@ function Test-SitPatchRightAllowed {
     if ($name -notin $script:SitPatchRolesAllowed) { return $false }
     switch -Regex ($scope) {
         '^<acr>$' { return $name -in 'AcrPull', 'Container Registry Tasks Contributor' }
-        '^<caj>/(caj-sit-[a-z0-9-]+)$' { return $name -eq 'Container Apps Jobs Contributor' -and $Matches[1] -notin $script:SitPatchExcludedJobs -and $Matches[1] -ne 'caj-sit-imagepatch' }
+        '^<caj>/(caj-sit-[a-z0-9-]+)$' { return $name -eq 'Container Apps Jobs Contributor' -and $Matches[1] -notin $script:SitPatchExcludedJobs -and $Matches[1] -notin $script:SitInternalOnlyJobs }
         '^<ca>/ca-sit-web$' { return $name -eq 'Container Apps Contributor' }
     }
     $false
@@ -411,7 +416,7 @@ function Get-SitInstallRights {
         return $copy
     }
     $drop = @($copy.roles | Where-Object { $_.role -in $script:SitInternalOnlyRoles })
-    $dropJobs = @($drop | ForEach-Object { ("$($_.job)" -split '\s')[0] } | Where-Object { $_ -match '^caj-sit-[a-z0-9-]+$' })
+    $dropJobs = @(@($drop | ForEach-Object { ("$($_.job)" -split '\s')[0] } | Where-Object { $_ -match '^caj-sit-[a-z0-9-]+$' }) + $script:SitInternalOnlyJobs | Sort-Object -Unique)
     $keep = @(foreach ($r in @($copy.roles | Where-Object { $_.role -notin $script:SitInternalOnlyRoles })) {
         if ($r.PSObject.Properties['rights'] -and $r.rights -and $r.rights.PSObject.Properties['azure']) {
             $r.rights.azure = @(@($r.rights.azure) | Where-Object { -not ($_ -match '@<caj>/(caj-sit-[a-z0-9-]+)' -and $Matches[1] -in $dropJobs) })
@@ -1109,7 +1114,8 @@ function Invoke-SitColdStartCall {
 # (id-sit-updater), never the Invardia Support app
 function Get-SitWebAppDrift {
     <# Pure. What the portal's app registration lacks against what this release sets (the sign-in address, the API
-       address, the admin script's sign-in, the trigger role, the idtyp claim, the federated credential of id-sit-web).
+       address, the admin script's sign-in, the idtyp claim, the federated credential of id-sit-web; and the retired trigger
+       role ScheduleIT.Trigger must be gone, 1.2.31).
        Empty = nothing to change. #>
     param([Parameter(Mandatory)]$App, [Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$FicSubject, $Fics = @())
     $d = [System.Collections.Generic.List[string]]::new()
@@ -1118,10 +1124,33 @@ function Get-SitWebAppDrift {
     if ("$($App.web.logoutUrl)" -ne "$Url/.auth/logout") { $d.Add("the sign-out address $Url/.auth/logout") }
     if (-not $App.web.implicitGrantSettings.enableIdTokenIssuance) { $d.Add('ID tokens') }
     if (@($App.publicClient.redirectUris) -notcontains 'http://localhost') { $d.Add('the admin script''s sign-in http://localhost') }
-    if (-not @($App.appRoles | Where-Object { "$($_.id)" -eq 'b8d1c0a4-5f3e-4c2a-9d7b-1e6f0a2c3b4d' -and $_.isEnabled })) { $d.Add('the app role ScheduleIT.Trigger') }
+    if ((Get-SitTriggerRoleRemoval -AppRoles @($App.appRoles)).Present) { $d.Add('the removal of the retired app role ScheduleIT.Trigger') }
     if (-not @($App.optionalClaims.accessToken | Where-Object { "$($_.name)" -eq 'idtyp' })) { $d.Add('the idtyp claim') }
     if (-not @($Fics | Where-Object { "$($_.subject)" -eq $FicSubject })) { $d.Add('the federated credential of id-sit-web') }
     @($d)
+}
+function Get-SitTriggerRoleRemoval {
+    <# Pure. 1.2.31 (SEC-DEVIATION-1 b, Invardia code audit 2026-12-07): the remote trigger is gone, so its app role
+       ScheduleIT.Trigger (fixed id b8d1c0a4-...) leaves the portal's app registration. Entra refuses removing an ENABLED
+       app role, so a registration that still has it enabled is first PATCHed with the role disabled (Disable), then with
+       the role left out (Final). Every other app role is kept as it is. Present = the role is still there. #>
+    param($AppRoles = @())
+    $id = 'b8d1c0a4-5f3e-4c2a-9d7b-1e6f0a2c3b4d'
+    $all = @($AppRoles | Where-Object { $_ })
+    $isTrig = { param($r) "$(if ($r -is [System.Collections.IDictionary]) { $r['id'] } else { $r.id })" -eq $id }
+    $trig = @($all | Where-Object { & $isTrig $_ })
+    $final = @($all | Where-Object { -not (& $isTrig $_) })
+    $disable = $null
+    if (@($trig | Where-Object { $(if ($_ -is [System.Collections.IDictionary]) { $_['isEnabled'] } else { $_.isEnabled }) -eq $true }).Count) {
+        $disable = @(foreach ($r in $all) {
+            if (-not (& $isTrig $r)) { $r; continue }
+            $c = [ordered]@{}
+            if ($r -is [System.Collections.IDictionary]) { foreach ($k in $r.Keys) { $c[$k] = $r[$k] } } else { foreach ($pp in $r.PSObject.Properties) { $c[$pp.Name] = $pp.Value } }
+            $c['isEnabled'] = $false
+            [pscustomobject]$c
+        })
+    }
+    [pscustomobject]@{ Present = [bool]$trig.Count; Disable = $disable; Final = $final }
 }
 function Remove-SitSpOwner {
     <# The Invardia Support app is never owner of the portal's enterprise app (service principal) either (Invardia
@@ -1295,6 +1324,26 @@ function Assert-SitSupportSession {
     if ("$($Session['AppId'])".ToLowerInvariant() -ne "$($Profile.SupportAppId)".ToLowerInvariant()) { throw "the Support session signs in as app $($Session['AppId']), not the Invardia Support app recorded for environment '$($Profile.SupportHandle)' ($($Profile.SupportAppId)) - refused" }
 }
 
+function Get-SitProductionMismatch {
+    <# Pure (reads nothing). 1.2.31 (e), 2026-12-07 image-patch redeploy: a profile said production:true while the Support
+       app has the environment as DEVELOPMENT, so Connect-InvardiaSupport refused -Production with a bare message. The install
+       profile's "production" must follow the Support environment's kind (Production <-> true; Development / Test <-> false).
+       -Message = the connect script's refusal ("-Production given, but this environment is <Kind>" / "this is a PRODUCTION
+       environment"), or -SessionProduction = the kind an already connected session was opened as. -> the mismatch in plain
+       words, naming the profile file and the right value; $null when it is not a production mismatch. #>
+    param([Parameter(Mandatory)]$Profile, [AllowEmptyString()][string]$Message = '', [Nullable[bool]]$SessionProduction = $null)
+    $dir = try { Get-SitInstallsDir -Repo $(if ($Profile.Repo) { $Profile.Repo } else { $script:SitRepo }) } catch { 'internal\installs' }
+    $file = Join-Path $dir "$($Profile.Name).json"
+    $h = "$($Profile.SupportHandle)"
+    $say = { param([bool]$want, [string]$kind)
+        "The install profile $file says `"production`": $(([bool]$Profile.Production).ToString().ToLowerInvariant()), but Invardia's Support app has environment '$h' as $kind. Set `"production`": $($want.ToString().ToLowerInvariant()) in $file (the Support environment's kind decides; the installer records it from the environment it connects to) and run again - nothing was changed." }
+    if ($Message -match '-Production given, but this environment is (\w+)') { return (& $say $false "$($Matches[1].ToUpperInvariant()) (not production)") }
+    if ($Message -match '(?i)this is a PRODUCTION environment') { return (& $say $true 'PRODUCTION') }
+    if ($null -ne $SessionProduction -and [bool]$SessionProduction -ne [bool]$Profile.Production) {
+        return (& $say ([bool]$SessionProduction) $(if ($SessionProduction) { 'PRODUCTION (the Support session in this window was connected with -Production)' } else { 'a non-production environment (the Support session in this window was connected without -Production)' }))
+    }
+    $null
+}
 function Get-SitInstallAuth {
     <# Signs in for the install. internal -> the MFN management SPN (certificate, the bootstrap path). A customer -> the
        Invardia Support app (New-SitSupportProxy: every call recorded in the customer's audit log, SQL and Key Vault through
@@ -1315,18 +1364,32 @@ function Get-SitInstallAuth {
     if ("$Reason".Trim().Length -lt 3) { throw 'a customer deploy needs -Reason (shown to the customer in their audit log)' }
     $s = Get-SitSupportSession
     if (-not ($s -is [System.Collections.IDictionary]) -or "$($s['Environment'])" -ne $Profile.SupportHandle) {
-        if ($script:SitInstallSeam.Connect) { & $script:SitInstallSeam.Connect $Profile $Reason }
-        else {
-            # the Support app is connected in this window first (the installer), or - in the vendor's tree on the support
-            # host - connected here with Invardia's connect script
-            $ivc = Get-Variable -Scope Script -Name SitInternal -ValueOnly -ErrorAction SilentlyContinue
-            $connect = if ($ivc) { "$($ivc.SupportConnect)" } else { '' }
-            if (-not $connect -or -not (Test-Path -LiteralPath $connect)) { throw "no Invardia Support session for environment $($Profile.SupportHandle) in this window - connect it first (Connect-InvardiaSupport -Environment $($Profile.SupportHandle) -Production -Reason '<why>')" }
-            . $connect -Environment $Profile.SupportHandle -Production:([bool]$Profile.Production) -Reason $Reason
+        # 1.2.31 (e): a profile whose production flag is not the Support environment's kind is said in plain words - which
+        # file, which value - instead of the connect script's bare refusal (Get-SitProductionMismatch)
+        try {
+            if ($script:SitInstallSeam.Connect) { & $script:SitInstallSeam.Connect $Profile $Reason }
+            else {
+                # the Support app is connected in this window first (the installer), or - in the vendor's tree on the support
+                # host - connected here with Invardia's connect script
+                $ivc = Get-Variable -Scope Script -Name SitInternal -ValueOnly -ErrorAction SilentlyContinue
+                $connect = if ($ivc) { "$($ivc.SupportConnect)" } else { '' }
+                if (-not $connect -or -not (Test-Path -LiteralPath $connect)) { throw "no Invardia Support session for environment $($Profile.SupportHandle) in this window - connect it first (Connect-InvardiaSupport -Environment $($Profile.SupportHandle)$(if ($Profile.Production) { ' -Production' }) -Reason '<why>')" }
+                . $connect -Environment $Profile.SupportHandle -Production:([bool]$Profile.Production) -Reason $Reason
+            }
+        } catch {
+            $why = Get-SitProductionMismatch -Profile $Profile -Message "$($_.Exception.Message)"
+            if ($why) { throw $why }
+            throw
         }
         $s = Get-SitSupportSession
     }
     Assert-SitSupportSession -Profile $Profile -Session $s
+    # a session connected before (the installer's window) carries the kind it was connected as: a profile that says otherwise
+    # is said, never silently used for the next connect
+    if ($s.Contains('Production') -and $null -ne $s['Production'] -and [bool]$s['Production'] -ne [bool]$Profile.Production) {
+        $msg = Get-SitProductionMismatch -Profile $Profile -SessionProduction ([bool]$s['Production'])
+        if (Get-Command Write-SitLog -ErrorAction SilentlyContinue) { Write-SitLog $msg WARN } else { Write-Warning $msg }
+    }
     $auth = New-SitSupportProxy -TenantId $Profile.TenantId -AppId "$($s['AppId'])" -Reason ($Reason.Trim())
     $oid = $null
     if ($ResolveObjectId) {

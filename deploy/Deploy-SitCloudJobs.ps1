@@ -372,6 +372,7 @@ if ($cloud.Contains('sit-watcher')) {
 # customer never has is no "not granted" warning every 15 min (three customer installs, 2026-12-06)
 if ($cloud.Contains('sit-updater')) { $cloud['sit-updater'].extraEnv = @($cloud['sit-updater'].extraEnv) + @(@{ name = 'SIT_DEPLOYED_JOBS'; value = (@($jobsToDeploy | ForEach-Object { "$($_.containerJob)" } | Where-Object { $_ } | Sort-Object -Unique) -join ',') }) }
 $acaReadBack = [System.Collections.Generic.List[string]]::new()   # ACA-WRITE-API-1 pt 3: event jobs whose scale rule did not read back with its identity
+$imgSet = [ordered]@{}   # job -> the image this deploy set (1.2.31 review M1: read back and recorded after the loop)
 foreach ($j in $jobsToDeploy) {
     # the job list is the source (job.cloud.script / .identity, shown in the portal); the table above is the fallback
     $c = $cloud[$j.id]
@@ -460,6 +461,9 @@ foreach ($j in $jobsToDeploy) {
     }
     # the shared runner's command: its own script in the image (/app/runner), never released code (the image's isolation design)
     if ($isShared) { $body.properties.template.containers[0].command = @('pwsh', '-NoProfile', '-NonInteractive', '-File', '/app/runner/Invoke-SitSharedRunner.ps1') }
+    # the image patch's image records on caj-sit-updater (sit-img-*, 1.2.31 review M1) are carried over the PUT until the updater
+    # has copied them (a PUT replaces the tags)
+    if ($have -and $have.tags) { foreach ($tp in $have.tags.PSObject.Properties) { if ($tp.Name -like 'sit-img-*') { $body.tags[$tp.Name] = "$($tp.Value)" } } }
     if ($j.Contains('environmentId')) { $body.properties.workloadProfileName = 'Consumption' }
     # a job's environment cannot change in place: one that sits in another environment is deleted first - only when none of
     # its executions runs - then created again (its secrets were read above and are carried into the new one)
@@ -471,7 +475,8 @@ foreach ($j in $jobsToDeploy) {
         for ($w = 0; $w -lt 30; $w++) { Start-Sleep 10; $g = $null; try { $g = Invoke-SitRest -Uri "$jobUri`?api-version=$api" -Auth $auth -MaxRetries 1 } catch { }; if (-not $g) { break } }
     }
     Invoke-SitRest -Method PUT -Uri "$arm$rgId/providers/Microsoft.App/jobs/$name`?api-version=$api" -Body $body -Auth $auth | Out-Null
-    Write-SitLog "$name -> $($cfgBlock.triggerType) $(if ($cfgBlock.scheduleTriggerConfig) { $cfgBlock.scheduleTriggerConfig.cronExpression + ' UTC' } elseif ($cfgBlock.eventTriggerConfig) { "queue $($j.schedule.queue)" }) image $Tag identity $($c.identity)" OK
+    $imgSet[$name] = $body.properties.template.containers[0].image   # read back and recorded after the loop (1.2.31 review M1)
+    Write-SitLog "$name ->$($cfgBlock.triggerType) $(if ($cfgBlock.scheduleTriggerConfig) { $cfgBlock.scheduleTriggerConfig.cronExpression + ' UTC' } elseif ($cfgBlock.eventTriggerConfig) { "queue $($j.schedule.queue)" }) image $Tag identity $($c.identity)" OK
     # ACA-WRITE-API-1 pt 3 (owner 2026-12-06): after a trigger / scale-rule write, the rule's identity is READ BACK with a
     # GET at 2025-01-01 and logged; a rule without it would never start an execution, with no error anywhere
     if ($cfgBlock.eventTriggerConfig -and -not (Test-SitDryRun)) {
@@ -506,6 +511,23 @@ foreach ($j in $jobsToDeploy) {
         if (-not (Test-SitDryRun)) { Confirm-SitRoleAssignment -Scope $jobScope -PrincipalId $updP -RoleDefinitionId $rd[0].id -RoleName $rn -Auth $auth | Out-Null }
         Write-SitLog "$($sr.Id): $rn on $name (read back) - $(if ($sr.Role -eq 'updater') { 'it keeps the run limit on every update' } else { 'the image patch may move its image (only its image)' })" OK
     }
+}
+# the image records (1.2.31 review M1): each job whose image READS BACK as set, with the base its image was built on - the
+# FROM pin of this run's build context (cloud/Dockerfile, cloud/Dockerfile.pkgrun); -SkipBuild = images built earlier, their
+# base not known here (the heartbeat then leaves those jobs out, never reports an older record). releases/running-images.json.
+if ($imgSet.Count) {
+    try {
+        $recBase = @{ 'sit-jobs' = ''; 'sit-pkgrun' = '' }
+        if (-not $SkipBuild) { $recBase['sit-jobs'] = Get-SitDockerfileBase (Get-Content -LiteralPath (Join-Path $repo 'cloud\Dockerfile') -Raw); $recBase['sit-pkgrun'] = Get-SitDockerfileBase (Get-Content -LiteralPath (Join-Path $repo 'cloud\Dockerfile.pkgrun') -Raw) }
+        $onImg = @{}
+        foreach ($n in @($imgSet.Keys)) {
+            $rb = try { "$((Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/jobs/$n`?api-version=2025-01-01" -Auth $auth).properties.template.containers[0].image)" } catch { '' }
+            if ($rb -ne $imgSet[$n]) { Write-SitLog "image record: $n does not read back on $($imgSet[$n]) ('$rb') - not recorded" WARN; continue }
+            if (-not $onImg.ContainsKey($rb)) { $onImg[$rb] = [System.Collections.Generic.List[string]]::new() }; $onImg[$rb].Add($n)
+        }
+        $recs = @(foreach ($im in $onImg.Keys) { $rp = ($im -split '/', 2)[1] -split ':', 2; New-SitImageRecord -Repo $rp[0] -Tag $rp[1] -Base "$($recBase[$rp[0]])" -Components @($onImg[$im]) -By 'Deploy-SitCloudJobs' })
+        if ($recs) { $null = Update-SitImageRecordBlob -Account $base.storageAccount -Auth $auth -Records $recs; Write-SitLog "image records: $(@($recs | ForEach-Object { "$($_.repo):$($_.tag) on $(if ($_.base) { $_.base.Substring(0, 19) } else { 'an unknown base (-SkipBuild)' }) x$(@($_.components).Count)" }) -join '; ')" OK }
+    } catch { Write-SitLog "image records NOT written ($(("$($_.Exception.Message)" -split "`n")[0])) - the heartbeat may report earlier images for these jobs; re-run the deploy" ERROR }
 }
 if ($acaReadBack.Count) { throw "ACA-WRITE-API-1: $($acaReadBack.Count) event job(s) did not read back with the scale rule's identity - their queue trigger would start nothing: $($acaReadBack -join ' | ')" }
 # the profiles whose shared runner is deployed: the portal offers only those (deploy/Deploy-SitWeb.ps1 -> SIT_RIGHTS_PROFILES)

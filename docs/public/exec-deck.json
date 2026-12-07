@@ -1,5 +1,5 @@
 {
-  "$comment": "EXEC-DECK content for ScheduleIT (Invardia REQUIREMENTS ch 1 EXEC-DECK; framework SIT-PUBLIC-1). Same shape as data/exec-decks/<product>.json of the other products. Refreshed for ScheduleIT 1.2.28 (2026-12-06): facts only from docs/FEATURES.md and RELEASENOTES.md of that release, worded to match the catalogue entry. Prices, edition names, limits and links come from the catalogue at build time. Screenshots: the names the product-pages hand-over delivers (synthetic data, captured on the test runner). Source: docs/public/exec-deck.json in the ScheduleIT repo.",
+  "$comment": "The executive deck content for ScheduleIT, in the same shape as the other products' executive decks. Facts only from docs/FEATURES.md and RELEASENOTES.md, worded to match the catalogue entry. Prices, edition names, limits and links come from the catalogue at build time. Screenshots: the names the product-pages hand-over delivers (synthetic data, captured on the test runner). Source: docs/public/exec-deck.json in the ScheduleIT repo.",
   "product": "scheduleit",
   "version": "1.0",
   "audience": "Business and IT leaders (CEO, CIO, CISO) deciding on ScheduleIT.",
@@ -49,10 +49,10 @@
   "editions": {
     "title": "Start free, grow into Pro",
     "points": {
-      "community": ["Free: a complete scheduler on up to 2 of your own Windows servers", "Jobs, schedules, groups, retries and chains", "The Today board, live logs, history and mail alerts", "The same security as Pro"],
+      "community": ["Free: a complete scheduler on your own Windows servers", "Jobs, schedules, groups, retries and chains", "The Today board, live logs, history and mail alerts", "The same security as Pro"],
       "pro-single-tenant": ["Script packages with versions and two-person approval", "Jobs in Azure, each with its own identity and only the rights it needs", "Advanced alerting and run with options", "5 Windows servers included; extra servers in packs of 10; jobs in Azure are not counted"]
     },
-    "notes": "Security is never the upsell: script approval, no stored passwords, package isolation, roles and audit, automatic security updates and signed releases are in both editions. The free Community edition installs today, with the same installer as Pro and no license. Pro counts only the Windows servers that run jobs; jobs in Azure are not counted."
+    "notes": "Security is never the upsell: script approval, no stored passwords, package isolation, roles and audit, automatic security updates and signed releases are in both editions. The Community edition is coming soon. Pro counts only the Windows servers that run jobs; jobs in Azure are not counted."
   },
   "trust": {
     "title": "Security in every edition",
@@ -77,6 +77,6 @@
   },
   "start": {
     "title": "How to start",
-    "notes": "A simple path: an online demo, then a quote for Pro, or the free Community edition, installed in your own Azure."
+    "notes": "A simple path: an online demo, then a quote for Pro, or the free Community edition when it is ready to install."
   }
 }

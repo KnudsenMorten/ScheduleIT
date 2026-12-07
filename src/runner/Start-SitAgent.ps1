@@ -169,7 +169,11 @@ function Update-Agent {
     if ($myRing -eq "$($part.Ring)" -and $part.Sequence -lt $mySeq) { Log "update $($rel.version) REFUSED: signed sequence $($part.Sequence) is lower than the installed $mySeq (ring $myRing)" 'ERROR'; return }
     $zip = $part.Zip; $h = $part.Sha256
     Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x') -Force
-    & robocopy.exe (Join-Path $tmp 'x') $here /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+    # a Community agent part has no jobs\ folder (the public tree holds no server job scripts, l31): the install's own jobs\
+    # folder - an allowed script root - is then kept, never mirrored away
+    $xd = if (Test-Path -LiteralPath (Join-Path (Join-Path $tmp 'x') 'jobs') -PathType Container) { @() } else { @('/XD', (Join-Path $here 'jobs')) }
+    if ($xd -and (Test-Path -LiteralPath (Join-Path $here 'jobs') -PathType Container)) { Log "update $($rel.version): the release has no jobs\ folder (a Community release) - the existing jobs\ scripts in $(Join-Path $here 'jobs') were kept and are no longer updated by the release" 'WARN' }
+    & robocopy.exe (Join-Path $tmp 'x') $here /MIR @xd /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { Log "update $($rel.version) copy failed (robocopy $LASTEXITCODE)" 'ERROR'; return }
     Set-Content -LiteralPath (Join-Path $here 'VERSION') -Value $rel.version
     Set-Content -LiteralPath (Join-Path $here 'PACKAGE.sha256') -Value $h   # the installed package, in the heartbeat (the canary gate compares it)
@@ -290,7 +294,7 @@ function Invoke-Commands {
             switch ($c.Action) {
                 { $_ -in 'run', 'rerun', 'chain', 'dryrun' } {   # dryrun (phase 4): an older agent refuses it as an unknown action - never a real run
                     if ($state.paused) { throw "server $hostName is PAUSED in ScheduleIT - resume it under Servers first" }
-                    # EDITIONS-1: run with options, a dry run and a start by the remote trigger need Pro; run now of any job does not
+                    # EDITIONS-1: run with options and a dry run need Pro; run now of any job does not (the remote trigger is gone, 1.2.31)
                     $rp = if ($c.PSObject.Properties['Params'] -and $c.Params) { $c.Params | ConvertFrom-Json -AsHashtable } else { $null }
                     $why = Test-SitEditionRun -Action "$($c.Action)" -Params $rp -RequestedBy "$($c.RequestedBy)" -State { Get-SitEditionNow -Account $acct }   # read only for a Pro run type
                     if ($why) { throw $why }

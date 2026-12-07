@@ -120,6 +120,36 @@ function Get-SitPatchWakeDecision {
         Line = "image-only release $v`: $(if ($failedNow) { "caj-sit-imagepatch failed ($($Record.Why)) - woken again" } else { 'waking caj-sit-imagepatch' }) (wake $($wakes + 1) of $MaxWakes)" }
 }
 
+$script:SitSelfStateBlob = 'imagepatch-self.json'
+function ConvertFrom-SitSelfUpdateTag {
+    <# caj-sit-updater's tags -> the image patch job's last SELF-UPDATE (1.2.31 (f), owner decision a5491fd1): { sequence;
+       state started|ok|failed|rolledback; commit; prev; why; atUtc } or $null (pure). The job writes sit-patch-self =
+       '<sequence>;<state>;<commit>' + -prev / -why / -at. Twin: deploy/image-patch/Invoke-SitImagePatch.ps1
+       ConvertFrom-SitSelfTag (a test keeps them equal). #>
+    param($Tags)
+    $get = { param($k) if ($Tags -is [System.Collections.IDictionary]) { if ($Tags.Contains($k)) { "$($Tags[$k])" } } elseif ($Tags -and $Tags.PSObject.Properties[$k]) { "$($Tags.$k)" } }
+    if ("$(& $get 'sit-patch-self')" -notmatch '^(\d{1,12});(started|ok|failed|rolledback);([0-9a-f]{7,40})$') { return $null }
+    [ordered]@{ sequence = [long]$Matches[1]; state = $Matches[2]; commit = $Matches[3]; prev = "$(& $get 'sit-patch-self-prev')"; why = "$(& $get 'sit-patch-self-why')"; atUtc = "$(& $get 'sit-patch-self-at')" }
+}
+function Sync-SitSelfUpdateState {
+    <# The updater's copy of the image patch job's self-update record (1.2.31 (f)): caj-sit-updater's own tags ->
+       releases/imagepatch-self.json, which the watcher turns into the heartbeat's setupStep image-patch-self. Written only
+       when it changed; a failed or rolled-back self-update is said as an ERROR line once (the job itself reports
+       "self-update refused / rolled back"). Seams: -ReadTags, -ReadState, -WriteState. -> @{ Lines; State } #>
+    param([Parameter(Mandatory)][scriptblock]$ReadTags, [Parameter(Mandatory)][scriptblock]$ReadState, [Parameter(Mandatory)][scriptblock]$WriteState)
+    $lines = [System.Collections.Generic.List[object]]::new()
+    $s = ConvertFrom-SitSelfUpdateTag (& $ReadTags)
+    if (-not $s) { return @{ Lines = @(); State = $null } }
+    $old = try { & $ReadState } catch { $null }
+    $same = $old -and "$($old.sequence)" -eq "$($s.sequence)" -and "$($old.state)" -eq "$($s.state)" -and "$($old.atUtc)" -eq "$($s.atUtc)"
+    if (-not $same) {
+        & $WriteState $s
+        $lines.Add(@{ Level = $(switch ($s.state) { 'ok' { 'OK' } 'started' { 'INFO' } default { 'ERROR' } })
+            Text = "image patch self-update (release sequence $($s.sequence), $($s.commit)): $($s.state)$(if ($s.why -and $s.why -ne '-') { " - $($s.why)" })" })
+    }
+    @{ Lines = @($lines); State = $s }
+}
+
 function Invoke-SitImagePatchStep {
     <# The updater's step, every run, after the pull (customer installs: SIT_IMAGEPATCH_QUEUE is set by the deploy).
        -Pull: Get-SitLastPull (what Invoke-SitProPull saw this run). -ReadRecord / -SendWake / -ReadState / -WriteState: seams

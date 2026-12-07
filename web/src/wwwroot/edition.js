@@ -119,7 +119,7 @@
       <div>Status</div><div class="muted">${esc(ED.reason || '')}</div></div>
       ${trialText() ? `<p class="warnbox">${trialText()}</p>` : ''}${ED.waiting ? `<p class="warnbox">${esc(WAITING)}</p>` : ''}${ED.unreadable ? `<p class="warnbox">${esc(UNREADABLE)}</p>` : ''}${ED.pro || ED.waiting || ED.unreadable || ED.edition === 'unknown' ? '' : `<p class="muted">${esc(ED.lapsed
         ? 'Your ScheduleIT Pro licence has ended. Nothing was deleted and nothing that runs was stopped: your jobs keep running as they are. New Pro settings and Pro actions need the licence again.'
-        : 'ScheduleIT Community is a complete scheduler on up to 2 of your own Windows servers. ScheduleIT Pro adds script packages, Azure jobs, advanced scheduling and alerting, and run with options. The remote trigger is off (a replacement is being designed).')}</p>`}`;
+        : 'ScheduleIT Community is a complete scheduler on up to 2 of your own Windows servers. ScheduleIT Pro adds script packages, Azure jobs, advanced scheduling and alerting, and run with options.')}</p>`}`;
   }
   async function load() {
     try { ED = await api('/api/edition'); } catch { return; }

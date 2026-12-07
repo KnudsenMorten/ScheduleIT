@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "product": "scheduleit",
-  "version": "1.2.30",
+  "version": "1.2.31",
   "builtUtc": "2026-12-05T00:00:00Z",
   "docBase": "https://invardia.com/docs/sit/settings/",
   "note": "Framework 12.9 SETTING-INFO-1: the ONE source of the More info panels and switch-on confirmations in the ScheduleIT portal, in Invardia's settings catalogue shape (schema 1). ScheduleIT is internal only: the portal shows the text inline and links no invardia.com page until PublicDocs is switched on (app.js).",
@@ -185,6 +185,74 @@
         "requires": "The SuperAdmin role. A mailbox that exists in your organisation.",
         "recommended": "Default: not set. Recommended: a mailbox that ScheduleIT has no reason ever to send from, such as a team's shared mailbox.",
         "docUrl": "https://invardia.com/docs/sit/settings/mailScopeProbe/"
+      }
+    },
+    {
+      "key": "jobAlertQuiet",
+      "label": "Quiet hours and digest only",
+      "where": "Jobs > a job > Rules > Alerts",
+      "route": "/api/commands",
+      "type": "text",
+      "default": "No quiet hours; a mail per alert",
+      "edition": "pro",
+      "info": {
+        "what": "Per job: hours in which its alert mails are held, and whether it mails only the 07:00 daily digest instead of one mail per alert.",
+        "enabled": "Quiet hours: an alert about the job in those hours is held and mailed when they end. Digest only: no mail per failure, the job's alerts come in the 07:00 daily digest.",
+        "disabled": "Without quiet hours or digest only (the default): every alert about the job is mailed when it happens.",
+        "risk": "A failure can wait hours before anyone hears of it. Every alert is still recorded and listed under Health. Reversible: clear the hours or untick digest only.",
+        "requires": "The Operator role, ScheduleIT Pro (advanced alerting).",
+        "recommended": "Default: none. Recommended: none for jobs that must work every day; quiet hours only for a job whose night-time failures can wait for the morning.",
+        "docUrl": "https://invardia.com/docs/sit/settings/jobAlertQuiet/"
+      }
+    },
+    {
+      "key": "packageApproval",
+      "label": "Two-person package approval",
+      "where": "Get Started > Administrators (also Packages)",
+      "type": "boolean",
+      "default": "On: a second SuperAdmin approves",
+      "info": {
+        "what": "Decides whether a package version needs a second SuperAdmin's approval, or whether the person who saved it may approve it too (one-person approval).",
+        "enabled": "On (the default): a saved version runs only after another SuperAdmin approved it with MFA.",
+        "disabled": "One-person approval: a SuperAdmin may approve their own version; the approval is marked as a single-admin approval.",
+        "risk": "With one-person approval nobody else checks a script before your servers run it. It exists for an installation with only one administrator. Reversible.",
+        "requires": "Switched on or off by Invardia's support at your request; it cannot be changed in the portal.",
+        "recommended": "Default: on. Recommended: on, with at least two SuperAdmins (Settings > Users & roles).",
+        "docUrl": "https://invardia.com/docs/sit/settings/packageApproval/"
+      }
+    },
+    {
+      "key": "supportLevel",
+      "label": "Support access",
+      "where": "Get Started > Support access (changed in the Invardia portal)",
+      "type": "enum",
+      "default": "As chosen in the Invardia portal",
+      "info": {
+        "what": "How much Invardia's support may do in your installation: none, read, troubleshoot or setup.",
+        "enabled": "Read, troubleshoot or setup: support may look into a problem; with troubleshoot or setup it gets admin rights only during a support session you allow, for at most 8 hours.",
+        "disabled": "None: Invardia's support has no access and cannot look into a problem in your installation.",
+        "risk": "A higher level lets support act in your installation during a session you allow; every action is audited. Reversible at any time in the Invardia portal; a new level reaches ScheduleIT within about 15 minutes.",
+        "requires": "Changed in the Invardia portal, under your installation. Every edition.",
+        "recommended": "Default: the level chosen for your installation in the Invardia portal. Recommended: read, and troubleshoot for the time a support case is open.",
+        "docUrl": "https://invardia.com/docs/sit/settings/supportLevel/"
+      }
+    },
+    {
+      "key": "azureJobRights",
+      "label": "Rights for Azure jobs",
+      "where": "Get Started > Rights for Azure jobs",
+      "route": "/api/rights-profiles",
+      "type": "list",
+      "default": "None set up",
+      "edition": "pro",
+      "info": {
+        "what": "The rights profiles a job that runs in Azure may use. Each profile decides what such a job may reach.",
+        "enabled": "With a profile set up: New job offers In Azure, and a container package can run there with that profile's rights.",
+        "disabled": "None set up: every job runs on your own servers; a job cannot be added to run in Azure.",
+        "risk": "A profile gives every Azure job that uses it the same rights: choose the smallest profile a job needs. Profiles are added when ScheduleIT is installed or updated.",
+        "requires": "ScheduleIT Pro. Set up by the installer or by Invardia's support at your request.",
+        "recommended": "Default: none. Recommended: only the profiles your Azure jobs need.",
+        "docUrl": "https://invardia.com/docs/sit/settings/azureJobRights/"
       }
     }
   ]

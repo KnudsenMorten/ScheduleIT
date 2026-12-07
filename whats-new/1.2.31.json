@@ -1,0 +1,42 @@
+{
+  "version": "1.2.31",
+  "date": "2026-12-07",
+  "type": "feature",
+  "summary": "The free Community edition installs from its public download, every page says when a setting it depends on is off, and the security image update keeps itself current.",
+  "new": [
+    {
+      "title": "Community installs from its public download",
+      "text": "The installer and the server installer build ScheduleIT Community from the signed public release after checking its signature, so a Community installation and its servers install and update from the same code anyone can read."
+    },
+    {
+      "title": "A bar when a setting is off",
+      "text": "Today, Jobs, History, Packages, Servers and Health show one bar at the top when a setting the page depends on is off - what it means on that page and a link that opens the setting."
+    },
+    {
+      "title": "The security image update keeps itself current",
+      "text": "The job that applies Microsoft's security image updates first updates its own image from the signed release, checks its own definition afterwards and puts it back if anything else changed."
+    },
+    {
+      "title": "More in the status report",
+      "text": "The installation now reports its licence state (valid, in grace, expired), the Microsoft base image each part runs, and how many of your scheduled runs started, succeeded, failed or were missed in the last 24 hours."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Licence renewals now arrive",
+      "text": "An installation now asks for its licence again when Invardia replaces it, before it ends and in its grace period, so a renewed or upgraded licence is picked up by itself. Before, it never asked again after the first claim."
+    },
+    {
+      "title": "The remote trigger is removed",
+      "text": "The unused remote trigger and its sign-in role are removed from the portal and the app registration, so ScheduleIT offers no app-only entry point."
+    },
+    {
+      "title": "A new licence counts at once",
+      "text": "The first update run that brings a licence now shows the edition straight away instead of on the next run."
+    },
+    {
+      "title": "Install fixes",
+      "text": "The installer checks the base images again, and says in plain words when an installation's production setting does not match its support environment."
+    }
+  ]
+}

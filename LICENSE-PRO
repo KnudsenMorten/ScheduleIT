@@ -19,13 +19,11 @@ PRO COMPONENTS (switched off in the Community edition)
   cloud/jobs/sit/Invoke-SitPackageRun.ps1
   cloud/runner/Invoke-SitSharedRunner.ps1
   cloud/runner/Test-SitIsolation.ps1
-  deploy/Grant-SitTrigger.ps1
   src/ScheduleIT/ScheduleIT.Cloud.ps1
   src/ScheduleIT/ScheduleIT.Package.ps1
   src/cli/ScheduleIT.PackageCli.ps1
   web/src/Convert.cs
   web/src/Packages.cs
-  web/src/RemoteTrigger.cs
   cloud/jobs/sit/Invoke-SitCommands.ps1 (the Pro parts, switched by the licence)
   cloud/jobs/sit/Invoke-SitWatcher.ps1 (the Pro parts, switched by the licence)
   cloud/runner/Invoke-SitCloudJob.ps1 (the Pro parts, switched by the licence)

@@ -23,7 +23,8 @@ function Get-SitPatchScopeFromRights($Rights) {
     $role = @($Rights.roles | Where-Object role -eq 'image-patch')[0]
     if (-not $role) { throw 'the rights file has no role image-patch' }
     [pscustomobject]@{
-        Jobs = @($role.rights.azure | Where-Object { $_ -match '^Container Apps Jobs Contributor@<caj>/(caj-sit-[a-z0-9-]+)$' } | ForEach-Object { $Matches[1] } | Sort-Object -Unique)
+        # never caj-sit-imagepatch: its right on itself is the self-update's (1.2.31, owner decision a5491fd1), it never patches itself
+        Jobs = @($role.rights.azure | ForEach-Object { "$_" -replace '\s*\[[^\]]*\]\s*$', '' } | Where-Object { $_ -match '^Container Apps Jobs Contributor@<caj>/(caj-sit-[a-z0-9-]+)$' } | ForEach-Object { $Matches[1] } | Where-Object { $_ -ne 'caj-sit-imagepatch' } | Sort-Object -Unique)
         Apps = @($role.rights.azure | Where-Object { $_ -match '^Container Apps Contributor@<ca>/(ca-sit-[a-z0-9-]+)$' } | ForEach-Object { $Matches[1] } | Sort-Object -Unique)
     }
 }

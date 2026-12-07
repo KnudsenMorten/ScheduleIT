@@ -44,6 +44,8 @@
 <main>
   <!-- the 60-day trial (SITE-PARITY-1 row 4, 1.2.29): its end date and days left, then that it ended (edition.js) - only for a trial licence -->
   <div id="trial-banner" class="warnbox trial-banner hidden" role="status" aria-live="polite"></div>
+  <!-- SETTING-OFF-BAR-1: ONE bar when a setting this page depends on is off (setting-off.js; app.js settingOffBar) -->
+  <div id="off-bar" class="off-bar hidden" role="note" aria-label="Settings that are off" aria-live="polite"></div>
   <!-- NO-SILENT-ACTION-1: commands still waiting for a server, and those refused or failed (app.js drawCmdStrip) -->
   <div id="cmd-strip" class="cmd-strip hidden" role="status" aria-live="polite"></div>
   <!-- multi-select action bar: shared by Today and Jobs (tick jobs or a whole group, or right-click a job) -->
@@ -173,7 +175,7 @@
   <section id="view-packages" class="view hidden">
     <div class="card">
       <h3>Script packages</h3>
-      <p class="muted">A package is a script (or a library of functions) with its manifest. Every saved version is checked automatically. A second SuperAdmin approves it with MFA before any server can run it. A saved version never changes: an edit is a new version.</p>
+      <p class="muted">A package is a script (or a library of functions) with its manifest. Every saved version is checked automatically. A second SuperAdmin approves it with MFA before any server can run it. A saved version never changes: an edit is a new version. <button type="button" class="ghost info-btn" data-info="packageApproval" aria-expanded="false">More info</button></p>
       <div class="bar"><button id="pk-new" class="primary dev-only">＋ New package</button><button id="pk-upload" class="dev-only">⇪ Upload .ps1 or .zip</button><button id="pk-convert" class="dev-only">⇄ Convert a script…</button><input type="file" id="pk-file" accept=".ps1,.zip" class="hidden"><span class="grow"></span><span id="pk-mode" class="muted"></span><button id="pk-refresh" class="ghost">⟳</button></div>
       <table class="grid" id="pk-table"></table>
     </div>
@@ -366,6 +368,7 @@
   <span class="st-pref" title="How numbers are written for you, kept in this browser only. Exports keep plain numbers."><span>Numbers</span><select id="numfmt" data-ss data-ss-ph="Search formats" aria-label="Number format"></select></span>
   <span id="st-tz" class="muted"></span></footer>
 <script src="/portal-core.js"></script>
+<script src="/setting-off.js"></script>
 <script src="/app.js"></script>
 <script src="/edition.js"></script>
 <script type="module" src="/help.js"></script>

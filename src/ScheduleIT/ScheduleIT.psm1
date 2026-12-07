@@ -614,7 +614,7 @@ function Invoke-SitListEdit {
             $c = $src | ConvertTo-Json -Depth 20 | ConvertFrom-Json -AsHashtable
             $c.id = $new; $c.name = if ($Edit.newName) { [string]$Edit.newName } else { "$($src.name) (copy)" }; $c.enabled = $false
             $c.Remove('enabledSinceUtc'); $c.source = @{ clonedFrom = $src.id }
-            $c.Remove('triggers')   # the remote trigger is off (1.2.23): its allow-list is never copied to a new job
+            $c.Remove('triggers')   # the remote trigger is gone (1.2.31): a list saved before is never copied to a new job
             $List.jobs = @($List.jobs) + $c
             return "clone $($src.id) -> $new (deactivated)"
         }
@@ -685,11 +685,6 @@ function Invoke-SitListEdit {
                 if ($j.policy.Count -eq 0) { $j.Remove('policy') }
             }
             return "set-policy $($JobIds -join ',') : $(@($Edit.policy.Keys) -join ', ')"
-        }
-        'set-triggers' {
-            $j = Need $JobIds[0]
-            $j.triggers = @(@($Edit.triggers) | Where-Object { $_ } | ForEach-Object { @{ principalId = "$($_.principalId)".ToLowerInvariant(); name = "$($_.name)".Trim() } })
-            return "set-triggers $($j.id): $(@($j.triggers).Count) identity(ies) may trigger it remotely"
         }
         'set-maintenance' {
             if (-not $List.rules.Contains('maintenance')) { $List.rules.maintenance = @() }
@@ -975,7 +970,7 @@ function Get-SitSetupSteps {
     # the one-time setup steps of this install (heartbeat setupSteps; Invardia task 53BC31B0). Pure: the watcher passes
     # what it read. state ok | missing | n/a | unknown; key ^[a-z0-9]+(-[a-z0-9]+)*$; detail <= 200.
     param([hashtable]$List, [object[]]$Runs = @(), [object[]]$Agents = @(), [object[]]$Alerts = @(), $PortalOk, [string]$AlertFrom,
-        $LastMailFailedUtc, [datetime]$NowUtc = [datetime]::UtcNow)
+        $LastMailFailedUtc, [datetime]$NowUtc = [datetime]::UtcNow, $ImagePatchSelf)
     $at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     $step = { param($k, $t, $s, $how, $d) [ordered]@{ key = $k; title = $t; state = $s; how = $how; since = '1.1.0'; checkedAt = $at; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) } }
     $jobs = @(if ($List) { $List.jobs })
@@ -998,7 +993,19 @@ function Get-SitSetupSteps {
         # SUPPORT-LINK-1 (owner 2026-11-10): the customer sees it as the "Invardia support link", never an "uplink" (an MSP link)
         & $step 'uplink-key' 'Invardia support link' 'ok' 'support-app' "Sends ScheduleIT's health and run results to Invardia support, so support can see problems and updates can roll out"
         & $step 'cloud-jobs' 'Cloud jobs' $(if (-not $cloud) { 'n/a' } elseif ($cloudRan.Count -eq $cloud.Count) { 'ok' } else { 'missing' }) 'customer' $(if (-not $cloud) { 'no cloud jobs used' } else { "$($cloudRan.Count) of $($cloud.Count) active cloud job(s) ran in the last 25 h" })
+        # 1.2.31 (f): the image patch job's self-update from a signed release (releases/imagepatch-self.json, written by the
+        # updater from the job's record) - only once an install has one. ok = updated and read back; a failed or rolled-back one
+        # is 'missing' (the framework's states have no 'failed'), the reason in the detail; still running = unknown
+        if ($ImagePatchSelf -and "$($ImagePatchSelf.state)") { Get-SitImagePatchSelfStep -Self $ImagePatchSelf -At $at }
     )
+}
+function Get-SitImagePatchSelfStep {
+    # the setupStep image-patch-self (pure; heartbeat setupSteps shape, since 1.2.31) from releases/imagepatch-self.json
+    param([Parameter(Mandatory)]$Self, [Parameter(Mandatory)][string]$At)
+    $st = "$($Self.state)"; $why = $(if ("$($Self.why)" -and "$($Self.why)" -ne '-') { " - $($Self.why)" } else { '' })
+    $d = switch ($st) { 'ok' { "self-update to $($Self.commit) (release sequence $($Self.sequence)) read back$why" } 'started' { "self-update to $($Self.commit) (release sequence $($Self.sequence)) started $($Self.atUtc)" } default { "self-update to $($Self.commit) (release sequence $($Self.sequence)) $(if ($st -eq 'rolledback') { 'rolled back' } else { 'failed' })$why" } }
+    [ordered]@{ key = 'image-patch-self'; title = 'Image patch job updates itself'; state = $(switch ($st) { 'ok' { 'ok' } 'started' { 'unknown' } default { 'missing' } }); how = 'updater'; since = '1.2.31'; checkedAt = $At
+        detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) }
 }
 function Get-SitAuthDenial([string]$Text) {
     # the first line of a log that says an identity was REFUSED a right (Azure RBAC, Graph, Storage, Key Vault, SQL, AD);
@@ -1213,12 +1220,33 @@ function Get-SitHeartbeatEdition {
     if ($State.pro) { if ("$($State.sku)" -match '(?i)trial') { return 'trial' }; return 'pro' }
     'community'
 }
+function Select-SitHeartbeatJobs {
+    <# Pure. The jobs the heartbeat's Jobs[] carries (Invardia's contract: at most 60; its release KPI gate judges from them):
+       every ENABLED job first (sorted by id), then disabled ones only while room is left - unique by the uplink name, at most
+       -Max. -> @{ Jobs; Enabled (the enabled count); Over (more enabled jobs than -Max: the watcher says so) } #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$List, [int]$Max = 60)
+    $all = @($List['jobs'] | Where-Object { $_ })
+    $on = @($all | Where-Object { $_.enabled } | Sort-Object { "$($_.id)" })
+    $off = @($all | Where-Object { -not $_.enabled } | Sort-Object { "$($_.id)" })
+    $seen = @{}; $out = [System.Collections.Generic.List[object]]::new()
+    foreach ($j in @($on) + @($off)) {
+        if ($out.Count -ge $Max) { break }
+        $n = Get-SitUplinkSlug $j.id
+        if ($seen.ContainsKey($n)) { continue }
+        $seen[$n] = $true; $out.Add($j)
+    }
+    @{ Jobs = @($out); Enabled = $on.Count; Over = ($on.Count -gt $Max) }
+}
 function New-SitUplinkHeartbeat {
     # $Runs = the runs table rows of the last ~2 days; $Alerts = the alerts rows (mail state); -Edition = the top-level Edition
     # (Get-SitHeartbeatEdition; '' = left out); -AlertBlock = the Alerts block (New-SitHeartbeatAlerts; $null = left out)
+    # 1.2.31: -Licence = Get-SitHeartbeatLicence (top-level LicenceState / LicenceStatus / GraceUntil, (k)); -UserRuns =
+    # New-SitUserRuns24h (Counts.userRuns24h*, (o)); -RunningImages = New-SitRunningImages (Update.runningImages, (n)).
+    # InstallId (SIT_INSTALL_ID) is in the envelope (Get-SitUplinkEnvelope) on every record.
     param([Parameter(Mandatory)][hashtable]$List, [object[]]$Runs = @(), [object[]]$Alerts = @(), [Parameter(Mandatory)][hashtable]$Install,
         [datetime]$NowUtc = [datetime]::UtcNow, [string]$TimeZone = 'Europe/Copenhagen', $LastMailFailedUtc, [ValidateSet('verified', 'not-verified', 'failed')][string]$MailRestriction = 'not-verified',
-        [AllowEmptyString()][ValidateSet('', 'community', 'pro', 'trial')][string]$Edition = '', $AlertBlock = $null)
+        [AllowEmptyString()][ValidateSet('', 'community', 'pro', 'trial')][string]$Edition = '', $AlertBlock = $null,
+        [System.Collections.IDictionary]$Licence = $null, [System.Collections.IDictionary]$UserRuns = $null, [object[]]$RunningImages = @())
     $tz = try { [TimeZoneInfo]::FindSystemTimeZoneById($TimeZone) } catch { [TimeZoneInfo]::FindSystemTimeZoneById('Romance Standard Time') }
     $nowLocal = [TimeZoneInfo]::ConvertTimeFromUtc($NowUtc, $tz)
     $toUtc = { param($l) [TimeZoneInfo]::ConvertTimeToUtc([datetime]::SpecifyKind($l, 'Unspecified'), $tz) }
@@ -1226,7 +1254,7 @@ function New-SitUplinkHeartbeat {
     $ended = @($user | Where-Object { $_.Status -ne 'Running' -and $_.EndUtc } | Sort-Object { ConvertTo-SitUtc $_.EndUtc })
     $running = @($user | Where-Object Status -eq 'Running' | Sort-Object { ConvertTo-SitUtc $_.StartUtc })
     $nextAll = [System.Collections.Generic.List[datetime]]::new()
-    $jobs = foreach ($j in @($List.jobs | Sort-Object { $_.id } | Select-Object -First 60)) {
+    $jobs = foreach ($j in @((Select-SitHeartbeatJobs -List $List).Jobs)) {
         $jr = @($Runs | Where-Object JobId -eq $j.id | Sort-Object { ConvertTo-SitUtc $_.StartUtc })
         $fin = @($jr | Where-Object { $_.Status -ne 'Running' })
         $last = if ($jr) { $jr[-1] } else { $null }
@@ -1266,11 +1294,17 @@ function New-SitUplinkHeartbeat {
     $mailSent = @($Alerts | Where-Object { $_.SentUtc } | ForEach-Object { ConvertTo-SitUtc $_.SentUtc } | Sort-Object)
     $hb = Get-SitUplinkEnvelope 'heartbeat' $Install
     if ($Edition) { $hb.Edition = $Edition }   # RUN-WATCHDOG-1: Invardia watches only installs whose heartbeat says pro
+    # 1.2.31 (k): the licence state + grace date (Get-SitHeartbeatLicence: LicenceState only from Invardia's closed list)
+    if ($Licence) { foreach ($k in 'LicenceState', 'LicenceStatus', 'GraceUntil') { if ($Licence.Contains($k) -and "$($Licence[$k])") { $hb[$k] = "$($Licence[$k])" } } }
     $hb.Pipeline = $pipe
     $hb.Jobs = @($jobs)
     $hb.Update = [ordered]@{ installed = $(if ($Install.Version) { [string]$Install.Version }); lastUpdaterRunUtc = Format-SitUplinkTime $(if ($upd) { $upd[-1].StartUtc }); lastUpdaterResult = $(if ($upd) { if ($upd[-1].Status -eq 'Succeeded') { 'succeeded' } else { 'failed' } }) }
     # RING-AUTHORITY-1 point 4(d): where the envelope's Ring came from - 'record' (Invardia's) or 'own' (the fallback)
     if ("$($Install.RingSource)" -in 'record', 'own') { $hb.Update.ringSource = "$($Install.RingSource)" }
+    # 1.2.31 (n), framework SEC-LANE-1: what each job / app runs on (the release's base image pins; New-SitRunningImages)
+    if (@($RunningImages | Where-Object { $_ }).Count) { $hb.Update.runningImages = @($RunningImages | Where-Object { $_ } | Select-Object -First 40) }
+    # 1.2.31 (o), RELEASE-KPI-GATE-1: the user jobs' last 24 h as flat Counts keys (Invardia's Counts take whole numbers only)
+    if ($UserRuns) { $hb.Counts = ConvertTo-SitUserRunsCounts -UserRuns $UserRuns }
     $hb.Mail = [ordered]@{ mailJob = 'present'; restriction = $MailRestriction   # REQUIRED; the watcher's daily scope self-check (Invoke-SitWatcher)
 lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }); lastFailedUtc = Format-SitUplinkTime $LastMailFailedUtc }
     # LastRun (LAST-RUN-1 / TELEMETRY-SAME-1, owner yes 2026-11-26; Invardia contract live f4b054bc): the last FINISHED user-job
@@ -1350,7 +1384,7 @@ Export-ModuleMember -Function Test-SitPackage, Test-SitPackageManifest, Get-SitM
     Get-SitCphZone, ConvertTo-SitCphWall, ConvertFrom-SitCphWall, Get-SitPatchTuesday, Get-SitWindowStart, Get-SitWindowEnd, Get-SitMaintenanceMode, Test-SitWindowScope, Get-SitMaintenanceAt,
     Test-SitMaintenanceWindow, New-SitRepeatingWindow, Format-SitWindow, New-SitCatchUpRequest, Test-SitCatchUpMissed, Get-SitMaintenancePreview, Resolve-SitCalendar, Test-SitCalendarOff,
     Get-SitAfterState, Get-SitWaitDecision, Get-SitLateRuns, Get-SitAlertRecipients, Test-SitSchedulePolicy, Test-SitScheduleRules, Invoke-SitScheduleRulesEdit,
-    Get-SitUplinkSlug, ConvertTo-SitUplinkRun, New-SitUplinkHeartbeat, Get-SitHeartbeatResend, New-SitSizingBlock, ConvertTo-SitGi, Get-SitSetupSteps, Get-SitSqlHealth, New-SitSetupReport, Update-SitSchema,
+    Get-SitUplinkSlug, ConvertTo-SitUplinkRun, Select-SitHeartbeatJobs, New-SitUplinkHeartbeat, Get-SitHeartbeatResend, New-SitSizingBlock, ConvertTo-SitGi, Get-SitSetupSteps, Get-SitSqlHealth, New-SitSetupReport, Update-SitSchema,
     Get-SitAuthDenial, Get-SitRightsProbeRuns, Get-SitIdentityRightsState, Invoke-SitProPull, Get-SitUpdateSignal, Get-SitLiveRuns, Get-SitSignedInstalled, Invoke-SitForcedUpdate, Get-SitEventAction, Get-SitFixClaims, Get-SitTaskClaimVerdict
 # ADMIN-UX-1 phase 3 (ScheduleIT.Cloud.ps1): a second Export-ModuleMember adds to the list above
 Export-ModuleMember -Function Get-SitRightsProfileNames, Test-SitSharedRunnerJob, Get-SitRightsProfiles, ConvertTo-SitRightsProfilesSetting, Test-SitSharedRunnerShape,
@@ -1363,14 +1397,16 @@ Export-ModuleMember -Function Get-SitRightsProfileNames, Test-SitSharedRunnerJob
 # EDITIONS-1 (ScheduleIT.Edition.ps1): a third Export-ModuleMember adds to the lists above
 Export-ModuleMember -Function Get-SitFeatureTable, ConvertTo-SitCanonicalJson, ConvertFrom-SitLicence, Get-SitTokenTenant, New-SitEditionSummary, Get-SitEditionState,
     Test-SitFeature, Get-SitUpgradeMessage, Get-SitProUsage, Test-SitEditionChange, Test-SitEditionRun, Test-SitAlertAllowed, Get-SitServerCount, Test-SitServerEnrol,
-    Get-SitServerUse, Read-SitEditionSummary, Get-SitEditionNow, Publish-SitEdition, Get-SitHeartbeatLicenceId, Get-SitUpdateSource, Select-SitCommunityOffer,
+    Get-SitServerUse, Read-SitEditionSummary, Get-SitEditionNow, Publish-SitEdition, Get-SitHeartbeatLicenceId, Get-SitHeartbeatLicence, Test-SitEditionRepublish, Get-SitUpdateSource, Select-SitCommunityOffer,
     Test-SitEditionGates, Test-SitAlertPolicyApplies, Get-SitLicenceCheck, New-SitEditionUnreadable, Test-SitWaitingForLicence, Get-SitCommunityChannel
 # SIT-CUSTOMER-INSTALL-1 (ScheduleIT.Release.ps1): the Pro install package and the licence knock + install-key claim (UPLINK)
 Export-ModuleMember -Function Test-SitFullTree, Get-SitInstallPackage, ConvertTo-SitInstallPackageError, Hide-SitInstallKey, Read-SitLicenceText, ConvertTo-SitUplinkError, Invoke-SitLicenceKnock, Resolve-SitUplinkKey, Get-SitBackOfficeVersion
+# 1.2.31 (p) (ScheduleIT.Release.ps1): the licence's renewal and re-issue once the install key is held
+Export-ModuleMember -Function Invoke-SitLicenceRenewal, Get-SitLicenceRenewalDue, ConvertFrom-SitUplinkSupersededBy, Get-SitLicenceFileSha256, ConvertTo-SitKnockEdition, Read-SitSupersededHint, Save-SitSupersededHint
 # RING-AUTHORITY-1 (ScheduleIT.Release.ps1): the ring from Invardia's record, the own ring as the fallback; the heartbeat's ring
 Export-ModuleMember -Function Resolve-SitUpdateRing, Save-SitRingState, Read-SitRingState
 # 1.2.23 (ScheduleIT.ImagePatch.ps1 + Release.ps1): the image-only release step of the updater
-Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep
+Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
 # SIT-CUSTOMER-INSTALL-1 part D (ScheduleIT.Support.ps1): the support grant path (SECAUDIT-1a 4b, SUPPORT-ACCESS-1)
 # SIT-CUSTOMER-INSTALL-1 part F (ScheduleIT.Environment.ps1): the environment's name from Invardia, one mail format
 Export-ModuleMember -Function ConvertFrom-SitEnvironmentAnswer, Get-SitInvardiaEnvironment, Update-SitEnvironmentCache, Read-SitEnvironmentCache, Resolve-SitEnvironment, Format-SitMail
@@ -1392,5 +1428,5 @@ Export-ModuleMember -Function Get-SitAlertLevels, Get-SitAlertClass, ConvertFrom
     ConvertTo-SitProblemKey, Step-SitOpenAlerts, Resolve-SitAlertSend, Get-SitLogTimeGap, Get-SitRunAnalysis, Get-SitMissedAnalysis, Get-SitJobLink, Get-SitViewLink, New-SitAlertMail,
     Test-SitIntervalMissed, Test-SitScopeAlertCleared, Get-SitScopeAlertFate, Get-SitScopeReminderAlert, Get-SitScopeAlertInfo, Get-SitDigestGroups, Get-SitLogUploadPlan, Get-SitAgentLogName, Send-SitRunLog, Step-SitPendingTry, Test-SitPendingDue
 # 1.2.29 (ScheduleIT.Alerts.ps1): ALERT-QUIET-1, the heartbeat's Alerts, the run a restart killed; the heartbeat's Edition
-Export-ModuleMember -Function Test-SitDailyOrRarer, Get-SitAlertMailAfter, Get-SitAlertQuietHold, Get-SitMissedStarts, New-SitHeartbeatAlerts, Get-SitBootUtc, Get-SitInterruptedRuns, New-SitInterruptedRun,
+Export-ModuleMember -Function Test-SitDailyOrRarer, Get-SitAlertMailAfter, Get-SitAlertQuietHold, Get-SitMissedStarts, New-SitUserRuns24h, ConvertTo-SitUserRunsCounts, New-SitHeartbeatAlerts, Get-SitBootUtc, Get-SitInterruptedRuns, New-SitInterruptedRun,
     Test-SitTrialSpan, Get-SitHeartbeatEdition

@@ -3,6 +3,14 @@
 > What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
 > [docs/DESIGN.md](docs/DESIGN.md).
 
+## 1.2.31 - 2026-12-07
+- **Community installs from its public download:** the installer (1.0.8) and the server installer (1.1.7) build the Community parts from the signed public source release after the signature and SHA-256 check; the update job and the cloud jobs do the same.
+- **A bar when a setting is off** on Today, Jobs, History, Packages, Servers and Health: the setting in the Settings page's words, what it means on the page, a link to it.
+- **The security image update keeps itself current:** it updates its own image from the signed release, reads its definition back field by field and restores it on any other change.
+- **Status report:** licence state, the Microsoft base images that run, and the last 24 hours of your scheduled runs (started, succeeded, failed, missed, late).
+- **Removed:** the unused remote trigger (its routes, setting and sign-in role).
+- **Licence renewals now arrive:** before 1.2.31 an installation never asked for its licence again after the first claim, so a renewed, re-issued or upgraded licence (for example to Pro Business) was never picked up. The update job now asks again when Invardia says the licence was replaced, in the last 30 days before it ends or in its grace period; it checks the new licence exactly like the first one and keeps its key.
+- **Fixes:** the edition shows at once when a licence arrives; the installer's base-image check; a plain message when an installation's production setting does not match its support environment.
 ## 1.2.30 - 2026-12-07
 - **Queue-started jobs keep their trigger:** every change ScheduleIT makes to a job or the portal in Azure Container Apps (deploys, the update job, the security image update) now uses Azure's API version 2025-01-01, which keeps the managed identity of a queue trigger; older versions silently removed it, and the job then never started. ScheduleIT refuses such a change at an older version before it is sent, and after a deploy it reads each queue trigger back and stops when its identity is missing. The security image update job runs its own image, which the update does not replace: it gets the fix when the installer runs again (Invardia support does this for each installation).
 ## 1.2.29 - 2026-12-06
