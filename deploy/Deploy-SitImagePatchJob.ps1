@@ -229,12 +229,16 @@ foreach ($w in $want) {
     if (-not (Test-SitDryRun)) { Confirm-SitRoleAssignment -Scope $w.Scope -PrincipalId $ipP -RoleDefinitionId $rd[0].id -RoleName $w.Role -Auth $auth | Out-Null }
     Write-SitLog "id-sit-imagepatch: $($w.Role) on $($w.What) (read back)" OK
 }
-# the updater holds NO right on the image patch job (Invardia ruling 2026-12-05 point 2): read back on every deploy
+# the updater holds NO right that can change the image patch job (Invardia ruling 2026-12-05 point 2): read back on every
+# deploy. ARM's list includes the inherited assignments - the updater's Reader on the resource group (1.2.33, owner decision
+# ebf4ff4a) reads only and is not counted; anything made on the job itself, or any other inherited role, is (1.2.34 hotfix)
 $updP = "$($base.identities.'id-sit-updater'.principalId)"
 if ($updP -match '^[0-9a-fA-F-]{36}$') {
-    $onJob = @((Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/jobs/caj-sit-imagepatch/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=$([uri]::EscapeDataString("principalId eq '$updP'"))" -Auth $auth).value)
-    if ($onJob.Count) { throw "id-sit-updater holds $($onJob.Count) role assignment(s) on caj-sit-imagepatch - it must hold none (Invardia ruling 2026-12-05); remove them" }
-    Write-SitLog 'id-sit-updater holds no right on caj-sit-imagepatch (read back)' OK
+    $jobScope = "$rgId/providers/Microsoft.App/jobs/caj-sit-imagepatch"
+    $listed = @((Invoke-SitRest -Uri "$arm$jobScope/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=$([uri]::EscapeDataString("principalId eq '$updP'"))" -Auth $auth).value)
+    $onJob = @(Select-SitRightsThatChange -Assignments $listed -Scope $jobScope -PrincipalId $updP)
+    if ($onJob.Count) { throw "id-sit-updater holds $($onJob.Count) role assignment(s) on caj-sit-imagepatch - it must hold none (Invardia ruling 2026-12-05); remove them: $(@($onJob | ForEach-Object { "$(("$($_.properties.roleDefinitionId)" -split '/')[-1]) at $($_.properties.scope)" }) -join '; ')" }
+    Write-SitLog "id-sit-updater holds no right that can change caj-sit-imagepatch (read back; $($listed.Count - $onJob.Count) inherited read-only)" OK
 }
 
 # IMAGE-PRUNE (1.2.33; owner FINAL 2026-11-16 "we agreed NOT to keep 1 previous, only the current"; Invardia 2026-11-27:

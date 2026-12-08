@@ -1051,6 +1051,24 @@ function Test-SitRoleAssignmentPresent {
     $rd = ($RoleDefinitionId -split '/')[-1]
     [bool]@(@($Assignments) | Where-Object { $_ -and $_.properties -and "$($_.properties.principalId)" -eq $PrincipalId -and ("$($_.properties.roleDefinitionId)" -split '/')[-1] -eq $rd -and "$($_.properties.scope)".TrimEnd('/') -eq $Scope.TrimEnd('/') }).Count
 }
+function Select-SitRightsThatChange {
+    <# Pure (1.2.34 hotfix; Invardia ruling 2026-12-05: the updater holds NO right that can CHANGE the image patch job).
+       -Assignments = the role assignments listed at -Scope (ARM's list INCLUDES the ones inherited from above, such as the
+       updater's Reader on the install's resource group, owner decision ebf4ff4a). Returns those of -PrincipalId that could
+       change -Scope: every one made AT -Scope (or below it), whatever its role, and every inherited one unless its role is
+       the built-in Reader. Strict and simple: no other role counts as read-only. #>
+    param([object[]]$Assignments = @(), [Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$PrincipalId)
+    $s = $Scope.TrimEnd('/').ToLowerInvariant()
+    $reader = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'   # the built-in Reader (read-only): the same id in every tenant
+    @(foreach ($a in @($Assignments | Where-Object { $_ -and $_.properties })) {
+        if ("$($a.properties.principalId)" -ne $PrincipalId) { continue }
+        $sc = "$($a.properties.scope)".TrimEnd('/').ToLowerInvariant()
+        $rd = ("$($a.properties.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()
+        $direct = (-not $sc) -or $sc -eq $s -or $sc.StartsWith("$s/")
+        if (-not $direct -and $rd -eq $reader) { continue }   # inherited Reader: reads, never changes
+        $a
+    })
+}
 function Confirm-SitRoleAssignment {
     <# The read-back of a grant: lists the assignments AT -Scope and returns when -PrincipalId holds -RoleDefinitionId
        there; a new assignment can take some seconds to list (up to -Reads reads, -StepSeconds apart), then it throws. #>

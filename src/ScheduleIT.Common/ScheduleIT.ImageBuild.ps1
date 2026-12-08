@@ -123,7 +123,12 @@ function Get-SitImageKeepPlan {
     }
     # 1.2.33 release review round 1 (m5 / IMAGE-PRUNE): a manifest created in the last 24 h is KEPT, running or not - another
     # builder's fresh image that no job runs yet (a deploy before its PUT, a patch before its proof) is never deleted
-    foreach ($m in $all) { if (Test-SitImageFresh -Created $m.createdTime -NowUtc $NowUtc) { $seed.Add("$($m.digest)") } }
+    # 1.2.34 hotfix (gp185): the deploy's registry read (tags + manifests, pull only) has NO createdTime - read it without a
+    # strict-mode throw; an unknown age is not "fresh" here, and acr purge --ago 1d still keeps a fresh one at the delete
+    foreach ($m in $all) {
+        $ct = if ($m -is [System.Collections.IDictionary]) { $m['createdTime'] } elseif ($m.PSObject.Properties['createdTime']) { $m.createdTime } else { $null }
+        if (Test-SitImageFresh -Created $ct -NowUtc $NowUtc) { $seed.Add("$($m.digest)") }
+    }
     $keep = [System.Collections.Generic.HashSet[string]]::new(); $q = [System.Collections.Generic.Queue[string]]::new()
     foreach ($d in $seed) { if ($keep.Add($d)) { $q.Enqueue($d) } }
     while ($q.Count) {

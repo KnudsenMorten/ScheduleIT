@@ -3,6 +3,10 @@
 > What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
 > [docs/DESIGN.md](docs/DESIGN.md).
 
+## 1.2.34 - 2026-12-08
+- **Running the installer again no longer stops at the security image update job:** since 1.2.33 the update job's identity can read the installation's resource group, and the installer's check that this identity holds no right on the security image update job counted that read right too, so every installer run stopped at "Deploying the security image patch job". The check now counts only rights that can change the job; the rule itself is unchanged.
+- **Old images are cleaned up after a build again:** the clean-up after a build stopped with a warning about an image's creation time it could not read; it now plans and deletes as intended (images younger than a day are still never deleted).
+
 ## 1.2.33 - 2026-12-08
 > **This update includes everything in 1.2.32**, which went only to Invardia's first installation: an installation on 1.2.31 gets both. The 1.2.32 points are listed under its own heading below and summed up in the last line here.
 - **The installation checks its own rights every day:** the update job reads the rights each of ScheduleIT's own identities really holds in Azure and Microsoft Entra, compares them with the rights it should hold, and reports a right that is missing or one it should never hold. It also reports who can administer the installation's database, and names a member who should not be there. **The read rights this check needs (Reader on the installation's resource group, and two read-only Microsoft Graph application permissions that are TENANT-WIDE: they read the tenant's app registrations and group memberships) reach an installation at its next installer run.** Until then the check says "unknown" for what it cannot read; it never fails a run.

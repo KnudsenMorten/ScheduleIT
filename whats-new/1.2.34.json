@@ -1,0 +1,13 @@
+{
+  "version": "1.2.34",
+  "date": "2026-12-08",
+  "type": "fix-only",
+  "summary": "Running the installer again no longer stops at the security image update job.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Installer re-runs complete again",
+      "text": "Running the installer again no longer stops at the security image update job: a read-only right was counted as a right on that job. Old images are cleaned up after a build again."
+    }
+  ]
+}
