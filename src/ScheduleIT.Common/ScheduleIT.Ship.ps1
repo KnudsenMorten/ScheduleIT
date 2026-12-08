@@ -27,6 +27,11 @@ $script:SitShipAllow = @(
 $script:SitShipDeny = '^(docs/(REQUIREMENTS|DESIGN|TESTS)\.md|HANDOFF\.md|CLAUDE\.md|README\.md|tools/|internal/|tests/|inventory/|\.github/|\.claude/|deploy/internal/|web/tests/|jobs/|cloud/jobs/(entra|intune)/|cloud/jobs/sit/Invoke-SitWatchApis\.ps1$)'
 # rights-file roles of the vendor's own install only (= deploy\SitInstall.ps1 $SitInternalOnlyRoles; a test keeps them equal)
 $script:SitShipInternalRoles = @('watch-apis', 'dismiss-riskyuser', 'intune-check', 'pkgsync', 'events', 'invardia-security-scan')
+function Get-SitShipInternalRoles {
+    # the vendor-only rights-file roles a release never ships (pure; 1.2.35 LIVE-RIGHTS-VENDOR-FILE: the updater's rights
+    # check tells the FULL file from the shipped copy by them - Test-SitFullRights)
+    @($script:SitShipInternalRoles)
+}
 # what each part holds: <folder in the source tree> -> <folder in the part>
 $script:SitPartFolders = @{
     cloud = @(@('cloud/jobs', 'jobs'), @('src/ScheduleIT.Common', 'ScheduleIT.Common'), @('src/ScheduleIT', 'ScheduleIT'))

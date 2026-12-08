@@ -218,14 +218,27 @@ try {
 # (Container Apps Contributor on ca-sit-web alone) and recorded in releases/signin-state.json; the watcher, which holds no
 # ARM read, sends it as SignIn while the record is at most 48 h old. Telemetry only: a failed read or write never fails the
 # run - the last record stays and ages out (src/ScheduleIT/ScheduleIT.WebApp.ps1 Read-SitSignInState).
+# 1.2.34 (framework HEARTBEAT-FIELDS WebApp, WEBAPP-HEALTH-SIGNAL-1): the SAME record carries the web app's restarts (key
+# webApp): the active revisions' replicas read through ARM with the same right (Read-SitWebAppHealth), counted against the
+# previous record's restart counts; the watcher sends them while the read is at most 48 h old (ConvertTo-SitHeartbeatWebApp).
 try {
     $si = Read-SitSignInState -AppId "$rgId/providers/Microsoft.App/containerApps/ca-sit-web" -Auth $auth
     Write-SitLog $si.Line $si.Level
-    if ($si.Record) {
-        try { Set-SitBlob -Account $acct -Container releases -Name 'signin-state.json' -Content ($si.Record | ConvertTo-Json -Compress) -Auth $auth | Out-Null }
-        catch { Write-SitLog "signin-state.json not written: $(("$_" -split "`n")[0])" WARN }
+    $siPrev = $null; try { $sp = Get-SitBlob -Account $acct -Container releases -Name 'signin-state.json' -Auth $auth; if ($sp -and $sp.Content) { $siPrev = $sp.Content | ConvertFrom-Json -AsHashtable } } catch { }
+    $wh = Read-SitWebAppHealth -AppId "$rgId/providers/Microsoft.App/containerApps/ca-sit-web" -Previous $(if ($siPrev -and $siPrev.Contains('webApp')) { $siPrev.webApp }) -Auth $auth
+    Write-SitLog $wh.Line $wh.Level
+    # the sign-in part as read now, else as recorded (a failed sign-in read keeps its old time and ages out as before)
+    # 1.2.35 review round 1 (B 5): only the web-app read succeeded and nothing is recorded yet = an EMPTY record that carries
+    # webApp alone (the watcher leaves SignIn out of it: no sign-in fields)
+    $siRec = Select-SitSignInRecord -SignIn $si.Record -Previous $siPrev -WebApp $wh.Record
+    if ($siRec) {
+        if ($wh.Record) { $siRec.webApp = $wh.Record } elseif ($siPrev -and $siPrev.Contains('webApp')) { $siRec.webApp = $siPrev.webApp }   # a failed read keeps the last one (it ages out)
+        if ($si.Record -or $wh.Record) {
+            try { Set-SitBlob -Account $acct -Container releases -Name 'signin-state.json' -Content ($siRec | ConvertTo-Json -Compress -Depth 6) -Auth $auth | Out-Null }
+            catch { Write-SitLog "signin-state.json not written: $(("$_" -split "`n")[0])" WARN }
+        }
     }
-} catch { Write-SitLog "sign-in layer: not read ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+} catch { Write-SitLog "sign-in layer / web app restarts: not read ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
 # ---- the SQL audit (framework SECURITY-BASELINE-1 §12.23 P8; owner 2026-12-05 "Approve (Recommended)", 1.2.22) -------------
 # The SAME converge the deploy runs (src/ScheduleIT/ScheduleIT.SqlAudit.ps1): the 10 groups to the install's Log Analytics
@@ -301,7 +314,7 @@ try {
 
 # ---- the identities' live rights, the Key Vault and the SQL admin group, checked DAILY (1.2.33; owner decisions ebf4ff4a +
 # eaf4ff4a, 2026-12-08: Reader on the resource group, Graph Application.Read.All + GroupMember.Read.All - read only) -------
-# Framework RIGHTS-1.8 (every ScheduleIT identity's live Azure + Graph rights against the rights file this image carries),
+# Framework RIGHTS-1.8 (every ScheduleIT identity's live Azure + Graph rights against the install's rights file),
 # SECURITY-BASELINE-1 / SECURE-WEB-1 point 4 (a Never right on an internet-facing identity = a SECURITY finding; this job
 # never removes one), ALIGN-AUTO-ALL SEC-10 (purge protection; secrets only in Key Vault) and SQL-ADMIN-GROUP G5a (the
 # admin group's members). GET calls only (src/ScheduleIT/ScheduleIT.LiveRights.ps1); the result goes to
@@ -309,11 +322,18 @@ try {
 # when the rights file changed (like the licence's daily check). A customer install gets the rights at its next installer
 # run: until then a 403 is reported as the right missing - never a failed run; nothing here ever fails the run.
 try {
-    $rightsText = Get-Content -LiteralPath $rightsFile -Raw   # the release's file first (Get-SitRightsFilePath, above)
+    # 1.2.35 LIVE-RIGHTS-VENDOR-FILE: the VENDOR's install (no SIT_CHANNEL - it is set for every customer install, pro or
+    # community) is judged against the FULL rights file (its vendor-only roles, the 'customer installs' marks); a release
+    # package carries only the shipped copy, so the vendor's comes from its image (/app). A customer: the release's file first.
+    $lrCustomer = [bool]"$env:SIT_CHANNEL".Trim()
+    $liveRightsFile = Get-SitRightsFilePath -ReleaseRoot (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Vendor:(-not $lrCustomer)
+    $rightsText = Get-Content -LiteralPath $liveRightsFile -Raw
+    $liveRights = $rightsText | ConvertFrom-Json
     $rightsHash = Get-SitRightsHash $rightsText
     $lrPrev = $null; try { $lb = Get-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Auth $auth; if ($lb) { $lrPrev = $lb.Content | ConvertFrom-Json } } catch { }
     if (Test-SitLiveRightsDue -State $lrPrev -RightsHash $rightsHash) {
-        $lr = Invoke-SitLiveRightsRead -ResourceGroupId $rgId -Rights $rights -RightsHash $rightsHash -Customer:([bool]"$env:SIT_CHANNEL".Trim()) -VaultName "$kv" `
+        if (-not $lrCustomer -and -not (Test-SitFullRights $liveRights)) { Write-SitLog 'rights check: the full rights file was not found (no vendor-only roles in the release or the image) - judged against the shipped copy; its customer-only rows may show as missing' WARN }
+        $lr = Invoke-SitLiveRightsRead -ResourceGroupId $rgId -Rights $liveRights -RightsHash $rightsHash -Customer:$lrCustomer -VaultName "$kv" `
             -SqlServerName $(if ("$env:SIT_SQL" -match '^([a-z0-9-]+)\.database\.windows\.net/') { $Matches[1] } else { '' }) -NoSql:(-not (Test-SitSqlStore)) `
             -IdentityNames $installIds -InstallAppIds @(ConvertFrom-SitKeepAudited "$env:SIT_KEEP_AUDITED") -Auth $auth
         foreach ($l in $lr.Lines) { Write-SitLog $l.Text $l.Level }

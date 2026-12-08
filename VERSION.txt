@@ -1,1 +1,1 @@
-ScheduleIT-v1.2.34
+ScheduleIT-v1.2.35

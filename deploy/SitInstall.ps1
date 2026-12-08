@@ -1069,6 +1069,20 @@ function Select-SitRightsThatChange {
         $a
     })
 }
+function Format-SitRoleAssignmentRemoval {
+    <# Pure (1.2.34 release review follow-up). One line per role assignment for a stop message: its id, its role NAME
+       (-RoleNames: role definition GUID, lower case -> name, as the deploy resolved it from the role definition; '(name not
+       resolved)' otherwise) and the role definition GUID, its scope, and the ready-to-run removal - the az command (with
+       the subscription named, always explicit) or the ARM DELETE. #>
+    param([object[]]$Assignments = @(), [hashtable]$RoleNames = @{})
+    @(foreach ($a in @($Assignments | Where-Object { $_ -and $_.properties })) {
+        $id = "$($a.id)"
+        $g = ("$($a.properties.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()
+        $name = if ($g -and $RoleNames.ContainsKey($g) -and "$($RoleNames[$g])") { "'$($RoleNames[$g])'" } else { '(name not resolved)' }
+        $sub = if ($id -match '^/subscriptions/([0-9a-fA-F-]{36})/') { " --subscription $($Matches[1])" } else { '' }
+        "assignment $id - role $name ($g) at $(if ("$($a.properties.scope)") { "$($a.properties.scope)" } else { 'no scope' }) - remove it: az role assignment delete --ids `"$id`"$sub  (or ARM: DELETE https://management.azure.com$($id)?api-version=2022-04-01)"
+    })
+}
 function Confirm-SitRoleAssignment {
     <# The read-back of a grant: lists the assignments AT -Scope and returns when -PrincipalId holds -RoleDefinitionId
        there; a new assignment can take some seconds to list (up to -Reads reads, -StepSeconds apart), then it throws. #>

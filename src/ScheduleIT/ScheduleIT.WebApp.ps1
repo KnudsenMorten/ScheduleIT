@@ -380,3 +380,138 @@ function ConvertTo-SitHeartbeatSignIn {
     if ($layer -eq 'signin-front' -and "$($Record.version)" -match '^[0-9A-Za-z.+-]{1,50}$') { $o.version = "$($Record.version)" }
     $o
 }
+
+# ---- the web app's restarts for the heartbeat (framework HEARTBEAT-FIELDS WebApp, WEBAPP-HEALTH-SIGNAL-1; 1.2.34) ----------
+# Invardia's web app restart control judges ONLY the installs' own telemetry: red at >= 3 restarts or >= 3 failed probes in an
+# hour. The UPDATER reads its own ca-sit-web on its 15-minute run through ARM - the active revisions and their replicas'
+# containers (restartCount, ready, runningState) - with the right it already holds (Container Apps Contributor on ca-sit-web,
+# no new right), and keeps the result in the SAME record as the sign-in layer (releases/signin-state.json, key webApp): the
+# watcher holds no ARM read. A restart is a container restartCount that went up between two reads (or on a replica created
+# since the last read); its time is the read that saw it (<= 15 min late). A failed probe is a restart named probe-failed or a
+# running container older than 5 min that is not ready at a read. A new replica (scale out / on demand) or a new revision is
+# not a restart. The watcher sends the block while the read is at most 48 h old (ConvertTo-SitHeartbeatWebApp).
+$script:SitWebAppHealthMaxAgeHours = 48
+$script:SitWebAppCountMax = 10000   # Invardia WEBAPP_COUNT_MAX
+$script:SitWebAppRestartReasons = @('probe-failed', 'oom', 'crash', 'deploy', 'scale', 'unknown')   # Invardia WEBAPP_RESTART_REASONS
+
+function Get-SitUtcOrNull($v) {
+    # a stored time (ISO text or a DateTime) as UTC; $null when it is not one
+    if ($null -eq $v -or "$v" -eq '') { return $null }
+    if ($v -is [datetime]) { return $v.ToUniversalTime() }
+    $x = [datetime]::MinValue
+    if ([datetime]::TryParse("$v", [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$x)) { return $x }
+    $null
+}
+function Get-SitRestartReason([string]$Detail) {
+    # Pure. A restarted container's state text (ARM runningStateDetails) -> Invardia's closed list
+    if ($Detail -match '(?i)OOM|out of memory') { 'oom' }
+    elseif ($Detail -match '(?i)probe|liveness|readiness|startup') { 'probe-failed' }
+    elseif ($Detail -match '(?i)CrashLoop|Error|exit|Terminated|Back-?off') { 'crash' }
+    else { 'unknown' }
+}
+function Update-SitWebAppHealth {
+    <# Pure. The next webApp record from the -Previous one (the record's webApp as stored; $null = first read) and this read's
+       -Replicas (ARM replica objects of the ACTIVE revisions, each with a 'revision' property). Returns [ordered]@{ readUtc;
+       counts (revision/replica/container -> restartCount, this read); restarts [{ atUtc; n; reason }] of the last 24 h;
+       probes [{ atUtc; n }] of the last 24 h; lastRestartUtc; lastRestartReason }. #>
+    param($Previous, [object[]]$Replicas = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime(); $at = $now.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $get = { param($o, $k) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($k)) { $o[$k] } } elseif ($o.PSObject.Properties[$k]) { $o.$k } }
+    $prevRead = Get-SitUtcOrNull (& $get $Previous 'readUtc')
+    $prevCounts = @{}
+    $pc = & $get $Previous 'counts'
+    if ($pc -is [System.Collections.IDictionary]) { foreach ($k in $pc.Keys) { $prevCounts["$k"] = [int]$pc[$k] } }
+    elseif ($pc) { foreach ($p in $pc.PSObject.Properties) { $prevCounts[$p.Name] = [int]$p.Value } }
+    $keep = { param($list)
+        foreach ($e in @($list)) {
+            if (-not $e) { continue }
+            $t = Get-SitUtcOrNull (& $get $e 'atUtc')
+            if ($t -and ($now - $t).TotalHours -le 24 -and ($now - $t).TotalHours -ge -1) { [ordered]@{ atUtc = $t.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); n = [int](& $get $e 'n'); reason = "$(& $get $e 'reason')" } }
+        } }
+    $restarts = [System.Collections.Generic.List[object]]::new(); foreach ($e in @(& $keep (& $get $Previous 'restarts'))) { $restarts.Add($e) }
+    $probes = [System.Collections.Generic.List[object]]::new(); foreach ($e in @(& $keep (& $get $Previous 'probes'))) { $probes.Add([ordered]@{ atUtc = $e.atUtc; n = $e.n }) }
+    $counts = [ordered]@{}
+    $newN = 0; $newReason = $null; $notReady = 0
+    foreach ($r in @($Replicas | Where-Object { $_ })) {
+        $rp = $r.properties
+        $created = Get-SitUtcOrNull $(if ($rp) { $rp.createdTime })
+        foreach ($c in @(if ($rp) { $rp.containers })) {
+            if (-not $c -or -not "$($c.name)") { continue }
+            $key = "$($r.revision)/$($r.name)/$($c.name)"
+            $n = [math]::Max(0, [int]$c.restartCount)
+            $counts[$key] = $n
+            $d = 0
+            if ($prevCounts.ContainsKey($key)) { $d = $n - $prevCounts[$key]; if ($d -lt 0) { $d = $n } }   # a reset count: what it says now
+            elseif ($prevRead -and $created -and $created -gt $prevRead) { $d = $n }                         # a replica created since the last read
+            if ($d -gt 0) { $newN += $d; $why = Get-SitRestartReason "$($c.runningStateDetails) $($c.runningState)"; if (-not $newReason -or $newReason -eq 'unknown') { $newReason = $why } }
+            if ($c.PSObject.Properties['ready'] -and $c.ready -eq $false -and "$($c.runningState)" -eq 'Running' -and $created -and ($now - $created).TotalMinutes -ge 5) { $notReady++ }
+        }
+    }
+    $last = Get-SitUtcOrNull (& $get $Previous 'lastRestartUtc'); $lastWhy = "$(& $get $Previous 'lastRestartReason')"
+    if ($newN -gt 0) {
+        $restarts.Add([ordered]@{ atUtc = $at; n = $newN; reason = $newReason })
+        $last = $now; $lastWhy = $newReason
+        if ($newReason -eq 'probe-failed') { $notReady += $newN }
+    }
+    if ($notReady -gt 0) { $probes.Add([ordered]@{ atUtc = $at; n = $notReady }) }
+    [ordered]@{ readUtc = $at; counts = $counts; restarts = @($restarts | Select-Object -Last 200); probes = @($probes | Select-Object -Last 200)
+        lastRestartUtc = $(if ($last) { $last.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { $null }); lastRestartReason = $(if ($last -and $lastWhy -in $script:SitWebAppRestartReasons) { $lastWhy } elseif ($last) { 'unknown' } else { $null }) }
+}
+function Select-SitSignInRecord {
+    <# Pure (1.2.35 review round 1, B 5). The releases/signin-state.json record this updater run writes: the sign-in read as
+       read now (-SignIn), else the recorded one (-Previous), else - when only the web-app read succeeded - an EMPTY record
+       that carries webApp alone; $null when there is nothing to record. #>
+    param($SignIn, $Previous, $WebApp)
+    if ($SignIn) { return $SignIn }
+    if ($Previous) { return $Previous }
+    if ($WebApp) { return [ordered]@{} }
+    $null
+}
+function Read-SitWebAppHealth {
+    <# Every updater run: reads ca-sit-web's active revisions and their replicas through ARM (-AppId, its ARM id) and returns
+       { Record (Update-SitWebAppHealth, from -Previous); Line; Level }. Record $null = nothing to record: no web app in this
+       install, or the read failed / is not granted (the last record stays and ages out at the watcher after 48 h). Never
+       throws. #>
+    param([Parameter(Mandatory)][string]$AppId, $Previous, [hashtable]$Auth = @{ Kind = 'Auto' }, [datetime]$NowUtc = [datetime]::UtcNow)
+    $name = ($AppId -split '/')[-1]
+    try {
+        $revs = try { @((Invoke-SitRest -Uri "https://management.azure.com$AppId/revisions?api-version=$($script:SitWebAppArmApi)" -Auth $Auth).value) } catch { if ("$_" -match 'HTTP 404|ResourceNotFound') { $null } else { throw } }
+        if ($null -eq $revs) { return [pscustomobject]@{ Record = $null; Line = "web app restarts: no $name in this install - WebApp is left out of the heartbeat"; Level = 'INFO' } }
+        $reps = foreach ($rv in @($revs | Where-Object { $_ -and $_.properties -and $_.properties.active -eq $true })) {
+            foreach ($x in @((Invoke-SitRest -Uri "https://management.azure.com$AppId/revisions/$($rv.name)/replicas?api-version=$($script:SitWebAppArmApi)" -Auth $Auth).value)) {
+                if ($x) { $x | Add-Member -NotePropertyName revision -NotePropertyValue "$($rv.name)" -Force -PassThru }
+            }
+        }
+        $rec = Update-SitWebAppHealth -Previous $Previous -Replicas @($reps) -NowUtc $NowUtc
+        $hb = ConvertTo-SitHeartbeatWebApp -Record @{ webApp = $rec } -NowUtc $NowUtc
+        [pscustomobject]@{ Record = $rec; Line = "web app restarts: $name $($hb.restarts1h) in the last hour, $($hb.restarts24h) in 24 h; failed probes $($hb.probeFailures1h) in the last hour ($(@($reps).Count) replica(s))"
+            Level = $(if ($hb.restarts1h -ge 3 -or $hb.probeFailures1h -ge 3) { 'WARN' } else { 'INFO' }) }
+    } catch {
+        $em = ("$($_.Exception.Message)" -split "`n")[0]
+        $why = if (Test-SitWebAppNotGranted $em) { $script:SitWebAppNotGrantedText } else { $em }
+        [pscustomobject]@{ Record = $null; Line = "web app restarts: $name could not be read ($why) - the last record stays (left out of the heartbeat after 48 h)"; Level = 'WARN' }
+    }
+}
+function ConvertTo-SitHeartbeatWebApp {
+    <# Pure. The heartbeat's WebApp block from releases/signin-state.json (-Record, parsed JSON; its webApp key) in exactly
+       Invardia's validator shape (heartbeatstate.ts WEBAPP_STATE_CONTRACT): { restarts1h, restarts24h (>= restarts1h),
+       probeFailures1h (whole 0..10000), lastRestartUtc (ISO or null), lastRestartReason (closed list or null), readUtc }.
+       The counts are as of the read (readUtc). $null (WebApp left out) when there is no record / no webApp, or the read is
+       older than 48 h or has no time. #>
+    param($Record, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Record) { return $null }
+    $w = if ($Record -is [System.Collections.IDictionary]) { if ($Record.Contains('webApp')) { $Record['webApp'] } } elseif ($Record.PSObject.Properties['webApp']) { $Record.webApp }
+    if (-not $w) { return $null }
+    $get = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { if ($o.Contains($k)) { $o[$k] } } elseif ($o.PSObject.Properties[$k]) { $o.$k } }
+    $read = Get-SitUtcOrNull (& $get $w 'readUtc')
+    if (-not $read) { return $null }
+    $age = ($NowUtc.ToUniversalTime() - $read).TotalHours
+    if ($age -gt $script:SitWebAppHealthMaxAgeHours -or $age -lt -1) { return $null }
+    $sum = { param($list, $hours) $s = 0; foreach ($e in @($list)) { if (-not $e) { continue }; $t = Get-SitUtcOrNull (& $get $e 'atUtc'); if ($t -and ($read - $t).TotalHours -le $hours -and ($read - $t).TotalHours -ge 0) { $s += [math]::Max(0, [int](& $get $e 'n')) } }; [math]::Min($script:SitWebAppCountMax, $s) }
+    $r1 = & $sum (& $get $w 'restarts') 1; $r24 = & $sum (& $get $w 'restarts') 24; $p1 = & $sum (& $get $w 'probes') 1
+    $last = Get-SitUtcOrNull (& $get $w 'lastRestartUtc'); $why = "$(& $get $w 'lastRestartReason')"
+    [ordered]@{ restarts1h = [int]$r1; restarts24h = [int][math]::Max($r1, $r24); probeFailures1h = [int]$p1
+        lastRestartUtc = $(if ($last) { $last.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { $null })
+        lastRestartReason = $(if ($last -and $why -cin $script:SitWebAppRestartReasons) { $why } elseif ($last) { 'unknown' } else { $null })
+        readUtc = $read.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+}

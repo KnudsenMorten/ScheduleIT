@@ -913,6 +913,39 @@ function Get-SitUplinkRunCode([string]$Status) {
     # (-0005 findings, -0006 could not start, -0007 secret not readable: set in ConvertTo-SitUplinkRun)
     switch ($Status) { 'Failed' { 'sit-run-0001' } 'Refused' { 'sit-run-0002' } 'TimedOut' { 'sit-run-0003' } 'Stopped' { 'sit-run-0004' } default { $null } }
 }
+$script:SitRedactKeyWords = 'client[_-]?secret|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|account[_-]?key|shared[_-]?access[_-]?key|sharedaccesssignature|subscription[_-]?key|install[_-]?key|uplink[_-]?code|connection[_-]?string|token|key'
+function Invoke-SitRedactRules([string]$t) {
+    # the rules of ConvertTo-SitRedactedText, once over a text (pure)
+    $t = [regex]::Replace($t, '-----BEGIN [A-Z0-9 ]{1,40}-----[\s\S]*?(-----END [A-Z0-9 ]{1,40}-----|$)', '<redacted-pem>')
+    $t = [regex]::Replace($t, 'eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*', '<redacted-jwt>')
+    $t = [regex]::Replace($t, '(?i)\bBearer\s+(?!<redacted)[A-Za-z0-9._~+/=-]+', 'Bearer <redacted>')
+    $t = [regex]::Replace($t, '(?i)(\bAuthorization["'']?\s*[:=]\s*["'']?Basic\s+)(?!<redacted)[A-Za-z0-9+/]{4,}={0,2}', '$1<redacted>')   # only as a credential, never the word Basic
+    $t = [regex]::Replace($t, '(?i)(?<=[?&\s;,"''(]|^)sig=[^&\s;,"''<)]+', 'sig=<redacted>')
+    $t = [regex]::Replace($t, '(?i)(?<=[?&])code=[^&\s;,"''<)]+', 'code=<redacted>')
+    # a secret's NAME, also with a prefix (DB_PASSWORD, AZURE_CLIENT_SECRET, adminPassword, StorageAccountKey, refreshToken,
+    # Ocp-Apim-Subscription-Key), bound to what follows it: = or : (after an optional closing quote) - a plain word ("monkey",
+    # "tokens were refused") is never touched
+    $t = [regex]::Replace($t, "(?i)(?<![A-Za-z0-9])([A-Za-z0-9_-]*?(?:$($script:SitRedactKeyWords)))([""']?\s*[=:]\s*)(?!<redacted)(""[^""]*""|'[^']*'|[^\s;&,""'}<)]+)", '$1$2<redacted>')
+    # Invardia install / enrollment keys and licence pull tokens (inv-, ek-, lr-), never inside a longer name (caj-inv-...)
+    $t = [regex]::Replace($t, '(?<![A-Za-z0-9_-])(?:inv|ek|lr)-[^\s"'',;<>)]{4,}', '<redacted-key>')
+    $t
+}
+function ConvertTo-SitRedactedText {
+    <# Pure. HEARTBEAT-SCHEMA-1 (framework §8.4, identified mode): the ONE redaction every error text passes before it goes
+       into a heartbeat or a run record (ErrorText, setup step details, the forced update's reason). Replaces common forms
+       of tokens, keys and passwords: PEM blocks (also one cut off at its end), JWTs, Bearer and Basic credentials, SAS
+       signatures (sig=) and function keys (code=), values whose NAME says secret / password / key / token / connection
+       string - also with a prefix (DB_PASSWORD=, "refreshToken":) - and Invardia install / enrollment keys and pull tokens
+       (inv- / ek- / lr-). 1.2.35 review round 1 (A m1-m3): the rules run a second time over the URL-decoded text
+       (Bearer%20eyJ..., %26sig%3D...), whose redacted form is kept when it found more. Each value becomes <redacted>; the
+       words around it stay, so the text still says what failed. $null / '' stay as they are. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if (-not $Text) { return $Text }
+    $t = Invoke-SitRedactRules $Text
+    $d = $null; try { $d = [uri]::UnescapeDataString($t) } catch { $d = $null }
+    if ($d -and $d -cne $t) { $rd = Invoke-SitRedactRules $d; if ($rd -cne $d) { return $rd } }
+    $t
+}
 function Get-SitUplinkEnvelope([string]$Kind, [hashtable]$Install) {
     [ordered]@{ Schema = 2; Kind = $Kind; Product = 'scheduleit'; Version = $Install.Version; Ring = [int]$Install.Ring; InstallId = $Install.InstallId
         ClaimedTenantId = $Install.TenantId; EnvironmentName = $Install.Environment }
@@ -922,7 +955,12 @@ function ConvertTo-SitUplinkRun {
     param([Parameter(Mandatory)]$Run, [Parameter(Mandatory)][hashtable]$Install)
     if ($Run.JobId -in $script:SitSystemJobs -or $Run.Status -eq 'Running') { return $null }
     $r = Get-SitUplinkEnvelope 'run' $Install
-    $r.Job = Get-SitUplinkSlug $Run.JobId; $r.Outcome = Get-SitUplinkOutcome $Run.Status
+    # RUN-RECORD-VERSION (Invardia 2026-12-08: no new field, the envelope Version is "the version that ran"): the run's own
+    # SitVersion (the runner records it, 1.2.25); the installed version only when the run recorded none. A run that ran on
+    # 1.2.32 and is sent by a watcher on 1.2.33 says 1.2.32 (the 1.2.32 KPI gate read a mislabelled run record).
+    $ranOn = if ($Run.PSObject.Properties['SitVersion']) { "$($Run.SitVersion)".Trim() } else { '' }
+    if ($ranOn -match '^[0-9]{1,5}(\.[0-9]{1,6}){1,3}$') { $r.Version = $ranOn }   # ASCII digits only, bounded (1.2.35 review round 1, A m5)
+    $r.Job =Get-SitUplinkSlug $Run.JobId; $r.Outcome = Get-SitUplinkOutcome $Run.Status
     $finding = $Run.PSObject.Properties['Findings'] -and [int]$Run.Findings -gt 0
     if ($r.Outcome -eq 'ok' -and $finding) { $r.Outcome = 'warning' }   # ran, but a person must act
     $r.DurationMs = [long]([double]$Run.DurationSec * 1000); $r.RunId = [string]$Run.RowKey
@@ -951,7 +989,8 @@ function ConvertTo-SitUplinkRun {
     } else {
         $bad = @($tasks | Where-Object { $_.status -ne 'Succeeded' } | Select-Object -First 1)
         $r.FailedStep = if ($bad) { & $slug $bad[0].name } else { $jobSlug }
-        $msg = (("$($Run.Message)" -replace '[\w.+-]+@[\w-]+\.[\w.-]+', '<mail>') -replace '\s+', ' ').Trim()
+        # HEARTBEAT-SCHEMA-1: redacted (ConvertTo-SitRedactedText) BEFORE it is cut, so a cut can never leave half a secret
+        $msg = (((ConvertTo-SitRedactedText "$($Run.Message)") -replace '[\w.+-]+@[\w-]+\.[\w.-]+', '<mail>') -replace '\s+', ' ').Trim()
         if ($msg) { $r.ErrorText = $msg.Substring(0, [math]::Min(200, $msg.Length)) }
     }
     if ($code) {
@@ -974,7 +1013,7 @@ function Get-SitSetupSteps {
     param([hashtable]$List, [object[]]$Runs = @(), [object[]]$Agents = @(), [object[]]$Alerts = @(), $PortalOk, [string]$AlertFrom,
         $LastMailFailedUtc, [datetime]$NowUtc = [datetime]::UtcNow, $ImagePatchSelf, $LiveRights, [switch]$WithLiveRights)
     $at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-    $step = { param($k, $t, $s, $how, $d) [ordered]@{ key = $k; title = $t; state = $s; how = $how; since = '1.1.0'; checkedAt = $at; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) } }
+    $step = { param($k, $t, $s, $how, $d) $d = ConvertTo-SitRedactedText "$d"; [ordered]@{ key = $k; title = $t; state = $s; how = $how; since = '1.1.0'; checkedAt = $at; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) } }   # HEARTBEAT-SCHEMA-1: redacted, then cut
     $jobs = @(if ($List) { $List.jobs })
     $recent = { param($id, $min) @($Runs | Where-Object { $_.JobId -eq $id -and ($NowUtc - (ConvertTo-SitUtc $_.StartUtc)).TotalMinutes -le $min }).Count -gt 0 }
     $okAgents = @($Agents | Where-Object { $_.HeartbeatUtc -and ($NowUtc - (ConvertTo-SitUtc $_.HeartbeatUtc)).TotalHours -le 24 })
@@ -1013,6 +1052,7 @@ function Get-SitImagePatchSelfStep {
     param([Parameter(Mandatory)]$Self, [Parameter(Mandatory)][string]$At)
     $st = "$($Self.state)"; $why = $(if ("$($Self.why)" -and "$($Self.why)" -ne '-') { " - $($Self.why)" } else { '' })
     $d = switch ($st) { 'ok' { "self-update to $($Self.commit) (release sequence $($Self.sequence)) read back$why" } 'started' { "self-update to $($Self.commit) (release sequence $($Self.sequence)) started $($Self.atUtc)" } default { "self-update to $($Self.commit) (release sequence $($Self.sequence)) $(if ($st -eq 'rolledback') { 'rolled back' } else { 'failed' })$why" } }
+    $d = ConvertTo-SitRedactedText $d   # HEARTBEAT-SCHEMA-1: the why is error text
     [ordered]@{ key = 'image-patch-self'; title = 'Image patch job updates itself'; state = $(switch ($st) { 'ok' { 'ok' } 'started' { 'unknown' } default { 'missing' } }); how = 'updater'; since = '1.2.31'; checkedAt = $At
         detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) }
 }
@@ -1026,37 +1066,88 @@ function Get-SitAuthDenial([string]$Text) {
     }
     $null
 }
+# identity-permissions window (framework UPLINK-SETUP, Invardia 2026-12-08, asked by ScheduleIT): a job is judged by its last
+# good run within 2x ITS OWN schedule interval, never more than 8 days; never less than the 24 h of the 2026-11-20 ruling (a
+# job every 10 min is not judged on its last 20 min). A job without planned runs (manual, queue) keeps the 24 h.
+$script:SitRightsWindowMinHours = 24
+$script:SitRightsWindowMaxHours = 192   # 8 days
+function Get-SitRightsWindowHours {
+    <# Pure. The hours within which -Job's last good run proves its identity's rights: 2x the LONGEST gap between its next 8
+       planned runs (so a weekday job covers its weekend, a weekly job its week), at least 24, at most 192 (8 days).
+       No schedule / manual / no planned run = 24. -NowUtc is turned into the schedule's wall clock (-TimeZone). #>
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Job, [System.Collections.IDictionary]$List, [datetime]$NowUtc = [datetime]::UtcNow, [string]$TimeZone = 'Europe/Copenhagen')
+    $min = $script:SitRightsWindowMinHours; $max = $script:SitRightsWindowMaxHours
+    if (-not ($Job.Contains('schedule') -and $Job.schedule -is [hashtable]) -or "$($Job.schedule.type)" -in '', 'manual') { return $min }
+    $tz = try { [TimeZoneInfo]::FindSystemTimeZoneById($TimeZone) } catch { [TimeZoneInfo]::FindSystemTimeZoneById('Romance Standard Time') }
+    $from = [TimeZoneInfo]::ConvertTimeFromUtc($NowUtc.ToUniversalTime(), $tz)
+    $cal = if ($List -is [hashtable]) { Get-SitJobCalendar $Job $List } else { $null }
+    $next = @(Get-SitNextRuns -Schedule $Job.schedule -From $from -Count 8 -Calendar $cal | ForEach-Object { $_ })
+    if ($next.Count -lt 2) { return $(if ($next.Count -eq 1) { $max } else { $min }) }   # one planned run in 800 days: rarer than 8 days
+    $gap = 0; for ($i = 1; $i -lt $next.Count; $i++) { $gap = [math]::Max($gap, ($next[$i] - $next[$i - 1]).TotalHours) }
+    [math]::Min($max, [math]::Max($min, 2 * $gap))
+}
+function Get-SitRightsJobWindows {
+    # the identity check's active jobs (internal): { Jobs = id -> job; List; NowUtc; Cache } for Get-SitRightsJobWindow
+    param([System.Collections.IDictionary]$List, [datetime]$NowUtc)
+    $byId = @{}; foreach ($j in @($List.jobs | Where-Object { $_ -and $_.enabled })) { $byId[[string]$j.id] = $j }
+    @{ Jobs = $byId; List = $List; NowUtc = $NowUtc; Cache = @{} }
+}
+function Get-SitRightsJobWindow($W, [string]$Id) {
+    # one job's window from Get-SitRightsJobWindows, computed once (asked only for a run older than 24 h)
+    if (-not $W.Cache.ContainsKey($Id)) {
+        $W.Cache[$Id] = if ($W.Jobs.ContainsKey($Id) -and $W.Jobs[$Id] -is [System.Collections.IDictionary]) { Get-SitRightsWindowHours -Job $W.Jobs[$Id] -List $W.List -NowUtc $W.NowUtc } else { $script:SitRightsWindowMinHours }
+    }
+    $W.Cache[$Id]
+}
 function Get-SitRightsProbeRuns {
-    # per active job (plus the two system jobs): its LATEST finished run of the last 24 h when that run FAILED - the runs
-    # whose log the watcher reads for an authorization refusal (Get-SitAuthDenial)
+    # per active job (plus the system jobs): its LATEST finished run within that job's window (Get-SitRightsWindowHours; 24 h
+    # for a system job) when that run FAILED - the runs whose log the watcher reads for an authorization refusal
+    # (Get-SitAuthDenial)
     param([hashtable]$List, [object[]]$Runs = @(), [datetime]$NowUtc = [datetime]::UtcNow)
-    $ids = @(@($List.jobs | Where-Object enabled | ForEach-Object { $_.id }) + $script:SitSystemJobs | Select-Object -Unique)
-    foreach ($g in ($Runs | Where-Object { $_.JobId -in $ids -and $_.Status -ne 'Running' -and $_.EndUtc -and ($NowUtc - (ConvertTo-SitUtc $_.EndUtc)).TotalHours -le 24 } | Group-Object JobId)) {
+    $w = Get-SitRightsJobWindows -List $List -NowUtc $NowUtc
+    $ids = @(@($w.Jobs.Keys) + $script:SitSystemJobs | Select-Object -Unique)
+    foreach ($g in ($Runs | Where-Object { $_.JobId -in $ids -and $_.Status -ne 'Running' -and $_.EndUtc } | Group-Object JobId)) {
         $last = $g.Group | Sort-Object { ConvertTo-SitUtc $_.StartUtc } | Select-Object -Last 1
-        if ($last.Status -eq 'Failed') { $last }
+        if ($last.Status -ne 'Failed') { continue }
+        $age = ($NowUtc - (ConvertTo-SitUtc $last.EndUtc)).TotalHours
+        if ($age -le $script:SitRightsWindowMinHours -or ($w.Jobs.ContainsKey([string]$g.Name) -and $age -le (Get-SitRightsJobWindow $w ([string]$g.Name)))) { $last }
     }
 }
+function Get-SitRightsHistoryJobs {
+    <# Pure. The active jobs whose older runs the watcher must read for the identity check: no finished run in -Runs (the
+       watcher's last ~2 days) and a window over 24 h (a weekly / monthly job between its runs). At most -Max. #>
+    param([hashtable]$List, [object[]]$Runs = @(), [datetime]$NowUtc = [datetime]::UtcNow, [int]$Max = 20)
+    $w = Get-SitRightsJobWindows -List $List -NowUtc $NowUtc
+    $ran = @{}; foreach ($r in $Runs) { if ($r.Status -ne 'Running' -and $r.EndUtc) { $ran[[string]$r.JobId] = $true } }
+    @($w.Jobs.Keys | Sort-Object | Where-Object { -not $ran.ContainsKey($_) -and $_ -notmatch "'" -and (Get-SitRightsJobWindow $w $_) -gt $script:SitRightsWindowMinHours } | Select-Object -First $Max)
+}
 function Get-SitIdentityRightsState {
-    # control identity-permissions (framework §8.7; Invardia 2026-11-20 option A): proven FROM USE, no right to read rights.
-    # A unit = one identity: each active cloud job + the updater + the watcher (one identity per cloud job), and 'host' (the
-    # servers' identities, every local job). wrong = a unit's latest failed run was refused a right; ok = EVERY unit had a
-    # good run in the last 24 h; otherwise unknown - a unit with no run in 24 h is never ok (Invardia). Too MANY rights is
-    # Invardia's daily RIGHTS-1 audit, not this check.
+    # control identity-permissions (framework §8.7 UPLINK-SETUP; Invardia 2026-11-20 option A, window 2026-12-08): proven FROM
+    # USE, no right to read rights. A unit = one identity: each active cloud job + the updater + the watcher (one identity per
+    # cloud job), and 'host' (the servers' identities, every local job). wrong = a job's latest failed run within its window
+    # was refused a right; ok = EVERY unit had a good run within the window of the job that ran (Get-SitRightsWindowHours: 2x
+    # the job's schedule interval, 24 h .. 8 days; 24 h for the system jobs); otherwise unknown - a job that never ran is never
+    # ok. Too MANY rights is Invardia's daily RIGHTS-1 audit, not this check.
     param([hashtable]$List, [object[]]$Runs = @(), [hashtable]$AuthDenied = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
-    $jobs = @($List.jobs | Where-Object enabled)
-    $unitOf = @{}; foreach ($j in $jobs) { $unitOf[$j.id] = if ($j.runner -eq 'cloud') { $j.id } else { 'host' } }
+    $w = Get-SitRightsJobWindows -List $List -NowUtc $NowUtc
+    $unitOf = @{}; foreach ($j in $w.Jobs.Values) { $unitOf[[string]$j.id] = if ($j.runner -eq 'cloud') { [string]$j.id } else { 'host' } }
     foreach ($s in $script:SitSystemJobs) {
         if ($s -in $script:SitEventJobs -and -not @($Runs | Where-Object { $_.JobId -eq $s -and $_.EndUtc -and ($NowUtc - (ConvertTo-SitUtc $_.EndUtc)).TotalHours -le 24 })) { continue }
         $unitOf[$s] = $s
     }
     $units = @($unitOf.Values | Sort-Object -Unique)
-    $recent = @($Runs | Where-Object { $unitOf.ContainsKey([string]$_.JobId) -and $_.Status -ne 'Running' -and $_.EndUtc -and ($NowUtc - (ConvertTo-SitUtc $_.EndUtc)).TotalHours -le 24 })
     $denied = @(Get-SitRightsProbeRuns -List $List -Runs $Runs -NowUtc $NowUtc | Where-Object { $AuthDenied.ContainsKey([string]$_.RowKey) })
-    if ($denied) { return [ordered]@{ state = 'wrong'; detail = "$($denied[0].JobId) was refused a right: $($AuthDenied[[string]$denied[0].RowKey])" } }
-    $good = @($recent | Where-Object Status -in 'Succeeded', 'Warning' | ForEach-Object { $unitOf[[string]$_.JobId] } | Sort-Object -Unique)
-    $none = @($units | Where-Object { $_ -notin $good })
-    if (-not $none) { [ordered]@{ state = 'ok'; detail = "all $($units.Count) identities had a good run in the last 24 h" } }
-    else { [ordered]@{ state = 'unknown'; detail = "no good run in 24 h for: $($none -join ', ')" } }
+    if ($denied) { return [ordered]@{ state = 'wrong'; detail = (ConvertTo-SitRedactedText "$($denied[0].JobId) was refused a right: $($AuthDenied[[string]$denied[0].RowKey])") } }
+    $good = @{}
+    foreach ($r in @($Runs | Where-Object { $unitOf.ContainsKey([string]$_.JobId) -and $_.Status -in 'Succeeded', 'Warning' -and $_.EndUtc })) {
+        $id = [string]$r.JobId; $u = $unitOf[$id]
+        if ($good.ContainsKey($u)) { continue }
+        $age = ($NowUtc - (ConvertTo-SitUtc $r.EndUtc)).TotalHours
+        if ($age -le $script:SitRightsWindowMinHours -or ($w.Jobs.ContainsKey($id) -and $age -le (Get-SitRightsJobWindow $w $id))) { $good[$u] = $true }
+    }
+    $none = @($units | Where-Object { -not $good.ContainsKey($_) })
+    if (-not $none) { [ordered]@{ state = 'ok'; detail = "all $($units.Count) identities had a good run within their job's window (2x its schedule, 24 h .. 8 days)" } }
+    else { [ordered]@{ state = 'unknown'; detail = "no good run within the job's window (2x its schedule, 24 h .. 8 days) for: $($none -join ', ')" } }
 }
 function Update-SitSchema {
     # The updater on every release (framework §12.23 P4 / P9): when deploy/sql/001-schema.sql or grants.json changed
@@ -1120,6 +1211,14 @@ function Test-SitSetupReportDue {
     foreach ($r in $Sent, $Refused) { if ($r -and "$($r.Hash)" -eq $Hash -and "$($r.Day)" -eq $Day) { return $false } }
     $true
 }
+function Test-SitSetupBaseDue {
+    # Pure. 1.2.35 review round 1 (B 2): may a setup report be due? Yes on a new UTC day (nothing sent or refused today) or
+    # when the report built from the runs already read (-BaseHash) differs from the one recorded with today's sent / refused
+    # report - only then does the watcher read a weekly / monthly job's older runs. -Sent / -Refused: { Hash; BaseHash; Day }.
+    param([Parameter(Mandatory)][string]$BaseHash, [Parameter(Mandatory)][string]$Day, $Sent, $Refused)
+    foreach ($r in $Sent, $Refused) { if ($r -and "$($r.Day)" -eq $Day -and "$($r.BaseHash)" -eq $BaseHash) { return $false } }
+    $true
+}
 function Get-SitSetupReportSetting {
     # Pure. 1.2.32 review round 1 (A4): the SIT_SETUP_REPORT value the cloud-jobs deploy writes on caj-sit-watcher. Until
     # the portal has its own setting, a deploy carries the install's current choice forward: -NoSetupReport = 'off';
@@ -1129,17 +1228,55 @@ function Get-SitSetupReportSetting {
     if ($SetupReport) { return 'on' }
     if ("$Existing".Trim() -ieq 'off') { 'off' } else { 'on' }
 }
+function Get-SitMailControls {
+    <# Pure. The setup report's two mail controls (framework §8.7 UPLINK-SETUP; Invardia task 39809c69, ruling 2026-12-08):
+         no alert sender configured   mail-sender unknown + value 'off' (no mail: neutral at Invardia - ONLY mail-sender may
+                                      carry 'off'; 'off' on any other control rejects the whole report);
+                                      mail-restriction unknown + reasonClass 'not-applicable' (neutral while mail is off)
+         a sender, no mail-check mailbox (MailScopeProbe)  mail-restriction missing (the scope can never be proven)
+         a sender + a mailbox, no scope check recorded yet (a fresh install)  unknown + 'not-run-yet'
+         verified = ok, failed = wrong; a check that ran but could not decide (not-verified / not-allowed) = unknown + 'read-failed'
+       mail-sender with a sender: the setup step's state (ok = ok, missing = wrong - the last mail failed or no sender can be
+       used yet - otherwise unknown, e.g. no mail sent yet). -ScopeState: the recorded scope check of THIS sender ('' = none).
+       value on mail-restriction: the catalogue's enum (verified | not-verified | failed), none while mail is off.
+       alert-recipients (REQUIREMENTS ALERT-RECIPIENTS-MAIL-OFF, Invardia setup.ts MAIL_DEPENDENT_CONTROLS 2026-12-08): while
+       mail is off unknown + reasonClass 'not-applicable' (neutral: nobody to alert is no gap when no mail goes out);
+       with a sender ok when -AlertTo names a recipient, else missing. Never a value. #>
+    param([AllowEmptyString()][AllowNull()][string]$AlertFrom = '', [AllowEmptyString()][AllowNull()][string]$MailProbe = '',
+        [AllowEmptyString()][AllowNull()][string]$ScopeState = '', [AllowEmptyString()][AllowNull()][string]$SenderStep = '',
+        [AllowEmptyCollection()][AllowNull()][string[]]$AlertTo = @())
+    $one = { param($s, $v, $rc) [ordered]@{ state = $s; value = $v; reasonClass = $rc } }
+    if (-not "$AlertFrom".Trim()) {
+        return [ordered]@{ Sender = (& $one 'unknown' 'off' $null); Restriction = (& $one 'unknown' $null 'not-applicable'); Recipients = (& $one 'unknown' $null 'not-applicable') }
+    }
+    $recipients = & $one $(if (@($AlertTo | Where-Object { "$_".Trim() }).Count) { 'ok' } else { 'missing' }) $null $null
+    $sender = & $one $(switch ("$SenderStep") { 'ok' { 'ok' } 'missing' { 'wrong' } default { 'unknown' } }) $null $null
+    $st = "$ScopeState".Trim().ToLowerInvariant()
+    $restriction = if (-not "$MailProbe".Trim()) { & $one 'missing' 'not-verified' $null }
+        elseif ($st -eq 'verified') { & $one 'ok' 'verified' $null }
+        elseif ($st -eq 'failed') { & $one 'wrong' 'failed' $null }
+        elseif (-not $st) { & $one 'unknown' 'not-verified' 'not-run-yet' }
+        else { & $one 'unknown' 'not-verified' 'read-failed' }
+    [ordered]@{ Sender = $sender; Restriction = $restriction; Recipients = $recipients }
+}
 function New-SitSetupReport {
     # Kind 'setup' (framework §8.7): getStarted (from the SAME setup steps the Health page shows) + EVERY control of
     # support/setup-catalog.json, each state ok | missing | wrong | unknown (unknown = could not check, never left out).
     param([Parameter(Mandatory)][hashtable]$Install, [object[]]$Steps = @(), [object[]]$Runs = @(), [object[]]$Agents = @(), [hashtable]$List,
-        [string[]]$AlertTo = @(), [string]$MailRestriction = 'not-verified', [string]$LatestAgent, [bool]$SqlStore = $true, [hashtable]$AuthDenied = @{}, [datetime]$NowUtc = [datetime]::UtcNow,
+        [string[]]$AlertTo = @(), [AllowEmptyString()][AllowNull()][string]$MailRestriction = '', [string]$LatestAgent,
+        # UPLINK-SETUP mail controls (Invardia task 39809c69, ruling 2026-12-08; Get-SitMailControls): the CONFIGURED alert
+        # sender (the portal's / install's sender, verified or not; '' = none) and the mail-check mailbox (MailScopeProbe)
+        [AllowEmptyString()][AllowNull()][string]$AlertFrom = '', [AllowEmptyString()][AllowNull()][string]$MailProbe = '', [bool]$SqlStore = $true, [hashtable]$AuthDenied = @{}, [datetime]$NowUtc = [datetime]::UtcNow,
         [string[]]$OnDemandHosts = @(),   # on-demand test servers (Get-SitOnDemandHosts): offline is not "silent" for them
         # 1.2.33: the updater's daily rights check (releases/live-rights-state.json): the permissions { expected, missing,
         # extra } + missingIds block from a fresh full read, and - only with -SendFindings (Test-SitSetupFindingsOn: on unless
         # SIT_SETUP_FINDINGS is 'off'; Invardia stored the catalogue's finding ids, back office 1.0.1671) - its findings
-        $LiveRights, [switch]$SendFindings)
+        $LiveRights, [switch]$SendFindings,
+        # UPLINK-SETUP 2026-12-08: the runs identity-permissions is judged from - -Runs plus the older runs of the weekly /
+        # monthly jobs (Get-SitRightsHistoryJobs); not given = -Runs
+        [object[]]$RightsRuns = $null)
     $at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    if ($null -eq $RightsRuns) { $RightsRuns = $Runs }
     $req = @{ 'cloud-jobs' = $false }
     # getStarted: the catalogue's steps only (an unknown step refuses the whole report - Invardia setup.ts); the heartbeat's
     # other steps (image-patch-self, live-rights-*, keyvault-*, sql-admin-group) go in the heartbeat's setupSteps
@@ -1155,7 +1292,10 @@ function New-SitSetupReport {
     $od = @($OnDemandHosts | ForEach-Object { "$_".ToLowerInvariant() })
     $stale = @($activeAgents | Where-Object { "$($_.RowKey)".ToLowerInvariant() -notin $od } | Where-Object { -not $_.HeartbeatUtc -or ($NowUtc - (ConvertTo-SitUtc $_.HeartbeatUtc)).TotalMinutes -gt 5 }).Count
     $oldAgent = if ($LatestAgent) { @($activeAgents | Where-Object { $_.PSObject.Properties['AgentVersion'] -and "$($_.AgentVersion)".Trim() -and "$($_.AgentVersion)".Trim() -ne $LatestAgent }).Count } else { -1 }
-    $c = { param($id, $state, $value) $o = [ordered]@{ id = $id; state = $state; sinceUtc = $at }; if ($null -ne $value) { $o.value = [string]$value }; $o }
+    # reasonClass (framework §8.7 CONTROL-REASON-CLASS, Invardia setup.ts): only with state 'unknown' - any other state with one
+    # rejects the WHOLE report, so it is dropped there
+    $c = { param($id, $state, $value, $rc) $o = [ordered]@{ id = $id; state = $state; sinceUtc = $at }; if ($null -ne $value) { $o.value = [string]$value }; if ($rc -and $state -eq 'unknown') { $o.reasonClass = [string]$rc }; $o }
+    $mc = Get-SitMailControls -AlertFrom $AlertFrom -MailProbe $MailProbe -ScopeState $MailRestriction -SenderStep "$($stepState['mail-sender'])" -AlertTo $AlertTo
     $upd = & $recent 'sit-updater' 35   # it runs every 15 min (owner 2026-11-24); one missed run is not a red control
     $controls = @(
         & $c 'updater-deployed' $(if ($upd) { 'ok' } else { 'missing' }) $null
@@ -1163,10 +1303,10 @@ function New-SitSetupReport {
         & $c 'update-ring' 'ok' ([string]$Install.Ring)
         & $c 'uplink-key' 'ok' $null
         & $c 'licence-valid' 'ok' 'not-required'
-        & $c 'mail-sender' $(switch ($stepState['mail-sender']) { 'ok' { 'ok' } 'missing' { 'wrong' } default { 'unknown' } }) $null
-        & $c 'mail-restriction' $(switch ($MailRestriction) { 'verified' { 'ok' } 'failed' { 'wrong' } default { 'unknown' } }) $MailRestriction
-        & $c 'alert-recipients' $(if (@($AlertTo | Where-Object { $_ }).Count) { 'ok' } else { 'missing' }) $null
-        & $c 'identity-permissions' (Get-SitIdentityRightsState -List $List -Runs $Runs -AuthDenied $AuthDenied -NowUtc $NowUtc).state $null   # proven from use (option A)
+        & $c 'mail-sender' $mc.Sender.state $mc.Sender.value $mc.Sender.reasonClass
+        & $c 'mail-restriction' $mc.Restriction.state $mc.Restriction.value $mc.Restriction.reasonClass
+        & $c 'alert-recipients' $mc.Recipients.state $null $mc.Recipients.reasonClass   # unknown + not-applicable while mail is off (ALERT-RECIPIENTS-MAIL-OFF)
+        & $c 'identity-permissions' (Get-SitIdentityRightsState -List $List -Runs $RightsRuns -AuthDenied $AuthDenied -NowUtc $NowUtc).state $null   # proven from use (option A)
         & $c 'last-run-24h' $(if ($okDay) { 'ok' } else { 'missing' }) $null
         & $c 'agents-reporting' $(if (-not $activeAgents) { 'missing' } elseif ($stale) { 'wrong' } else { 'ok' }) $null
         & $c 'agent-version' $(if ($oldAgent -lt 0) { 'unknown' } elseif ($oldAgent) { 'wrong' } else { 'ok' }) $null
@@ -1493,7 +1633,31 @@ lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z
 
 # the optional heartbeat fields the ONE resend after a 4xx leaves out (§8.17). LastRun is NOT one of them (1.2.25): it carries
 # the ring 0 proof of a release (RING0-PROOF-1), so a refused heartbeat must never lose it.
-$script:SitHeartbeatResendDrop = @('Pipeline', 'Jobs', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'Alerts', 'SignIn', 'LicenceId')
+$script:SitHeartbeatResendDrop = @('Pipeline', 'Jobs', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'Alerts', 'SignIn', 'WebApp', 'LicenceId')
+$script:SitEdgeQuietMinutes = 15   # HB-EDGE-1 (Invardia 2026-12-08): at most ONE edge heartbeat per 15 min per install
+function Get-SitHeartbeatEdge {
+    <# Pure. HB-EDGE-1 (framework HEARTBEAT-FIELDS, Invardia 2026-11-22; refined 2026-12-08): besides the hourly heartbeat,
+       one when a user-job run starts or ends - EDGES ONLY, and AT MOST ONE edge heartbeat per 15 min per install.
+       - An END is an edge at its end time.
+       - A START is an edge only while the run is still running 15 min after it started (its edge time = start + 15 min):
+         a run that starts and ends within 15 min sends only its END.
+       - An edge within 15 min of the last EDGE heartbeat (-LastEdgeUtc) is absorbed (never sent on its own; the hourly
+         heartbeat carries it); an edge 15 min or more after it is sent.
+       -LastMark = the newest edge time the last SENT heartbeat (edge or hourly) covered; no -LastMark yet = not due (the
+       next hourly heartbeat records it). Returns { Due; Mark = the newest edge time up to -NowUtc ($null = none) }. #>
+    param([object[]]$Runs = @(), $LastMark, $LastEdgeUtc, [datetime]$NowUtc = [datetime]::UtcNow)
+    $now = $NowUtc.ToUniversalTime(); $quiet = $script:SitEdgeQuietMinutes
+    $edges = foreach ($r in @($Runs | Where-Object { $_ -and $_.JobId -notin $script:SitSystemJobs })) {
+        if ($r.Status -eq 'Running') { $s = ConvertTo-SitUtc $r.StartUtc; if ($s) { $s.AddMinutes($quiet) } }
+        else { ConvertTo-SitUtc $r.EndUtc }
+    }
+    $edges = @($edges | Where-Object { $_ -and $_ -le $now })
+    $mark = if ($edges) { ($edges | Sort-Object)[-1] } else { $null }
+    $last = ConvertTo-SitUtc $LastMark; $lastEdge = ConvertTo-SitUtc $LastEdgeUtc
+    $due = $false
+    if ($last) { $due = [bool]@($edges | Where-Object { $_ -gt $last -and (-not $lastEdge -or $_ -ge $lastEdge.AddMinutes($quiet)) }).Count }
+    [pscustomobject]@{ Due = $due; Mark = $mark }
+}
 function Get-SitHeartbeatResend {
     <# Pure. The heartbeat to send again after Invardia refused it with a 4xx (-Code, its answer -Body), and the log line
        that says what happened: { Heartbeat = a copy without the optional fields except LastRun; Dropped; Line =
@@ -1526,6 +1690,7 @@ function Get-SitHeartbeatResend {
 . (Join-Path $PSScriptRoot 'ScheduleIT.Alerts.ps1')        # ALERT-MAIL-1: one open alert per problem, the analysis, the alert level; the agent's result delivery
 . (Join-Path $PSScriptRoot 'ScheduleIT.Environment.ps1')   # ENV-NAME-MASTER + MAIL-3 / MAIL-ENV: the environment's name, every mail's format   # SECAUDIT-1a 4b / SUPPORT-ACCESS-1: the Support app's level, request, open / close
 . (Join-Path $PSScriptRoot 'ScheduleIT.LiveRights.ps1')    # RIGHTS-1.8 / SECURITY-BASELINE-1 / SEC-10 / SQL-ADMIN-GROUP G5a: the updater's daily rights check (1.2.33)
+. (Join-Path $PSScriptRoot 'ScheduleIT.Health.ps1')        # HEALTH-ALL-1 + GUARD-1 (1.2.35): the uplink Kinds 'health' and 'guard'
 
 Export-ModuleMember -Function Test-SitPackage, Test-SitPackageManifest, Get-SitManifestProfile, Test-SitScriptText, Get-SitPackageHash, Get-SitFileSha256,
     New-SitPackageFromScript, Get-SitModuleFamily, Get-SitModuleFamilies,
@@ -1542,7 +1707,7 @@ Export-ModuleMember -Function Test-SitPackage, Test-SitPackageManifest, Get-SitM
     Get-SitCphZone, ConvertTo-SitCphWall, ConvertFrom-SitCphWall, Get-SitPatchTuesday, Get-SitWindowStart, Get-SitWindowEnd, Get-SitMaintenanceMode, Test-SitWindowScope, Get-SitMaintenanceAt,
     Test-SitMaintenanceWindow, New-SitRepeatingWindow, Format-SitWindow, New-SitCatchUpRequest, Test-SitCatchUpMissed, Get-SitMaintenancePreview, Resolve-SitCalendar, Test-SitCalendarOff,
     Get-SitAfterState, Get-SitWaitDecision, Get-SitLateRuns, Get-SitAlertRecipients, Test-SitSchedulePolicy, Test-SitScheduleRules, Invoke-SitScheduleRulesEdit,
-    Get-SitUplinkSlug, ConvertTo-SitUplinkRun, Select-SitHeartbeatJobs, New-SitUplinkHeartbeat, Get-SitHeartbeatResend, New-SitSizingBlock, ConvertTo-SitGi, Get-SitSetupSteps, Get-SitSqlHealth, Get-SitSqlStatsQuery, ConvertTo-SitStatsStalePct, ConvertTo-SitSqlStatsFields, Get-SitDatabaseStatsCall, ConvertFrom-SitDatabaseStatsRow, Get-SitSqlStatsFields, Test-SitSetupReportOn, Test-SitSetupReportDue, Get-SitSetupReportSetting, New-SitSetupReport, Update-SitSchema,
+    Get-SitUplinkSlug, ConvertTo-SitUplinkRun, Select-SitHeartbeatJobs, New-SitUplinkHeartbeat, Get-SitHeartbeatResend, New-SitSizingBlock, ConvertTo-SitGi, Get-SitSetupSteps, Get-SitSqlHealth, Get-SitSqlStatsQuery, ConvertTo-SitStatsStalePct, ConvertTo-SitSqlStatsFields, Get-SitDatabaseStatsCall, ConvertFrom-SitDatabaseStatsRow, Get-SitSqlStatsFields, Test-SitSetupReportOn, Test-SitSetupReportDue, Test-SitSetupBaseDue, Get-SitSetupReportSetting, Get-SitMailControls, New-SitSetupReport, Update-SitSchema,
     Get-SitAuthDenial, Get-SitRightsProbeRuns, Get-SitIdentityRightsState, Invoke-SitProPull, Get-SitUpdateSignal, Get-SitLiveRuns, Get-SitSignedInstalled, Invoke-SitForcedUpdate, Get-SitEventAction, Get-SitFixClaims, Get-SitTaskClaimVerdict
 # ADMIN-UX-1 phase 3 (ScheduleIT.Cloud.ps1): a second Export-ModuleMember adds to the list above
 Export-ModuleMember -Function Get-SitRightsProfileNames, Test-SitSharedRunnerJob, Get-SitRightsProfiles, ConvertTo-SitRightsProfilesSetting, Test-SitSharedRunnerShape,
@@ -1590,6 +1755,12 @@ Export-ModuleMember -Function Get-SitAlertLevels, Get-SitAlertClass, ConvertFrom
 Export-ModuleMember -Function Test-SitDailyOrRarer, Get-SitAlertMailAfter, Get-SitAlertQuietHold, Get-SitMissedStarts, New-SitUserRuns24h, ConvertTo-SitUserRunsCounts, New-SitHeartbeatAlerts, Get-SitBootUtc, Get-SitInterruptedRuns, New-SitInterruptedRun,
     Test-SitTrialSpan, Get-SitHeartbeatEdition
 # 1.2.33 (ScheduleIT.LiveRights.ps1): the updater's daily rights check (owner decisions ebf4ff4a + eaf4ff4a)
-Export-ModuleMember -Function Test-SitNeverRight, Test-SitGraphWrite, ConvertFrom-SitRightRow, Get-SitExpectedRights, Resolve-SitRightScope, Test-SitRoleNameMatch, Format-SitScopeShort, Get-SitRightsFilePath, ConvertTo-SitPermissionId,
+Export-ModuleMember -Function Test-SitNeverRight, Test-SitGraphWrite, ConvertFrom-SitRightRow, Get-SitExpectedRights, Resolve-SitRightScope, Test-SitRoleNameMatch, Format-SitScopeShort, Get-SitRightsFilePath, Test-SitFullRights, ConvertTo-SitPermissionId,
     Compare-SitIdentityRights, Get-SitReadOutcome, Get-SitPlainSecretCount, Get-SitKeyVaultSteps, Get-SitSqlAdminGroupResult, Get-SitRightsHash, Get-SitLiveRightsCheckedUtc, Test-SitLiveRightsDue,
     Get-SitLiveRightsSteps, Test-SitLiveRightsFresh, Get-SitLiveRightsFindings, Get-SitLiveRightsPermissions, Test-SitSetupFindingsOn, New-SitLiveRightsState, Invoke-SitLiveRightsRead, Get-SitSetupCatalogSteps
+# 1.2.34 (lane l34a): health telemetry - the redaction (HEARTBEAT-SCHEMA-1), the identity-permissions window (UPLINK-SETUP),
+# the run-edge heartbeat (HB-EDGE-1) and the web app's restarts (WEBAPP-HEALTH-SIGNAL-1, ScheduleIT.WebApp.ps1)
+Export-ModuleMember -Function ConvertTo-SitRedactedText, Get-SitRightsWindowHours, Get-SitRightsHistoryJobs, Get-SitHeartbeatEdge,
+    Get-SitRestartReason, Update-SitWebAppHealth, Read-SitWebAppHealth, Select-SitSignInRecord, ConvertTo-SitHeartbeatWebApp
+# 1.2.35 (lane l35b, ScheduleIT.Health.ps1): the uplink Kinds 'health' (framework 12.11d, HEALTH-ALL-1) and 'guard' (GUARD-1)
+Export-ModuleMember -Function New-SitHealthSource, Get-SitHealthSources, Step-SitHealthState, New-SitUplinkHealth, Get-SitGuardTrips, Get-SitGuardRecords

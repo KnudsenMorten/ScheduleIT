@@ -1421,7 +1421,7 @@ function New-SitTempPath {
 Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Invoke-SitSql, Test-SitSqlStore, ConvertTo-SitSqlWhere, Get-SitFinding, Get-SitFindingsHash, Get-SitRunCodeVersion, Write-SitLog, New-SitAuth, Get-SitAccessToken, Invoke-SitRest, Test-SitAcaWriteApi, Get-SitScaleRuleIdentity, Test-SitScaleRuleIdentity, Invoke-SitGraph, Get-SitKeyVaultSecret, Send-SitMail,
     Invoke-SitStorage, Set-SitTableEntity, Get-SitTableEntity, Remove-SitTableEntity, Request-SitCommandClaim, Get-SitBlob, Set-SitBlob, Add-SitAppendBlob, New-SitEmptyJobList, Read-SitJobListBlob, Test-SitJobListMissing,
     Save-SitBlobFile, Send-SitBlobFile, Test-SitSignedManifest, Test-SitImagePatchFrom, Assert-SitArchive, Get-SitSignedPart, Test-SitReleasePointer, Get-SitDatabaseStatsDefinition, Get-SitSqlModuleHash,
-    Get-SitPublicTreeRoot, Get-SitPublicTreeRefusal, ConvertFrom-SitPublicTree,
+    Get-SitPublicTreeRoot, Get-SitShipInternalRoles,Get-SitPublicTreeRefusal, ConvertFrom-SitPublicTree,
     ConvertFrom-SitDockerfileFrom, New-SitMcrFetch, Get-SitImageDetail, Get-SitBaseImages, ConvertTo-SitBaseImagesSetting, Get-SitBaseImageParts, Get-SitBaseImageVersions, Get-SitBaseImagePins, Get-SitComponentPart, New-SitRunningImages,
     ConvertTo-SitRecordTime, Get-SitDockerfileBase, New-SitImageRecord, ConvertTo-SitImageRecordTags, ConvertFrom-SitImageRecordTags, Merge-SitImageRecords, Update-SitImageRecordBlob,
     Get-SitOsUpdateLayer, Get-SitOsUpdateLayerPattern, Remove-SitOsUpdateLayer, Get-SitImageKeepPlan, Get-SitImagePruneCommand, Test-SitImageFresh,

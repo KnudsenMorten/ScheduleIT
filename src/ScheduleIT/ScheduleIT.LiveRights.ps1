@@ -1,6 +1,6 @@
 # ScheduleIT.LiveRights.ps1 -- dot-sourced by ScheduleIT.psm1. The updater's DAILY rights check (1.2.33):
 #   * framework RIGHTS-1.8: every ScheduleIT identity's LIVE Azure role assignments and Graph app role assignments against the
-#     rights file the install runs (the shipped copy /app/sit-identity-rights.json), reported per identity as the setup step
+#     rights file the install runs (a customer: the shipped copy; the vendor: the FULL file, Get-SitRightsFilePath -Vendor), reported per identity as the setup step
 #     live-rights-<role> (ok | missing | unknown; one live-rights unknown until the first read);
 #   * SECURITY-BASELINE-1 / SECURE-WEB-1 point 4: a held right that is not on the list is reported ("also holds"); a
 #     "Never" right (by built-in role GUID, else by name; any Graph WRITE application permission) on an internet-facing
@@ -118,14 +118,35 @@ function Test-SitRoleNameMatch {
     if ($Want -notmatch '<t>') { return $Want -ieq $Have }
     $Have -imatch ('^' + ([regex]::Escape($Want) -replace '<t>', '([0-9a-f]{6}|[0-9a-f]{12})') + '$')
 }
+function Test-SitFullRights {
+    <# Pure (1.2.35 LIVE-RIGHTS-VENDOR-FILE). Is this rights document the FULL deploy/sit-identity-rights.json (the vendor's)
+       rather than the copy a release ships? ConvertTo-SitShippedRights drops every vendor-only role (Get-SitShipInternalRoles),
+       so the full file is the one that still names one of them. -Rights: the parsed document ($null / no roles = not full). #>
+    param([AllowNull()]$Rights)
+    if (-not $Rights -or -not $Rights.PSObject.Properties['roles']) { return $false }
+    $vendorOnly = @(Get-SitShipInternalRoles)
+    [bool](@(@($Rights.roles) | Where-Object { $_ -and "$($_.role)" -in $vendorOnly }).Count)
+}
 function Get-SitRightsFilePath {
     <# 1.2.33 release review round 1 (minor 2): the rights file the updater reads - the RELEASE's (sit-identity-rights.json at
        the root of the released cloud code, -ReleaseRoot) first, else the image's copy (-ImagePath). After a code-only update
        or a failed image build the image's file is older, and the daily rights check would report the release's new rights
-       as extra. -Exists is a test seam. -> the path (the image's when neither exists: reading it then fails as before). #>
-    param([AllowEmptyString()][string]$ReleaseRoot = '', [string]$ImagePath = '/app/sit-identity-rights.json',
-          [scriptblock]$Exists = { param($p) Test-Path -LiteralPath $p -PathType Leaf })
-    if ($ReleaseRoot) { $rel = Join-Path $ReleaseRoot 'sit-identity-rights.json'; if (& $Exists $rel) { return $rel } }
+       as extra. -Exists is a test seam. -> the path (the image's when neither exists: reading it then fails as before).
+       1.2.35 LIVE-RIGHTS-VENDOR-FILE: -Vendor = the VENDOR's install (no SIT_CHANNEL). A release package carries only the
+       SHIPPED copy (its root and repo/deploy/, ConvertTo-SitShippedRights: no vendor-only roles, no 'customer installs'
+       marks), which would give the vendor's daily rights check false MISSING rows and leave its vendor-only identities
+       unchecked. So the vendor takes the first FULL file (Test-SitFullRights; -IsFull is a test seam) of: the release root,
+       the release's repo/deploy/, the image's copy (/app: the vendor's image is built from its own checkout, the full file);
+       when none is full, the customer's order below (the caller says so in its log). A customer: unchanged. #>
+    param([AllowEmptyString()][string]$ReleaseRoot = '', [string]$ImagePath = '/app/sit-identity-rights.json', [switch]$Vendor,
+          [scriptblock]$Exists = { param($p) Test-Path -LiteralPath $p -PathType Leaf },
+          [scriptblock]$IsFull = { param($p) try { Test-SitFullRights (Get-Content -LiteralPath $p -Raw | ConvertFrom-Json) } catch { $false } })
+    $rel = if ($ReleaseRoot) { Join-Path $ReleaseRoot 'sit-identity-rights.json' } else { '' }
+    if ($Vendor) {
+        $repoCopy = if ($ReleaseRoot) { Join-Path (Join-Path (Join-Path $ReleaseRoot 'repo') 'deploy') 'sit-identity-rights.json' } else { '' }
+        foreach ($p in @($rel, $repoCopy, $ImagePath)) { if ($p -and (& $Exists $p) -and (& $IsFull $p)) { return $p } }
+    }
+    if ($rel -and (& $Exists $rel)) { return $rel }
     $ImagePath
 }
 function Format-SitScopeShort {
@@ -215,6 +236,7 @@ function Compare-SitIdentityRights {
     if ($extra.Count) { $parts += "also holds (reported only): $($extra -join ', ')" }
     if (-not $parts.Count) { $parts += "all $expectedN listed rights held" }
     $d = $parts -join '; '
+    $d = ConvertTo-SitRedactedText "$d"   # 1.2.35 review round 1 (A m4): redacted BEFORE the cut, so a cut never leaves half a secret
     [ordered]@{ role = "$($Expected.Role)"; identity = "$($Expected.Identity)"; internetFacing = [bool]$Expected.InternetFacing; state = $state; expected = $expectedN
         missing = @($missing); extra = @($extra); never = @($never); missingIds = @($ids | Select-Object -Unique); unread = @($unread)
         detail = $(if ($d.Length -gt 200) { $d.Substring(0, 197) + '...' } else { $d }) }
@@ -259,7 +281,7 @@ function Get-SitKeyVaultSteps {
        ARM returns it) and keyvault-secrets-only (-PlainSecrets: Get-SitPlainSecretCount). -VaultRead / -ResourcesRead: ok |
        denied | missing | error. state ok | missing | unknown; how updater. #>
     param($Vault, [string]$VaultRead = 'ok', [int]$PlainSecrets = 0, [string]$ResourcesRead = 'ok', [Parameter(Mandatory)][string]$At, [string]$VaultName = '')
-    $step = { param($k, $t, $s, $d) [ordered]@{ key = $k; title = $t; state = $s; how = 'updater'; since = '1.2.33'; checkedAt = $At; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) } }
+    $step = { param($k, $t, $s, $d) $d = ConvertTo-SitRedactedText "$d"; [ordered]@{ key = $k; title = $t; state = $s; how = 'updater'; since = '1.2.33'; checkedAt = $At; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) } }   # redacted before the cut (A m4)
     $why = { param($r) switch ($r) { 'denied' { $script:SitLiveRightsMissingText } 'missing' { 'the install''s Key Vault was not found' } default { 'the read failed - the next daily check tries again' } } }
     $pp = if ($VaultRead -ne 'ok' -or -not $Vault) { & $step 'keyvault-purge-protection' 'Key Vault purge protection' 'unknown' "not read: $(& $why $VaultRead)" }
         elseif ($Vault.properties.enablePurgeProtection -eq $true) { & $step 'keyvault-purge-protection' 'Key Vault purge protection' 'ok' "purge protection is on (soft delete $(if ($Vault.properties.softDeleteRetentionInDays) { "$($Vault.properties.softDeleteRetentionInDays) days" } else { 'on' }))" }
@@ -282,7 +304,7 @@ function Get-SitSqlAdminGroupResult {
        -> @{ Step; Unexpected = [ { What; Security } ] } #>
     param($Admin, [object[]]$Members = @(), [string]$ServerRead = 'ok', [string]$MembersRead = 'ok', [hashtable]$Identities = @{},
         [string[]]$InstallAppIds = @(), [Parameter(Mandatory)][string]$At)
-    $step = { param($s, $how, $d) [ordered]@{ key = 'sql-admin-group'; title = 'SQL admin group'; state = $s; how = $how; since = '1.2.33'; checkedAt = $At; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 197) + '...' } else { $d }) } }
+    $step = { param($s, $how, $d) $d = ConvertTo-SitRedactedText "$d"; [ordered]@{ key = 'sql-admin-group'; title = 'SQL admin group'; state = $s; how = $how; since = '1.2.33'; checkedAt = $At; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 197) + '...' } else { $d }) } }   # redacted before the cut (A m4)
     $why = { param($r, $need) switch ($r) { 'denied' { "$($script:SitLiveRightsMissingText): $need" } 'missing' { 'not found' } default { 'the read failed - the next daily check tries again' } } }
     if ($ServerRead -eq 'none') { return @{ Step = (& $step 'n/a' 'updater' 'this install keeps its data in Storage: no SQL server'); Unexpected = @() } }
     if ($ServerRead -ne 'ok' -or -not $Admin) { return @{ Step = (& $step 'unknown' 'updater' "the SQL server's admin not read: $(& $why $ServerRead $script:SitLiveRightsNeeds.azure)"); Unexpected = @() } }

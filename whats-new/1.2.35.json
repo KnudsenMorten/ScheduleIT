@@ -1,0 +1,38 @@
+{
+  "version": "1.2.35",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "Invardia now gets a daily data-health verdict and a notice when a run is held, the status report shows the portal's health, and error text is masked before it leaves the installation.",
+  "new": [
+    {
+      "title": "A daily data-health verdict",
+      "text": "Once a day the installation tells Invardia whether its run data is healthy, and sends a notice when a run is held (refused or blocked) or a server refused the newest job list. It sends counts, never job output."
+    },
+    {
+      "title": "The portal's health in the status report",
+      "text": "The hourly status report now says how often the portal restarted or failed its health check in the last hour and day, and why it last restarted."
+    },
+    {
+      "title": "A status report right after a run",
+      "text": "The installation also reports right after one of your jobs starts or ends, at most once every 15 minutes, so Invardia sees a new version's first runs at once."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Error text is masked",
+      "text": "Common forms of tokens, keys and passwords in error text are masked before anything leaves the installation, and a run's record names the version that really ran it."
+    },
+    {
+      "title": "No mail check flags without alert mail",
+      "text": "An installation that has no alert mail set up is no longer flagged for the mail checks or the alert recipients."
+    },
+    {
+      "title": "The image clean-up works as intended",
+      "text": "The clean-up of old images no longer stops when exactly one image is to be deleted, and its report counts the images it keeps because they are less than a day old."
+    },
+    {
+      "title": "Fairer judging of job rights",
+      "text": "A job's identity is now judged on its runs within twice the job's own interval (at least a day, at most eight days), so a weekly job is no longer shown as unknown."
+    }
+  ]
+}

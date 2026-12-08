@@ -64,6 +64,16 @@ function Get-SitAcrPullHeaders([string]$Registry, [string]$RefreshToken, [string
     @{ Authorization = "Bearer $at" }
 }
 
+function Read-SitAcrTagTimes([string]$Registry, [string]$RefreshToken, [string]$Repo) {
+    # tag -> lastUpdateTime of one repository (ACR's tag metadata, pull + metadata_read); an empty map when it cannot be read
+    try {
+        $at = (Invoke-RestMethod -Method POST -Uri "https://$Registry/oauth2/token" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 60 -Body @{ grant_type = 'refresh_token'; service = $Registry; scope = "repository:${Repo}:pull,metadata_read"; refresh_token = $RefreshToken }).access_token
+        $r = Invoke-WebRequest -Uri "https://$Registry/acr/v1/$Repo/_tags?n=1000" -Headers @{ Authorization = "Bearer $at" } -TimeoutSec 30 -SkipHttpErrorCheck
+        $m = @{}; if ([int]$r.StatusCode -ne 200) { return $m }
+        foreach ($x in @((ConvertFrom-SitAcrContent $r.Content | ConvertFrom-Json).tags | Where-Object { $_ })) { $m["$($x.name)"] = "$($x.lastUpdateTime)" }
+        $m
+    } catch { @{} }
+}
 function ConvertFrom-SitAcrContent($Content) { if ($Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Content) } else { "$Content" } }
 
 function Read-SitAcrManifest([string]$Registry, [string]$Repo, [string]$Ref, [hashtable]$Headers) {
@@ -113,6 +123,31 @@ function Read-SitAcrRepoView([string]$Registry, [string]$Repo, [hashtable]$Heade
     @($by.Values | ForEach-Object { [pscustomobject]@{ digest = $_.digest; tags = @($_.tags); subject = $_.subject; children = @($_.children) } })
 }
 
+function Get-SitPruneReadBack {
+    <# Pure (1.2.34 release review follow-up). The read-back of one repository after its acr purge run. A planned tag that is
+       still there after a SUCCEEDED run was kept by acr purge --ago 1d on purpose (it is under a day old: another builder's
+       fresh tag - the purge deletes every other tag its filter names), so it is said "kept by --ago 1d" and is NOT a not-clean
+       registry; the next prune takes it once it is older - only when its lastUpdateTime says under 24 h (1.2.35 review round 1, B 4;
+       otherwise, or unknown, "still there", not Ok). After a run that did not succeed it is "still there" (not clean). A
+       kept manifest that is gone is always a WARNING. -> { Ok; Line; KeptByAgo; Stale } #>
+    param([Parameter(Mandatory)][string]$Repo, [string]$RunId = '', [string]$Status = '', [AllowEmptyCollection()][string[]]$DeleteTags = @(),
+          [AllowEmptyCollection()][string[]]$LeftTags = @(), [AllowEmptyCollection()][string[]]$Lost = @(),
+          # 1.2.35 review round 1 (B 4): tag -> its lastUpdateTime (ACR's tag metadata); "kept by --ago 1d" ONLY for a tag
+          # changed in the last 24 h - an older one (or one whose time is not known) that is still there is "still there"
+          [System.Collections.IDictionary]$TagTimes = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
+    $left = @($LeftTags | Where-Object { $_ })
+    $planned = @($DeleteTags | Where-Object { $_ -and $_ -in $left })
+    $ok = $Status -eq 'Succeeded'
+    $young = { param($tg) $tg -and $TagTimes.Contains($tg) -and (Test-SitImageFresh -Created $TagTimes[$tg] -NowUtc $NowUtc) }
+    $kept = @(if ($ok) { $planned | Where-Object { & $young $_ } }); $stale = @($planned | Where-Object { $_ -notin $kept })
+    $lostL = @($Lost | Where-Object { $_ })
+    $gone = @($DeleteTags | Where-Object { $_ }).Count - $planned.Count
+    [pscustomobject]@{
+        Ok = $ok -and -not $lostL.Count -and -not $stale.Count; KeptByAgo = $kept; Stale = $stale
+        Line = "$Repo`: ACR run $RunId $Status; $gone tag(s) deleted, $($left.Count) left ($($left -join ', '))$(if ($kept) { " - kept by --ago 1d (under a day old; the next prune takes them): $($kept -join ', ')" })$(if ($lostL) { " - WARNING: kept manifest(s) missing: $($lostL -join ', ')" })$(if ($stale) { " - still there: $($stale -join ', ')" })"
+    }
+}
+
 function Invoke-SitDeployImagePrune {
     <# IMAGE-PRUNE for the repositories a deploy built. -New: repo -> the tag it built (kept as the PENDING image until a job
        runs it). -> one result per repository { Repo; Ok; Skipped; Line }; every step is said (Write-SitLog). #>
@@ -151,13 +186,14 @@ function Invoke-SitDeployImagePrune {
                 type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux' }; timeout = 900 }
             $until = [datetime]::UtcNow.AddMinutes(12)
             do { Start-Sleep 10; $st = "$((Invoke-SitRest -Uri "$arm$AcrId/runs/$($pr.properties.runId)?api-version=2019-06-01-preview" -Auth $Auth).properties.status)" } while ($st -in 'Queued', 'Started', 'Running' -and [datetime]::UtcNow -lt $until)
-            # the read-back: every kept manifest is still there, no deleted tag is left
+            # the read-back: every kept manifest is still there, no deleted tag is left (a tag acr purge --ago 1d kept on purpose
+            # is said as such, never as "not clean" - Get-SitPruneReadBack)
             $after = @(Read-SitAcrRepoView $Registry $repo $h @($running + $pending))
             $leftTags = @($after | ForEach-Object { @($_.tags) } | Where-Object { $_ })
             $lost = @($plan.Keep | Where-Object { $_ -notin @($after.digest) -and -not (Read-SitAcrManifest $Registry $repo $_ $h) })
-            $stale = @($plan.DeleteTags | Where-Object { $_ -in $leftTags })
-            $x.Skipped = $false; $x.Ok = $st -eq 'Succeeded' -and -not $lost.Count -and -not $stale.Count
-            $x.Line = "$repo`: ACR run $($pr.properties.runId) $st; $(@($plan.DeleteTags).Count) tag(s) deleted, $($leftTags.Count) left ($($leftTags -join ', '))$(if ($lost) { " - WARNING: kept manifest(s) missing: $($lost -join ', ')" })$(if ($stale) { " - still there: $($stale -join ', ')" })"
+            $tagTimes = if (@($plan.DeleteTags | Where-Object { $_ -in $leftTags }).Count) { Read-SitAcrTagTimes $Registry $rt $repo } else { @{} }
+            $rb = Get-SitPruneReadBack -Repo $repo -RunId "$($pr.properties.runId)" -Status $st -DeleteTags @($plan.DeleteTags) -LeftTags $leftTags -Lost $lost -TagTimes $tagTimes
+            $x.Skipped = $false; $x.Ok = $rb.Ok; $x.Line = $rb.Line
         } catch { $x.Skipped = $false; $x.Ok = $false; $x.Line = "$repo`: $((("$($_.Exception.Message)") -split "`n")[0]) - what is not yet deleted is kept" }
         Write-SitLog "image prune (read back): $($x.Line)" $(if ($x.Ok) { 'OK' } else { 'WARN' })
     }

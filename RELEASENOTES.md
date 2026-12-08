@@ -3,6 +3,13 @@
 > What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
 > [docs/DESIGN.md](docs/DESIGN.md).
 
+## 1.2.35 - 2026-12-08
+- **A daily data-health verdict and notices when a run is held:** once a day the installation tells Invardia whether its run data is healthy (runs, stuck runs, the job list, the database, the status report and the run results), and it sends a notice when a run is refused or blocked, or a server refused the newest job list - and again when that clears. It sends counts and states, and the job's name only when exactly one job is held; never a job's output. It is on for every installation that sends the status report, like the setup report.
+- **The portal's health in the status report:** how often the portal restarted and failed its health check in the last hour and the last day, and when and why it last restarted, read by the update job every 15 minutes with the right it already holds.
+- **A status report right after a run:** the installation also reports right after one of your jobs starts or ends, at most once every 15 minutes; a run's record now names the version that really ran it.
+- **Error text is masked before it leaves the installation:** common forms of tokens, keys and passwords - also with a prefixed name such as DB_PASSWORD or in a URL-encoded address - connection secrets and certificate blocks are replaced before error text goes into a run record, a setup step or a report.
+- **Fairer judging of job rights:** a job's identity is judged on its runs within twice the job's own interval (at least a day, at most eight days), so a weekly job is no longer shown as unknown.
+- **Fixes:** an installation without alert mail is no longer flagged for the mail checks or the alert recipients; the image clean-up no longer stops when exactly one image is to be deleted, and its report counts the images kept because they are less than a day old; when the installer stops on a right it must not find, it names the exact assignment to remove.
 ## 1.2.34 - 2026-12-08
 - **Running the installer again no longer stops at the security image update job:** since 1.2.33 the update job's identity can read the installation's resource group, and the installer's check that this identity holds no right on the security image update job counted that read right too, so every installer run stopped at "Deploying the security image patch job". The check now counts only rights that can change the job; the rule itself is unchanged.
 - **Old images are cleaned up after a build again:** the clean-up after a build stopped with a warning about an image's creation time it could not read; it now plans and deletes as intended (images younger than a day are still never deleted).

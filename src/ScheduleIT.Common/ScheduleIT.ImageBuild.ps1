@@ -110,9 +110,12 @@ function Get-SitImageKeepPlan {
        -> Repo, Keep (digests), Delete (digests), DeleteTags, Missing, UntaggedSafe, Line #>
     param([Parameter(Mandatory)][string]$Repo, [AllowEmptyCollection()][object[]]$Manifests = @(), [AllowEmptyCollection()][string[]]$Running = @(),
           [AllowEmptyCollection()][string[]]$Pending = @(), [switch]$TaggedOnly, [datetime]$NowUtc = [datetime]::UtcNow)
-    $all = @($Manifests | Where-Object { $_ -and "$($_.digest)" })
-    $byD = @{}; foreach ($m in $all) { $byD["$($m.digest)"] = $m }
-    $byTag = @{}; foreach ($m in $all) { foreach ($t in @($m.tags | Where-Object { $_ })) { $byTag["$t"] = "$($m.digest)" } }
+    # every field is read through $get (l35a): under ScheduleIT.Common's Set-StrictMode -Version 3.0 a missing key / property
+    # throws, and the shapes differ (the deploy's view has no createdTime, a test or ACR list may have no subject / children)
+    $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $all = @($Manifests | Where-Object { $_ -and "$(& $get $_ 'digest')" })
+    $byD = @{}; foreach ($m in $all) { $byD["$(& $get $m 'digest')"] = $m }
+    $byTag = @{}; foreach ($m in $all) { foreach ($t in @(& $get $m 'tags' | Where-Object { $_ })) { $byTag["$t"] = "$(& $get $m 'digest')" } }
     $seed = [System.Collections.Generic.List[string]]::new(); $missing = [System.Collections.Generic.List[string]]::new(); $unseen = [System.Collections.Generic.List[string]]::new()
     foreach ($r in @(@($Running | ForEach-Object { @{ ref = "$_"; run = $true } }) + @($Pending | ForEach-Object { @{ ref = "$_"; run = $false } }))) {
         if (-not $r.ref) { continue }
@@ -126,19 +129,20 @@ function Get-SitImageKeepPlan {
     # 1.2.34 hotfix (gp185): the deploy's registry read (tags + manifests, pull only) has NO createdTime - read it without a
     # strict-mode throw; an unknown age is not "fresh" here, and acr purge --ago 1d still keeps a fresh one at the delete
     foreach ($m in $all) {
-        $ct = if ($m -is [System.Collections.IDictionary]) { $m['createdTime'] } elseif ($m.PSObject.Properties['createdTime']) { $m.createdTime } else { $null }
-        if (Test-SitImageFresh -Created $ct -NowUtc $NowUtc) { $seed.Add("$($m.digest)") }
+        if (Test-SitImageFresh -Created (& $get $m 'createdTime') -NowUtc $NowUtc) { $seed.Add("$(& $get $m 'digest')") }
     }
     $keep = [System.Collections.Generic.HashSet[string]]::new(); $q = [System.Collections.Generic.Queue[string]]::new()
     foreach ($d in $seed) { if ($keep.Add($d)) { $q.Enqueue($d) } }
     while ($q.Count) {
         $d = $q.Dequeue()
-        $next = @(@($byD[$d].children | Where-Object { $_ }) + @($all | Where-Object { "$($_.subject)" -eq $d } | ForEach-Object { "$($_.digest)" }))
+        $next = @(@(& $get $byD[$d] 'children' | Where-Object { $_ }) + @($all | Where-Object { "$(& $get $_ 'subject')" -eq $d } | ForEach-Object { "$(& $get $_ 'digest')" }))
         foreach ($n in $next) { if ($keep.Add("$n")) { $q.Enqueue("$n") } }
     }
-    $del = if ($missing.Count) { @() } else { @($all | Where-Object { -not $keep.Contains("$($_.digest)") } | ForEach-Object { "$($_.digest)" }) }
-    $delTags = @($all | Where-Object { "$($_.digest)" -in $del } | ForEach-Object { @($_.tags) } | Where-Object { $_ } | Sort-Object -Unique)
-    $untaggedKept = @(@($keep | Where-Object { -not @($byD[$_].tags | Where-Object { $_ }).Count }) + @($unseen | Where-Object { $_ -match '^sha256:' }))
+    # always an array (1.2.35, l35a): an `if` that yields ONE digest unrolls to a plain string, and its .Count throws under the
+    # module's Set-StrictMode -Version 3.0 - the deploy prune of a repository with exactly one image to delete stopped there
+    $del = @(if (-not $missing.Count) { $all | Where-Object { -not $keep.Contains("$(& $get $_ 'digest')") } | ForEach-Object { "$(& $get $_ 'digest')" } })
+    $delTags = @($all | Where-Object { "$(& $get $_ 'digest')" -in $del } | ForEach-Object { @(& $get $_ 'tags') } | Where-Object { $_ } | Sort-Object -Unique)
+    $untaggedKept = @(@($keep | Where-Object { -not @(& $get $byD[$_] 'tags' | Where-Object { $_ }).Count }) + @($unseen | Where-Object { $_ -match '^sha256:' }))
     $line = if ($missing.Count) { "$Repo`: $($all.Count) images, a running image is not in the registry ($($missing -join ', ')) - nothing deleted" }
             else { "$Repo`: $($all.Count) images, $($keep.Count) kept (what runs + pending + their children / referrers), $($del.Count) to delete$(if ($unseen.Count) { "; not in the list: $($unseen -join ', ')" })" }
     [pscustomobject]@{ Repo = $Repo; Keep = @($keep); Delete = $del; DeleteTags = $delTags; Missing = @($missing); UntaggedSafe = -not $untaggedKept.Count; Line = $line }

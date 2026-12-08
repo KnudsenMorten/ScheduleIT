@@ -237,7 +237,15 @@ if ($updP -match '^[0-9a-fA-F-]{36}$') {
     $jobScope = "$rgId/providers/Microsoft.App/jobs/caj-sit-imagepatch"
     $listed = @((Invoke-SitRest -Uri "$arm$jobScope/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=$([uri]::EscapeDataString("principalId eq '$updP'"))" -Auth $auth).value)
     $onJob = @(Select-SitRightsThatChange -Assignments $listed -Scope $jobScope -PrincipalId $updP)
-    if ($onJob.Count) { throw "id-sit-updater holds $($onJob.Count) role assignment(s) on caj-sit-imagepatch - it must hold none (Invardia ruling 2026-12-05); remove them: $(@($onJob | ForEach-Object { "$(("$($_.properties.roleDefinitionId)" -split '/')[-1]) at $($_.properties.scope)" }) -join '; ')" }
+    if ($onJob.Count) {
+        # 1.2.34 release review follow-up: name each assignment's id, its role NAME (read from its role definition) and scope,
+        # and the ready-to-run removal (Format-SitRoleAssignmentRemoval, deploy/SitInstall.ps1)
+        $roleNames = @{}
+        foreach ($rdId in @($onJob | ForEach-Object { "$($_.properties.roleDefinitionId)" } | Where-Object { $_ } | Select-Object -Unique)) {
+            try { $roleNames[($rdId -split '/')[-1].ToLowerInvariant()] = "$((Invoke-SitRest -Uri "$arm$($rdId)?api-version=2022-04-01" -Auth $auth).properties.roleName)" } catch { }
+        }
+        throw "id-sit-updater holds $($onJob.Count) role assignment(s) on caj-sit-imagepatch - it must hold none (Invardia ruling 2026-12-05); remove them:`n$(@(Format-SitRoleAssignmentRemoval -Assignments $onJob -RoleNames $roleNames) -join "`n")"
+    }
     Write-SitLog "id-sit-updater holds no right that can change caj-sit-imagepatch (read back; $($listed.Count - $onJob.Count) inherited read-only)" OK
 }
 
