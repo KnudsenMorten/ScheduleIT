@@ -35,7 +35,10 @@ if (Test-SitSqlStore) {
     } catch { Write-SitLog "ACTION REQ: audit retention failed: $(($_.Exception.Message -split "`n")[0])" WARN }
 }
 $acct = $env:SIT_STORAGE; $stId = $env:SIT_STORAGE_ID; $arm = 'https://management.azure.com'
-$rights = Get-Content '/app/sit-identity-rights.json' -Raw | ConvertFrom-Json
+# the rights file of the RELEASE this run executes (its root, as Ship builds the cloud part), else the image's copy: after a
+# code-only update or a failed image build the image's file is older (1.2.33 release review round 1, minor 2)
+$rightsFile = Get-SitRightsFilePath -ReleaseRoot (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent)
+$rights = Get-Content -LiteralPath $rightsFile -Raw | ConvertFrom-Json
 $hostRights = @(($rights.roles | Where-Object role -eq 'host').rights.azure | ForEach-Object { $n, $s = $_ -split '@', 2; @{ role = $n.Trim(); scope = $s.Trim() } })
 # a server's rights are on the storage account or one of its blob containers (review 2026-11-28: no server writes
 # releases or config, so a process on a server can never replace the agent release)
@@ -210,6 +213,20 @@ try {
     catch { Write-SitLog "webapp-state.json not written: $(("$_" -split "`n")[0])" WARN }
 } catch { $failed++; Write-SitLog "web app: the portal's availability choice could not be read ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" ERROR }
 
+# ---- the web app's sign-in layer for the heartbeat (framework HEARTBEAT-FIELDS SignIn / SEC-12, 1.2.33) -------------------
+# Read from the RUNNING ca-sit-web (its containers + authConfigs/current) with the right this job already holds on it
+# (Container Apps Contributor on ca-sit-web alone) and recorded in releases/signin-state.json; the watcher, which holds no
+# ARM read, sends it as SignIn while the record is at most 48 h old. Telemetry only: a failed read or write never fails the
+# run - the last record stays and ages out (src/ScheduleIT/ScheduleIT.WebApp.ps1 Read-SitSignInState).
+try {
+    $si = Read-SitSignInState -AppId "$rgId/providers/Microsoft.App/containerApps/ca-sit-web" -Auth $auth
+    Write-SitLog $si.Line $si.Level
+    if ($si.Record) {
+        try { Set-SitBlob -Account $acct -Container releases -Name 'signin-state.json' -Content ($si.Record | ConvertTo-Json -Compress) -Auth $auth | Out-Null }
+        catch { Write-SitLog "signin-state.json not written: $(("$_" -split "`n")[0])" WARN }
+    }
+} catch { Write-SitLog "sign-in layer: not read ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+
 # ---- the SQL audit (framework SECURITY-BASELINE-1 §12.23 P8; owner 2026-12-05 "Approve (Recommended)", 1.2.22) -------------
 # The SAME converge the deploy runs (src/ScheduleIT/ScheduleIT.SqlAudit.ps1): the 10 groups to the install's Log Analytics
 # workspace and the principal-AND-action predicate that leaves out only the batch / RPC-completed traffic of id-sit-web,
@@ -281,6 +298,28 @@ try {
         }
     }
 } catch { Write-SitLog "mail-send scope: the daily check could not be asked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+
+# ---- the identities' live rights, the Key Vault and the SQL admin group, checked DAILY (1.2.33; owner decisions ebf4ff4a +
+# eaf4ff4a, 2026-12-08: Reader on the resource group, Graph Application.Read.All + GroupMember.Read.All - read only) -------
+# Framework RIGHTS-1.8 (every ScheduleIT identity's live Azure + Graph rights against the rights file this image carries),
+# SECURITY-BASELINE-1 / SECURE-WEB-1 point 4 (a Never right on an internet-facing identity = a SECURITY finding; this job
+# never removes one), ALIGN-AUTO-ALL SEC-10 (purge protection; secrets only in Key Vault) and SQL-ADMIN-GROUP G5a (the
+# admin group's members). GET calls only (src/ScheduleIT/ScheduleIT.LiveRights.ps1); the result goes to
+# releases/live-rights-state.json, which the watcher reports (heartbeat setupSteps; the setup report). Once a day, and at once
+# when the rights file changed (like the licence's daily check). A customer install gets the rights at its next installer
+# run: until then a 403 is reported as the right missing - never a failed run; nothing here ever fails the run.
+try {
+    $rightsText = Get-Content -LiteralPath $rightsFile -Raw   # the release's file first (Get-SitRightsFilePath, above)
+    $rightsHash = Get-SitRightsHash $rightsText
+    $lrPrev = $null; try { $lb = Get-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Auth $auth; if ($lb) { $lrPrev = $lb.Content | ConvertFrom-Json } } catch { }
+    if (Test-SitLiveRightsDue -State $lrPrev -RightsHash $rightsHash) {
+        $lr = Invoke-SitLiveRightsRead -ResourceGroupId $rgId -Rights $rights -RightsHash $rightsHash -Customer:([bool]"$env:SIT_CHANNEL".Trim()) -VaultName "$kv" `
+            -SqlServerName $(if ("$env:SIT_SQL" -match '^([a-z0-9-]+)\.database\.windows\.net/') { $Matches[1] } else { '' }) -NoSql:(-not (Test-SitSqlStore)) `
+            -IdentityNames $installIds -InstallAppIds @(ConvertFrom-SitKeepAudited "$env:SIT_KEEP_AUDITED") -Auth $auth
+        foreach ($l in $lr.Lines) { Write-SitLog $l.Text $l.Level }
+        Set-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Content ($lr.State | ConvertTo-Json -Depth 8 -Compress) -Auth $auth | Out-Null
+    }
+} catch { Write-SitLog "rights check: not done this run ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
 # ---- releases from Invardia's Pro channel (SIT-PRO-CHANNEL; owner 2026-11-27 "Like the Pro products"; Invardia 2026-11-29) --
 # Every run: POST /api/updates/scheduleit/manifest with the install key + the licence (both in the install's own vault).
@@ -478,6 +517,43 @@ try {
         if ($ir.Changed) { Write-SitLog "running images: the image patch's records copied ($(@($imgRecs | ForEach-Object { "$($_.repo) $(if ($_.base) { $_.base.Substring(0, 19) } else { 'base unknown' }) on $(@($_.components).Count)" }) -join '; '))" OK }
     }
 } catch { Write-SitLog "running images: the image patch's records could not be copied ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+
+# ---- running images: PROOF BY LAYERS (1.2.33 lane l33e; src/ScheduleIT.Common/ScheduleIT.BaseImages.ps1 Invoke-SitLayerProof).
+# An image built before the image records (1.2.31) and never rebuilt has no record, so the heartbeat left it out ("Not
+# known" on Invardia's Security images page). For each component WITHOUT a record, at most once a day: which image it runs
+# (the ARM read this job already has - Reader on the resource group since 1.2.33 where the installer granted it, else its
+# Container Apps (Jobs) Contributor on ca-sit-web and its own jobs; a 403 = tried again tomorrow), that image's layers from
+# the install's OWN registry (AcrPull@<acr>, the right this job pulls its own image with), the candidate Microsoft bases'
+# layers from mcr.microsoft.com (anonymous). Only a FULL ordered layer-prefix match writes a record (source 'layers', the
+# deploy's shape) into releases/running-images.json, and never over an existing record (Merge-SitImageRecords). The tries:
+# releases/image-layer-proof.json. No new right. Never fails this run.
+try {
+    $lpBlob = Get-SitBlob -Account $acct -Container releases -Name 'running-images.json' -Auth $auth
+    $lpRecs = if ($lpBlob -and $lpBlob.Content) { ($lpBlob.Content | ConvertFrom-Json -AsHashtable).components } else { $null }
+    if ($null -eq $lpRecs) { $lpRecs = @{} }
+    $lpTried = Get-SitBlob -Account $acct -Container releases -Name 'image-layer-proof.json' -Auth $auth
+    $lpState = if ($lpTried -and $lpTried.Content) { $lpTried.Content | ConvertFrom-Json -AsHashtable } else { $null }
+    $lpComps = @(@('caj-sit-updater', 'caj-sit-watcher', 'ca-sit-web') + @("$env:SIT_DEPLOYED_JOBS" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) +
+        @(@($list.jobs) | Where-Object { $_ -and "$($_.runner)" -eq 'cloud' -and "$($_.containerJob)" } | ForEach-Object { "$($_.containerJob)" }))
+    if (@(Select-SitLayerProofDue -Components $lpComps -Records $lpRecs -State $lpState).Count) {
+        $lpSelf = Invoke-SitRest -Uri "https://management.azure.com$rgId/providers/Microsoft.App/jobs/caj-sit-updater?api-version=2025-01-01" -Auth $auth
+        $lpOwnReg = "$((Split-SitImageRef "$($lpSelf.properties.template.containers[0].image)").Registry)"
+        # the release's Dockerfiles (the cloud part's repo/ folder, the same place as deploy/sql above): the pin per part
+        $lpRepo = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'repo'
+        $lpDocker = @{}; foreach ($p in (Get-SitBaseImageParts)) { $fp = Join-Path $lpRepo $p.file; if (Test-Path -LiteralPath $fp) { $lpDocker[$p.file] = Get-Content -LiteralPath $fp -Raw } }
+        $lpAcrCache = @{}
+        $lp = Invoke-SitLayerProof -Components $lpComps -Records $lpRecs -State $lpState -Dockerfiles $lpDocker -OwnRegistry $lpOwnReg -StorageAccount $acct `
+            -ReadResource { param($n) $k = if ($n -like 'ca-*') { 'containerApps' } else { 'jobs' }; $x = Invoke-SitRest -Uri "https://management.azure.com$rgId/providers/Microsoft.App/$k/$n`?api-version=2025-01-01" -Auth $auth; @{ image = "$($x.properties.template.containers[0].image)"; tags = $x.tags } } `
+            -RegistryFetch { param($Path, $Accept) Invoke-SitAcrRead -Registry $lpOwnReg -Path $Path -Accept $Accept -Auth $auth -Cache $lpAcrCache } `
+            -McrFetch (New-SitMcrFetch)
+        foreach ($l in $lp.Lines) { Write-SitLog $l.Text $l.Level }
+        if (@($lp.Records).Count) {
+            $ir = Update-SitImageRecordBlob -Account $acct -Auth $auth -Records $lp.Records
+            if ($ir.Changed) { Write-SitLog "running images: $(@($lp.Records).Count) component(s) proven by layers and recorded ($(@($lp.Records | ForEach-Object { "$($_.components[0]) $($_.base.Substring(0, 19))" }) -join '; '))" OK }
+        }
+        Set-SitBlob -Account $acct -Container releases -Name 'image-layer-proof.json' -Content ($lp.State | ConvertTo-Json -Depth 6 -Compress) -Auth $auth | Out-Null
+    }
+} catch { Write-SitLog "running images: the proof by layers was not done this run ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
 if ($failed) { exit 1 }
 Write-SitLog 'SUCCESS' OK

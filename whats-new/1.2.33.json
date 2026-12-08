@@ -1,0 +1,43 @@
+{
+  "version": "1.2.33",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "This update includes everything in 1.2.32: the installation checks its own rights every day, reports its base images and database statistics, and its images take Ubuntu's security updates at every build.",
+  "new": [
+    {
+      "title": "The installation checks its own rights daily",
+      "text": "Daily, the update job checks ScheduleIT's own identities hold only their rights and reports who administers its database. Its new read rights, tenant-wide reads of app registrations and group memberships, arrive at the next installer run.",
+      "action": "Run the installer again so the daily rights check can read everything."
+    },
+    {
+      "title": "The base image of every part is reported",
+      "text": "The installation reports which Microsoft base image each part runs, also for images built before this update: it proves the base by comparing the image layers, without a rebuild."
+    },
+    {
+      "title": "Ubuntu security updates at every build",
+      "text": "The job images ScheduleIT builds, and the security image update's own rebuild, now take Ubuntu's latest security updates during the build."
+    },
+    {
+      "title": "Old images cleaned up after every build",
+      "text": "After every build only the images that run, and the new one, stay in your registry; older images are deleted and the result is read back."
+    },
+    {
+      "title": "Database statistics health is reported",
+      "text": "The hourly status report says whether the database refreshes its statistics in the background; after the next installer run also how many are out of date and when they were last refreshed."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Also in this update: 1.2.32",
+      "text": "A Community installation now completes, the licence is checked once a day, the setup report goes to Invardia support by default, and the status report gives a finer licence state."
+    },
+    {
+      "title": "The docs-check mail links to Health",
+      "text": "The daily documentation check mail now carries the link to the Health page, like the other alert mails."
+    },
+    {
+      "title": "The sign-in protection is reported",
+      "text": "The status report says whether the portal is protected by Microsoft's built-in sign-in."
+    }
+  ]
+}

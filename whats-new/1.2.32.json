@@ -1,0 +1,30 @@
+{
+  "version": "1.2.32",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "A Community installation now completes, the licence is checked once a day, and the setup report goes to Invardia support by default.",
+  "new": [
+    {
+      "title": "The licence is checked once a day",
+      "text": "An installation with a licence now asks Invardia once a day whether its licence is still the newest one, so a replaced licence is picked up within a day. When it is current, nothing changes and nothing is stored."
+    },
+    {
+      "title": "The setup report is on by default",
+      "text": "An installation identified to Invardia now sends its setup report by default, like the hourly status report, so Invardia support sees which setup steps are done. It can be switched off when the installation is deployed."
+    },
+    {
+      "title": "A clearer licence state in the status report",
+      "text": "The hourly status report now also says when the installation is waiting for its licence or cannot read it, and sends the grace end date only while the licence is in grace."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A Community installation now completes",
+      "text": "The cloud jobs step now accepts the signed Community release, so a Community installation no longer stops there and shows the version it runs."
+    },
+    {
+      "title": "A clear next step for Community installs",
+      "text": "When the cloud jobs step finds no usable release, a Community installation is told to wait for the update job to apply the Community release and then run the installer again."
+    }
+  ]
+}

@@ -969,8 +969,10 @@ function ConvertTo-SitUplinkRun {
 function Get-SitSetupSteps {
     # the one-time setup steps of this install (heartbeat setupSteps; Invardia task 53BC31B0). Pure: the watcher passes
     # what it read. state ok | missing | n/a | unknown; key ^[a-z0-9]+(-[a-z0-9]+)*$; detail <= 200.
+    # -LiveRights: the updater's daily rights check (releases/live-rights-state.json, 1.2.33; $null = not read yet / not
+    # passed): its steps (Get-SitLiveRightsSteps) are added only when the watcher passes -WithLiveRights.
     param([hashtable]$List, [object[]]$Runs = @(), [object[]]$Agents = @(), [object[]]$Alerts = @(), $PortalOk, [string]$AlertFrom,
-        $LastMailFailedUtc, [datetime]$NowUtc = [datetime]::UtcNow, $ImagePatchSelf)
+        $LastMailFailedUtc, [datetime]$NowUtc = [datetime]::UtcNow, $ImagePatchSelf, $LiveRights, [switch]$WithLiveRights)
     $at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     $step = { param($k, $t, $s, $how, $d) [ordered]@{ key = $k; title = $t; state = $s; how = $how; since = '1.1.0'; checkedAt = $at; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) } }
     $jobs = @(if ($List) { $List.jobs })
@@ -997,8 +999,15 @@ function Get-SitSetupSteps {
         # updater from the job's record) - only once an install has one. ok = updated and read back; a failed or rolled-back one
         # is 'missing' (the framework's states have no 'failed'), the reason in the detail; still running = unknown
         if ($ImagePatchSelf -and "$($ImagePatchSelf.state)") { Get-SitImagePatchSelfStep -Self $ImagePatchSelf -At $at }
+        # 1.2.33 (RIGHTS-1.8, SEC-10, SQL-ADMIN-GROUP G5a): live-rights-<role> per identity, keyvault-purge-protection,
+        # keyvault-secrets-only, sql-admin-group - one live-rights (unknown) until the updater's first daily read
+        if ($WithLiveRights) { Get-SitLiveRightsSteps -State $LiveRights -NowUtc $NowUtc }
     )
 }
+# the setup catalogue's steps (support/setup-catalog.json 'steps', which Invardia stores): the setup report's getStarted may
+# name ONLY these - an unknown step refuses the whole report (Invardia setup.ts). A test keeps the list equal to the file.
+$script:SitSetupCatalogSteps = @('portal-deployed', 'job-list', 'updater-deployed', 'watcher-deployed', 'mail-sender', 'agent-enrolled', 'first-job', 'uplink-key', 'cloud-jobs')
+function Get-SitSetupCatalogSteps { @($script:SitSetupCatalogSteps) }
 function Get-SitImagePatchSelfStep {
     # the setupStep image-patch-self (pure; heartbeat setupSteps shape, since 1.2.31) from releases/imagepatch-self.json
     param([Parameter(Mandatory)]$Self, [Parameter(Mandatory)][string]$At)
@@ -1092,15 +1101,49 @@ function Update-SitSchema {
     Invoke-SitSql -NonQuery -Auth $Auth -Parameters @{ h = $hash } -Query "DECLARE @v sql_variant = CAST(@h AS nvarchar(64)); EXEC sys.$verb @name = N'sit_schema', @value = @v, @level0type = N'SCHEMA', @level0name = N'sit'" | Out-Null
     "schema $hash applied ($n object grant(s); grants before $($before.Count), after $($after.Count), new $added, lost 0 - $(if ($full) { 'full list' } else { 'only the grants the updater can see' }))"
 }
+function Test-SitSetupReportOn {
+    # 1.2.32 (UPLINK-SETUP, framework §8.7 "Customer consent": default ON for Pro identified installs, like the heartbeat):
+    # the watcher sends Kind 'setup' unless it is switched OFF. -Setting = SIT_SETUP_REPORT ('off' = off; '' / missing / 'on'
+    # / anything else = on, so an install deployed before 1.2.32 starts sending with the 1.2.32 code, no redeploy). It never
+    # goes where the heartbeat does not: the SAME identified gate (an install key - a Pro install, Community has none - and
+    # SIT_INSTALL_ID).
+    param([AllowEmptyString()][AllowNull()][string]$Setting = '', [AllowEmptyString()][AllowNull()][string]$UplinkKey = '', [AllowEmptyString()][AllowNull()][string]$InstallId = '')
+    if (-not "$UplinkKey".Trim() -or -not "$InstallId".Trim()) { return $false }
+    "$Setting".Trim() -ine 'off'
+}
+function Test-SitSetupReportDue {
+    # Pure. 1.2.32 review round 1 (B3): is the setup report (re)sent this run? Once a UTC day and on every change of state:
+    # sent when neither the last SENT report nor the last REFUSED one (a 4xx / 5xx / no answer) has this report's hash on
+    # this day - a refused report is not resent every hour, only when its content or the day changes.
+    # -Sent / -Refused: the watcher's alerts rows 'setupsent' / 'setuprefused' ({ Hash, Day }) or $null.
+    param([Parameter(Mandatory)][string]$Hash, [Parameter(Mandatory)][string]$Day, $Sent, $Refused)
+    foreach ($r in $Sent, $Refused) { if ($r -and "$($r.Hash)" -eq $Hash -and "$($r.Day)" -eq $Day) { return $false } }
+    $true
+}
+function Get-SitSetupReportSetting {
+    # Pure. 1.2.32 review round 1 (A4): the SIT_SETUP_REPORT value the cloud-jobs deploy writes on caj-sit-watcher. Until
+    # the portal has its own setting, a deploy carries the install's current choice forward: -NoSetupReport = 'off';
+    # -SetupReport = 'on'; otherwise the existing job's value is kept when it is 'off'; a new job or a missing / other value = 'on'.
+    param([AllowEmptyString()][AllowNull()][string]$Existing = '', [switch]$SetupReport, [switch]$NoSetupReport)
+    if ($NoSetupReport) { return 'off' }
+    if ($SetupReport) { return 'on' }
+    if ("$Existing".Trim() -ieq 'off') { 'off' } else { 'on' }
+}
 function New-SitSetupReport {
     # Kind 'setup' (framework §8.7): getStarted (from the SAME setup steps the Health page shows) + EVERY control of
     # support/setup-catalog.json, each state ok | missing | wrong | unknown (unknown = could not check, never left out).
     param([Parameter(Mandatory)][hashtable]$Install, [object[]]$Steps = @(), [object[]]$Runs = @(), [object[]]$Agents = @(), [hashtable]$List,
         [string[]]$AlertTo = @(), [string]$MailRestriction = 'not-verified', [string]$LatestAgent, [bool]$SqlStore = $true, [hashtable]$AuthDenied = @{}, [datetime]$NowUtc = [datetime]::UtcNow,
-        [string[]]$OnDemandHosts = @())   # on-demand test servers (Get-SitOnDemandHosts): offline is not "silent" for them
+        [string[]]$OnDemandHosts = @(),   # on-demand test servers (Get-SitOnDemandHosts): offline is not "silent" for them
+        # 1.2.33: the updater's daily rights check (releases/live-rights-state.json): the permissions { expected, missing,
+        # extra } + missingIds block from a fresh full read, and - only with -SendFindings (Test-SitSetupFindingsOn: on unless
+        # SIT_SETUP_FINDINGS is 'off'; Invardia stored the catalogue's finding ids, back office 1.0.1671) - its findings
+        $LiveRights, [switch]$SendFindings)
     $at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     $req = @{ 'cloud-jobs' = $false }
-    $gs = @($Steps | ForEach-Object { [ordered]@{ step = $_.key; required = $(if ($req.ContainsKey($_.key)) { $req[$_.key] } else { $true }); state = $(switch ($_.state) { 'ok' { 'done' } 'n/a' { 'skipped' } 'missing' { 'open' } default { 'open' } }); sinceUtc = $at } })
+    # getStarted: the catalogue's steps only (an unknown step refuses the whole report - Invardia setup.ts); the heartbeat's
+    # other steps (image-patch-self, live-rights-*, keyvault-*, sql-admin-group) go in the heartbeat's setupSteps
+    $gs = @($Steps | Where-Object { "$($_.key)" -in $script:SitSetupCatalogSteps } | ForEach-Object { [ordered]@{ step = $_.key; required = $(if ($req.ContainsKey($_.key)) { $req[$_.key] } else { $true }); state = $(switch ($_.state) { 'ok' { 'done' } 'n/a' { 'skipped' } 'missing' { 'open' } default { 'open' } }); sinceUtc = $at } })
     $stepState = @{}; foreach ($s in $Steps) { $stepState[$s.key] = $s.state }
     $recent = { param($id, $min) @($Runs | Where-Object { $_.JobId -eq $id -and ($NowUtc - (ConvertTo-SitUtc $_.StartUtc)).TotalMinutes -le $min }).Count -gt 0 }
     $user = @($Runs | Where-Object { $_.JobId -notin $script:SitSystemJobs })
@@ -1134,7 +1177,10 @@ function New-SitSetupReport {
     # InstallId / ClaimedTenantId / EnvironmentName)
     $r = Get-SitUplinkEnvelope 'setup' $Install
     foreach ($k in 'InstallId', 'ClaimedTenantId', 'EnvironmentName') { $r.Remove($k) }
-    $r.getStarted = $gs; $r.controls = $controls; $r.findings = @()
+    $r.getStarted = $gs; $r.controls = $controls
+    $r.findings = @(if ($SendFindings) { Get-SitLiveRightsFindings -State $LiveRights -NowUtc $NowUtc })
+    $perm = Get-SitLiveRightsPermissions -State $LiveRights -NowUtc $NowUtc
+    if ($perm) { $r.permissions = $perm.permissions; $r.missingIds = @($perm.missingIds) }
     $r
 }
 function Get-SitSqlHealth {
@@ -1154,7 +1200,118 @@ function Get-SitSqlHealth {
         $s = @(Invoke-SitSql -Auth $Auth -Query "SELECT CAST(ROUND(MAX(avg_log_write_percent), 0) AS int) AS peakLog, SUM(CASE WHEN avg_cpu_percent >= 99 OR avg_data_io_percent >= 99 OR avg_log_write_percent >= 99 THEN 1 ELSE 0 END) AS atLimit15s FROM sys.dm_db_resource_stats WHERE end_time > DATEADD(hour, -1, SYSUTCDATETIME())")[0]
         if ($null -ne $s.peakLog) { $d.peakLogWritePct1h = [int]$s.peakLog; $d.minutesAtLimit1h = [int][math]::Floor([int]$s.atLimit15s / 4) }
     } catch { }
+    # SQL-STATS-PROOF (framework HEARTBEAT-FIELDS Database row + §12.27, 1.2.33): statsAsync / statsStalePct /
+    # statsRefreshedUtc. Each is LEFT OUT when it cannot be read - never 0, never a share of only the tables the caller sees.
+    # The two statistics keys come from sitstats.usp_DatabaseStats when it is there (owner decision d7f82991, Get-SitSqlStatsFields).
+    foreach ($k in (Get-SitSqlStatsFields -Query { param($s) Invoke-SitSql -Auth $Auth -Query $s }).GetEnumerator()) { $d[$k.Key] = $k.Value }
     if ($d.Count) { $d } else { $null }
+}
+function Get-SitDatabaseStatsCall {
+    <# Pure. The one statement that runs sitstats.usp_DatabaseStats (deploy/sql/005-database-stats.sql, owner decision d7f82991).
+       OBJECT_ID is NULL when the procedure is not there OR the caller holds no right on it: then no row, nothing sent. #>
+    "IF OBJECT_ID(N'sitstats.usp_DatabaseStats', N'P') IS NOT NULL EXEC sitstats.usp_DatabaseStats;"
+}
+function ConvertFrom-SitDatabaseStatsRow {
+    <# Pure. statsStalePct (whole 0..100) and statsRefreshedUtc (yyyy-MM-ddTHH:mm:ssZ) from the ONE row of
+       sitstats.usp_DatabaseStats, in Invardia's validator shape. A NULL / out-of-range / malformed value is LEFT OUT (never 0). #>
+    param($Row)
+    $o = [ordered]@{}
+    if (-not $Row) { return $o }
+    $v = { param($n) if ($Row -is [System.Collections.IDictionary]) { $Row[$n] } else { $p = $Row.PSObject.Properties[$n]; if ($p) { $p.Value } } }
+    $p = & $v 'statsStalePct'; $i = 0
+    if ($null -ne $p -and $p -isnot [DBNull] -and [int]::TryParse("$p", [ref]$i) -and $i -ge 0 -and $i -le 100) { $o.statsStalePct = $i }
+    $r = & $v 'statsRefreshedUtc'
+    if ($r -is [datetime]) { $o.statsRefreshedUtc = [datetime]::SpecifyKind($r, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) }
+    elseif ("$r" -match '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z?$') {
+        $t = [datetime]::MinValue
+        if ([datetime]::TryParseExact($Matches[1], 'yyyy-MM-ddTHH:mm:ss', [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$t)) { $o.statsRefreshedUtc = "$($Matches[1])Z" }
+    }
+    $o
+}
+function Get-SitSqlStatsFields {
+    <# The SQL-STATS keys of Database. -Query { param($sql) rows } runs one read-only statement on the caller's connection.
+       1. statsAsync (and, for a database-wide reader only, the two statistics keys) from Get-SitSqlStatsQuery, as since l33a.
+       2. sitstats.usp_DatabaseStats (owner decision d7f82991): when it runs, statsStalePct / statsRefreshedUtc are ITS values
+          (a NULL there = left out). When it is not there or EXECUTE is refused (no row / an error), they stay as step 1 left
+          them - for the watcher: left out, exactly as before the procedure. statsAsync is never taken from it. Never throws. #>
+    param([Parameter(Mandatory)][scriptblock]$Query)
+    $o = [ordered]@{}
+    try { foreach ($k in (ConvertTo-SitSqlStatsFields -Facts (@(& $Query (Get-SitSqlStatsQuery))[0])).GetEnumerator()) { $o[$k.Key] = $k.Value } } catch { }
+    $row = $null
+    try { $row = @(& $Query (Get-SitDatabaseStatsCall)) | Where-Object { $null -ne $_ } | Select-Object -First 1 } catch { $row = $null }
+    if ($null -ne $row) {
+        foreach ($k in 'statsStalePct', 'statsRefreshedUtc') { $o.Remove($k) }
+        foreach ($k in (ConvertFrom-SitDatabaseStatsRow -Row $row).GetEnumerator()) { $o[$k.Key] = $k.Value }
+    }
+    $o
+}
+function Get-SitSqlStatsQuery {
+    <# Pure. The ONE read of the three SQL-STATS keys (one row), read-only:
+         statsAsync    sys.databases.is_auto_update_stats_async_on of DB_ID() (the database you are connected to is always
+                       visible in sys.databases - no right needed);
+         full          1 when the caller can read the statistics of EVERY user table of the database: SELECT on the
+                       database, or db_owner / db_ddladmin. sys.dm_db_stats_properties answers only for a table the caller
+                       may SELECT from or owns, and sys.stats lists only the tables it may see - so without a database-wide
+                       read the share would be of the caller's own few tables (a guess). The watcher's role sit_watcher
+                       holds SELECT on 6 tables and VIEW DATABASE STATE (deploy/sql/grants.json): full = 0 there today;
+         statsTotal / statsReadable / statsStale / refreshedUtc   over ALL user-table statistics of the database, no
+                       exclusions (Invardia 2026-12-08: until its validator takes Database.statsExcluded)
+                       (sys.stats x sys.dm_db_stats_properties): readable = rows known (a statistic never built has none),
+                       stale = modification_counter > rows * 20 / 100 + 500 (SQL integer division, framework §12.27 point 2,
+                       the same rule PIM and EPS use), refreshedUtc = the newest last_updated (yyyy-MM-ddTHH:mm:ss, UTC on
+                       Azure SQL). Read only when full = 1. #>
+    @"
+DECLARE @full int = CASE WHEN IS_ROLEMEMBER(N'db_owner') = 1 OR IS_ROLEMEMBER(N'db_ddladmin') = 1 OR HAS_PERMS_BY_NAME(NULL, N'DATABASE', N'SELECT') = 1 THEN 1 ELSE 0 END;
+DECLARE @total int, @readable int, @stale int, @refreshed nvarchar(30);
+IF @full = 1
+    SELECT @total = COUNT(*), @readable = COUNT(sp.[rows]),
+           @stale = SUM(CASE WHEN sp.[rows] IS NOT NULL AND sp.modification_counter > (sp.[rows] * 20 / 100) + 500 THEN 1 ELSE 0 END),
+           @refreshed = CONVERT(nvarchar(30), MAX(sp.last_updated), 126)
+    FROM sys.stats s
+    JOIN sys.tables t ON t.object_id = s.object_id
+    OUTER APPLY sys.dm_db_stats_properties(s.object_id, s.stats_id) sp
+    WHERE t.is_ms_shipped = 0;
+SELECT (SELECT CAST(is_auto_update_stats_async_on AS int) FROM sys.databases WHERE database_id = DB_ID()) AS statsAsync,
+       @full AS [full], @total AS statsTotal, @readable AS statsReadable, @stale AS statsStale, @refreshed AS refreshedUtc;
+"@
+}
+# Invardia 2026-12-08: statsStalePct counts ALL user-table statistics until Invardia's validator takes Database.statsExcluded
+# (an unknown field may refuse the heartbeat). The one exclusion this build knows - statistics never built (no rows, so they
+# cannot be judged stale) left out of the denominator - is OFF: $false = the share is of every statistic. Turn it on only
+# together with sending statsExcluded, once Invardia says its validator accepts it.
+$script:SitStatsExcludeUnbuilt = $false
+function ConvertTo-SitStatsStalePct {
+    <# Pure. statsStalePct = stale / counted (-Readable: every statistic, or the built ones when the exclusion is on) * 100 as a WHOLE number 0..100, a half rounded UP (12.5 -> 13), in decimal
+       arithmetic - the same contract as PIM and EPS. $null (left out) when nothing is readable or the numbers do not add up:
+       an unreadable database is never "0 % stale". #>
+    param($Readable, $Stale)
+    $r = 0L; $s = 0L
+    if ($null -eq $Readable -or $Readable -is [DBNull] -or $null -eq $Stale -or $Stale -is [DBNull]) { return $null }
+    if (-not [long]::TryParse("$Readable", [ref]$r) -or -not [long]::TryParse("$Stale", [ref]$s)) { return $null }
+    if ($r -le 0 -or $s -lt 0 -or $s -gt $r) { return $null }
+    [int][math]::Round((100 * [decimal]$s) / [decimal]$r, 0, [MidpointRounding]::AwayFromZero)
+}
+function ConvertTo-SitSqlStatsFields {
+    <# Pure. The SQL-STATS keys of Database from one row of Get-SitSqlStatsQuery (-Facts): statsAsync (bool), statsStalePct
+       (whole 0..100, ConvertTo-SitStatsStalePct) and statsRefreshedUtc (yyyy-MM-ddTHH:mm:ssZ) - in Invardia's validator
+       shape (heartbeatstate.ts: soft bool / num 0..100 / iso). statsStalePct and statsRefreshedUtc only when the read covered
+       every table (full = 1); each key left out when it was not read. #>
+    param($Facts)
+    $o = [ordered]@{}
+    if (-not $Facts) { return $o }
+    $v = { param($n) $p = $Facts.PSObject.Properties[$n]; if ($Facts -is [System.Collections.IDictionary]) { $Facts[$n] } elseif ($p) { $p.Value } }
+    $a = & $v 'statsAsync'
+    if ($null -ne $a -and $a -isnot [DBNull] -and "$a" -in '0', '1', 'True', 'False') { $o.statsAsync = "$a" -in '1', 'True' }
+    if ("$(& $v 'full')" -ne '1') { return $o }
+    $pct = ConvertTo-SitStatsStalePct -Readable (& $v $(if ($script:SitStatsExcludeUnbuilt) { 'statsReadable' } else { 'statsTotal' })) -Stale (& $v 'statsStale')
+    if ($null -ne $pct) { $o.statsStalePct = $pct }
+    $ru = & $v 'refreshedUtc'
+    if ($ru -is [datetime]) { $o.statsRefreshedUtc = [datetime]::SpecifyKind($ru, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) }
+    elseif ("$ru" -match '^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})') {
+        $t = [datetime]::MinValue
+        if ([datetime]::TryParseExact($Matches[1], 'yyyy-MM-ddTHH:mm:ss', [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$t)) { $o.statsRefreshedUtc = "$($Matches[1])Z" }
+    }
+    $o
 }
 function ConvertTo-SitGi([string]$Memory) {
     # "0.5Gi" / "1Gi" / "512Mi" -> GiB as a number; anything else $null (never a guess)
@@ -1336,7 +1493,7 @@ lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z
 
 # the optional heartbeat fields the ONE resend after a 4xx leaves out (§8.17). LastRun is NOT one of them (1.2.25): it carries
 # the ring 0 proof of a release (RING0-PROOF-1), so a refused heartbeat must never lose it.
-$script:SitHeartbeatResendDrop = @('Pipeline', 'Jobs', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'Alerts', 'LicenceId')
+$script:SitHeartbeatResendDrop = @('Pipeline', 'Jobs', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'Alerts', 'SignIn', 'LicenceId')
 function Get-SitHeartbeatResend {
     <# Pure. The heartbeat to send again after Invardia refused it with a 4xx (-Code, its answer -Body), and the log line
        that says what happened: { Heartbeat = a copy without the optional fields except LastRun; Dropped; Line =
@@ -1368,6 +1525,7 @@ function Get-SitHeartbeatResend {
 . (Join-Path $PSScriptRoot 'ScheduleIT.Directory.ps1')     # PEOPLE-SEARCH-1: the directory store the engine fills (caj-sit-commands)
 . (Join-Path $PSScriptRoot 'ScheduleIT.Alerts.ps1')        # ALERT-MAIL-1: one open alert per problem, the analysis, the alert level; the agent's result delivery
 . (Join-Path $PSScriptRoot 'ScheduleIT.Environment.ps1')   # ENV-NAME-MASTER + MAIL-3 / MAIL-ENV: the environment's name, every mail's format   # SECAUDIT-1a 4b / SUPPORT-ACCESS-1: the Support app's level, request, open / close
+. (Join-Path $PSScriptRoot 'ScheduleIT.LiveRights.ps1')    # RIGHTS-1.8 / SECURITY-BASELINE-1 / SEC-10 / SQL-ADMIN-GROUP G5a: the updater's daily rights check (1.2.33)
 
 Export-ModuleMember -Function Test-SitPackage, Test-SitPackageManifest, Get-SitManifestProfile, Test-SitScriptText, Get-SitPackageHash, Get-SitFileSha256,
     New-SitPackageFromScript, Get-SitModuleFamily, Get-SitModuleFamilies,
@@ -1384,7 +1542,7 @@ Export-ModuleMember -Function Test-SitPackage, Test-SitPackageManifest, Get-SitM
     Get-SitCphZone, ConvertTo-SitCphWall, ConvertFrom-SitCphWall, Get-SitPatchTuesday, Get-SitWindowStart, Get-SitWindowEnd, Get-SitMaintenanceMode, Test-SitWindowScope, Get-SitMaintenanceAt,
     Test-SitMaintenanceWindow, New-SitRepeatingWindow, Format-SitWindow, New-SitCatchUpRequest, Test-SitCatchUpMissed, Get-SitMaintenancePreview, Resolve-SitCalendar, Test-SitCalendarOff,
     Get-SitAfterState, Get-SitWaitDecision, Get-SitLateRuns, Get-SitAlertRecipients, Test-SitSchedulePolicy, Test-SitScheduleRules, Invoke-SitScheduleRulesEdit,
-    Get-SitUplinkSlug, ConvertTo-SitUplinkRun, Select-SitHeartbeatJobs, New-SitUplinkHeartbeat, Get-SitHeartbeatResend, New-SitSizingBlock, ConvertTo-SitGi, Get-SitSetupSteps, Get-SitSqlHealth, New-SitSetupReport, Update-SitSchema,
+    Get-SitUplinkSlug, ConvertTo-SitUplinkRun, Select-SitHeartbeatJobs, New-SitUplinkHeartbeat, Get-SitHeartbeatResend, New-SitSizingBlock, ConvertTo-SitGi, Get-SitSetupSteps, Get-SitSqlHealth, Get-SitSqlStatsQuery, ConvertTo-SitStatsStalePct, ConvertTo-SitSqlStatsFields, Get-SitDatabaseStatsCall, ConvertFrom-SitDatabaseStatsRow, Get-SitSqlStatsFields, Test-SitSetupReportOn, Test-SitSetupReportDue, Get-SitSetupReportSetting, New-SitSetupReport, Update-SitSchema,
     Get-SitAuthDenial, Get-SitRightsProbeRuns, Get-SitIdentityRightsState, Invoke-SitProPull, Get-SitUpdateSignal, Get-SitLiveRuns, Get-SitSignedInstalled, Invoke-SitForcedUpdate, Get-SitEventAction, Get-SitFixClaims, Get-SitTaskClaimVerdict
 # ADMIN-UX-1 phase 3 (ScheduleIT.Cloud.ps1): a second Export-ModuleMember adds to the list above
 Export-ModuleMember -Function Get-SitRightsProfileNames, Test-SitSharedRunnerJob, Get-SitRightsProfiles, ConvertTo-SitRightsProfilesSetting, Test-SitSharedRunnerShape,
@@ -1413,7 +1571,8 @@ Export-ModuleMember -Function ConvertFrom-SitEnvironmentAnswer, Get-SitInvardiaE
 Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, ConvertFrom-SitSupportRequest, Get-SitSupportVerdict, Get-SitSupportSessionKey, Get-SitSupportCall, ConvertFrom-SitSupportConsent, Get-SitSupportConsent, Invoke-SitSupportConsent
 # WEBAPP-ALWAYSON-APPLY-1 (ScheduleIT.WebApp.ps1): the updater applies the portal's 24x7 / on-demand choice
 Export-ModuleMember -Function Get-SitAppTag, Resolve-SitWebAppAlwaysOnApply, New-SitWebAppAlwaysOnPatch, Test-SitWebAppAlwaysOnApplied, Invoke-SitWebAppAlwaysOn,
-    Test-SitWebAppNotGranted, Get-SitSettingCorrelation, Resolve-SitLiveSizing, New-SitWebAppApplyAudit, New-SitWebAppState, Get-SitWebAppLiveFact
+    Test-SitWebAppNotGranted, Get-SitSettingCorrelation, Resolve-SitLiveSizing, New-SitWebAppApplyAudit, New-SitWebAppState, Get-SitWebAppLiveFact,
+    Get-SitSignInLayer, Read-SitSignInState, ConvertTo-SitHeartbeatSignIn
 # PEOPLE-SEARCH-1 (ScheduleIT.Directory.ps1): the directory store - the engine half (caj-sit-commands)
 Export-ModuleMember -Function Get-SitDirectoryLookupKinds, Get-SitDirectoryUserSelect, Get-SitDirectoryGroupSelect, Test-SitDirectoryLookupKey, Get-SitDirectoryLookupGraphPath, Test-SitDirectoryNotGranted, Get-SitDirectoryNotGrantedText,
     ConvertTo-SitDirectoryPrincipalRecord, Save-SitDirectoryPrincipals, Invoke-SitDirectoryLookupQueue, Get-SitDirectoryNamedAddresses, Invoke-SitDirectoryCollect
@@ -1425,8 +1584,12 @@ Export-ModuleMember -Function Get-SitSqlAuditPrincipal, Get-SitSqlAuditPredicate
     Test-SitMailSendDeployed, Test-SitMailSendProbeDue, New-SitMailSendProbeMessage, Test-SitMailSendProbeMessage, Invoke-SitGraphProbeSend, Invoke-SitMailSendScopeProbe, Get-SitMailSendScopeView, Get-SitMailRestriction, Resolve-SitMailSendViewDeployed
 # ALERT-MAIL-1 (ScheduleIT.Alerts.ps1, 1.2.22): alert mails that help, one per problem, at the customer's level; the agent's result delivery
 Export-ModuleMember -Function Get-SitAlertLevels, Get-SitAlertClass, ConvertFrom-SitAlertLevelSetting, ConvertTo-SitAlertLevelSetting, Get-SitAlertLevelFor, Test-SitAlertMailable,
-    ConvertTo-SitProblemKey, Step-SitOpenAlerts, Resolve-SitAlertSend, Get-SitLogTimeGap, Get-SitRunAnalysis, Get-SitMissedAnalysis, Get-SitJobLink, Get-SitViewLink, New-SitAlertMail,
+    ConvertTo-SitProblemKey, Step-SitOpenAlerts, Resolve-SitAlertSend, Get-SitLogTimeGap, Get-SitRunAnalysis, Get-SitMissedAnalysis, Get-SitJobLink, Get-SitViewLink, New-SitAlertMail, New-SitDocsMail,
     Test-SitIntervalMissed, Test-SitScopeAlertCleared, Get-SitScopeAlertFate, Get-SitScopeReminderAlert, Get-SitScopeAlertInfo, Get-SitDigestGroups, Get-SitLogUploadPlan, Get-SitAgentLogName, Send-SitRunLog, Step-SitPendingTry, Test-SitPendingDue
 # 1.2.29 (ScheduleIT.Alerts.ps1): ALERT-QUIET-1, the heartbeat's Alerts, the run a restart killed; the heartbeat's Edition
 Export-ModuleMember -Function Test-SitDailyOrRarer, Get-SitAlertMailAfter, Get-SitAlertQuietHold, Get-SitMissedStarts, New-SitUserRuns24h, ConvertTo-SitUserRunsCounts, New-SitHeartbeatAlerts, Get-SitBootUtc, Get-SitInterruptedRuns, New-SitInterruptedRun,
     Test-SitTrialSpan, Get-SitHeartbeatEdition
+# 1.2.33 (ScheduleIT.LiveRights.ps1): the updater's daily rights check (owner decisions ebf4ff4a + eaf4ff4a)
+Export-ModuleMember -Function Test-SitNeverRight, Test-SitGraphWrite, ConvertFrom-SitRightRow, Get-SitExpectedRights, Resolve-SitRightScope, Test-SitRoleNameMatch, Format-SitScopeShort, Get-SitRightsFilePath, ConvertTo-SitPermissionId,
+    Compare-SitIdentityRights, Get-SitReadOutcome, Get-SitPlainSecretCount, Get-SitKeyVaultSteps, Get-SitSqlAdminGroupResult, Get-SitRightsHash, Get-SitLiveRightsCheckedUtc, Test-SitLiveRightsDue,
+    Get-SitLiveRightsSteps, Test-SitLiveRightsFresh, Get-SitLiveRightsFindings, Get-SitLiveRightsPermissions, Test-SitSetupFindingsOn, New-SitLiveRightsState, Invoke-SitLiveRightsRead, Get-SitSetupCatalogSteps

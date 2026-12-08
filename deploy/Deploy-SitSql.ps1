@@ -18,6 +18,7 @@
   for this run only - recorded in the install's grant record (<name>.open-grants.json) and removed + read back by deploy\Close-SitInstallGrants.ps1 at
   the end. The Support app's standing access is a READ-ONLY database user (role sit_support_read: SELECT on schema sit).
   deploy\sql\004-support.sql adds the support grant path (SECAUDIT-1a 4b/4c) to a customer database.
+  deploy\sql\005-database-stats.sql adds sitstats.usp_DatabaseStats (owner decision d7f82991; its own dbo-owned schema) to every database.
 #>
 [CmdletBinding()]
 param([string]$AdminAppId, [string]$AdminName, [ValidateSet('Application', 'Group', 'User')][string]$AdminType = 'Application', [switch]$SkipAccess,
@@ -177,6 +178,32 @@ if (-not $SkipAccess) {
         }
         $supportLevel = "$(@(Invoke-SitSql -Auth $auth -Query 'SELECT level FROM sitsupport.support_consent WHERE id = 1')[0].level)"
     }
+    # the heartbeat's statistics read (owner decision d7f82991, 2026-12-08): sitstats.usp_DatabaseStats, EXECUTE AS OWNER
+    # (dbo), read-only, EXECUTE for sit_watcher only - in its OWN dbo-owned schema sitstats, created with its denies and its
+    # grant in one transaction (1.2.33 release review round 1, M1). The admin's step - no ScheduleIT role can create, alter
+    # or drop anything in sitstats - so every install (internal and customer) gets it here, at its install or its next
+    # redeploy; after 004, so the support roles are denied on it too. Read back: the SHA-256 of its definition against the
+    # shipped text, owner, the one grant, the denies, no other object in sitstats, the old sit.usp_DatabaseStats gone.
+    $dsText = Get-Content (Join-Path $PSScriptRoot 'sql\005-database-stats.sql') -Raw
+    $dsWant = Get-SitDatabaseStatsDefinition -SqlText $dsText
+    Invoke-Batches $dsText
+    $dsq = @"
+SELECT OBJECT_DEFINITION(OBJECT_ID(N'sitstats.usp_DatabaseStats')) AS def,
+       USER_NAME(OBJECTPROPERTY(OBJECT_ID(N'sitstats.usp_DatabaseStats'), 'OwnerId')) AS owner,
+       USER_NAME((SELECT principal_id FROM sys.schemas WHERE name = N'sitstats')) AS schemaOwner,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'sitstats.usp_DatabaseStats') AND state IN ('G', 'W') AND permission_name = N'EXECUTE' AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'sit_watcher')) AS watcherExec,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class = 1 AND major_id = OBJECT_ID(N'sitstats.usp_DatabaseStats') AND state IN ('G', 'W') AND NOT (permission_name = N'EXECUTE' AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'sit_watcher'))) AS otherGrants,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class = 3 AND major_id = SCHEMA_ID(N'sitstats') AND state IN ('G', 'W')) AS schemaGrants,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class = 3 AND major_id = SCHEMA_ID(N'sitstats') AND state = 'D' AND permission_name IN (N'ALTER', N'CONTROL') AND grantee_principal_id = DATABASE_PRINCIPAL_ID(N'sit_updater')) AS updaterDenied,
+       (SELECT COUNT(*) FROM sys.objects WHERE schema_id = SCHEMA_ID(N'sitstats') AND object_id <> ISNULL(OBJECT_ID(N'sitstats.usp_DatabaseStats'), 0)) AS otherObjects,
+       CASE WHEN OBJECT_ID(N'sit.usp_DatabaseStats') IS NULL THEN 0 ELSE 1 END AS oldThere
+"@
+    $ds = @(Invoke-SitSql -Auth $auth -Query $dsq)[0]
+    $dsSha = Get-SitSqlModuleHash "$($ds.def)"   # the live definition's hash, as Get-SitDatabaseStatsDefinition hashes the shipped text
+    if (-not "$($ds.def)" -or $dsSha -ne $dsWant.Sha256 -or "$($ds.owner)" -ne 'dbo' -or "$($ds.schemaOwner)" -ne 'dbo' -or "$($ds.watcherExec)" -ne '1' -or "$($ds.otherGrants)" -ne '0' -or "$($ds.schemaGrants)" -ne '0' -or "$($ds.updaterDenied)" -ne '2' -or "$($ds.otherObjects)" -ne '0' -or "$($ds.oldThere)" -ne '0') {
+        throw "sitstats.usp_DatabaseStats did not read back as set (owner decision d7f82991): definition $(if (-not "$($ds.def)") { 'MISSING' } elseif ($dsSha -eq $dsWant.Sha256) { 'as shipped' } else { "NOT as shipped (SHA-256 $dsSha, shipped $($dsWant.Sha256))" }) owner=$($ds.owner) schema owner=$($ds.schemaOwner) watcher EXECUTE=$($ds.watcherExec) other grants=$($ds.otherGrants) schema grants=$($ds.schemaGrants) updater ALTER/CONTROL denied=$($ds.updaterDenied) other objects=$($ds.otherObjects) old sit.usp_DatabaseStats=$($ds.oldThere)"
+    }
+    Write-SitLog 'sitstats.usp_DatabaseStats: definition as shipped (SHA-256), owner dbo in its own dbo-owned schema, EXECUTE for sit_watcher only, ALTER / CONTROL on the schema denied to the updater, nothing else in sitstats (read back)' OK
     # read back: every member is in its role and in nothing broad
     $rb = Invoke-SitSql -Auth $auth -Query "SELECT r.name AS role, m.name AS member FROM sys.database_role_members x JOIN sys.database_principals r ON r.principal_id = x.role_principal_id JOIN sys.database_principals m ON m.principal_id = x.member_principal_id WHERE m.type = 'E'"
     foreach ($row in $rb) { if ($row.role -notlike 'sit_*') { throw "$($row.member) is in '$($row.role)' - only sit_* roles are allowed (P3)" } }

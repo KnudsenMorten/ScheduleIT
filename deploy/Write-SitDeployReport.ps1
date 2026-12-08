@@ -48,7 +48,7 @@ $addresses = @(if ($web -and "$($web.url)" -match '^https://') {
 $fv = { param($k) "$(Get-SitInstallFactValue -Facts $facts -Key $k)" }
 $names = @{ '<st>' = (& $fv 'storageAccount'); '<kv>' = (& $fv 'keyVault'); 'kv-sit-<t>' = (& $fv 'keyVault'); '<acr>' = ((& $fv 'registry') -replace '\.azurecr\.io$', '')
     'sql-sit<t>' = ((& $fv 'sqlServer') -replace '\.database\.windows\.net$', ''); '<sql>' = ((& $fv 'sqlServer') -replace '\.database\.windows\.net$', ''); '<caj>/' = ''; '<ca>/' = ''
-    '<pkg-reader-rgs>' = (@(Get-SitInstallFactValue -Facts $facts -Key 'pkgReaderResourceGroups') -join ', ') }
+    '<pkg-reader-rgs>' = (@(Get-SitInstallFactValue -Facts $facts -Key 'pkgReaderResourceGroups') -join ', '); '<rg>' = (& $fv 'resourceGroup') }
 $rec = Read-SitOpenGrants $inst
 $rights = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $PSScriptRoot 'sit-identity-rights.json') -Raw | ConvertFrom-Json)
 $text = New-SitDeployReport -Profile $inst -Facts $facts -Web $web -RightsLines (Get-SitReportRights -Rights $rights -SqlGrants (Get-Content (Join-Path $PSScriptRoot 'sql\grants.json') -Raw | ConvertFrom-Json) -Names $names) -SubscriptionName $subName -Version $ver `

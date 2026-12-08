@@ -296,6 +296,8 @@ function Resolve-Scope([string]$s) {
     # rights profile azure-reader: Reader on the NAMED resource groups only (review 1.2.16 M2) - never the subscription
     if ($s -eq '<pkg-reader-rgs>') { return $readerScopes }
     if ($s -eq '<sub>') { throw 'a subscription-wide right is refused (review 1.2.16 M2): name resource groups (<pkg-reader-rgs>)' }
+    # the install's OWN resource group (1.2.33, owner decision ebf4ff4a: the updater's Reader for the daily rights check)
+    if ($s -eq '<rg>') { return $rgId }
     if ($s -eq '<st>') { return $stId }
     if ($s -eq '<kv>') { return $kvId }
     if ($s -match '^(<kv>|kv-sit-<t>)/secrets/([a-z0-9-]+)$') { return "$kvId/secrets/$($Matches[2])" }   # the framework writes <kv> as kv-sit-<t>
@@ -354,9 +356,10 @@ foreach ($role in $rights.roles) {
         if ($scope.Trim() -match '^<(caj|ca)>/' -and -not (Get-Arm $sc '2025-01-01')) { Write-SitLog "$($role.role): $($name.Trim()) on $($scope.Trim()) skipped - it does not exist yet (re-run after Deploy-SitCloudJobs)" WARN; continue }
         if ($scope.Trim() -eq '<sql>' -and (-not $sc -or -not (Get-Arm $sc '2023-08-01-preview'))) { Write-SitLog "$($role.role): $($name.Trim()) on the SQL server skipped - it does not exist yet (deploy\Deploy-SitSql.ps1 creates it and grants this right)" WARN; continue }
         # <pkg-reader-rgs> is one scope per named group; a right on ONE container app (the updater on ca-sit-web,
-        # WEBAPP-ALWAYSON-APPLY-1; the image patch) is read back
+        # WEBAPP-ALWAYSON-APPLY-1; the image patch) is read back, and so is a right on the install's resource group (the
+        # updater's Reader for the daily rights check, 1.2.33)
         foreach ($one in @($sc)) { Grant $one $p $name.Trim() $cond
-            if (($scope.Trim() -match '^<ca>/' -or $scope.Trim() -eq '<sql>') -and -not (Test-SitDryRun)) { Confirm-SitRoleAssignment -Scope $one -PrincipalId $p -RoleDefinitionId (Get-RoleDefId $name.Trim()) -RoleName $name.Trim() -Auth $auth | Out-Null; Write-SitLog "$($role.role): $($name.Trim()) on $($scope.Trim()) read back" OK }
+            if (($scope.Trim() -match '^<ca>/' -or $scope.Trim() -in '<sql>', '<rg>') -and -not (Test-SitDryRun)) { Confirm-SitRoleAssignment -Scope $one -PrincipalId $p -RoleDefinitionId (Get-RoleDefId $name.Trim()) -RoleName $name.Trim() -Auth $auth | Out-Null; Write-SitLog "$($role.role): $($name.Trim()) on $($scope.Trim()) read back" OK }
         }
         # the image patch's wake queue (Invardia ruling 2026-12-05): its three rights are read back too
         if ($scope.Trim() -eq '<st>/queues/sit-imagepatch' -and -not (Test-SitDryRun)) { Confirm-SitRoleAssignment -Scope $sc -PrincipalId $p -RoleDefinitionId (Get-RoleDefId $name.Trim()) -RoleName $name.Trim() -Auth $auth | Out-Null; Write-SitLog "$($role.role): $($name.Trim()) on the queue sit-imagepatch read back" OK }

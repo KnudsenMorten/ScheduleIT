@@ -133,9 +133,9 @@ function Invoke-SitProPull {
             $pr = "$($pm.PSObject.Properties['ring'] ? $pm.ring : '')"; $pk = "$($pm.kind)"
             $r = @{ seq = 0L; ver = "$($p.version)"; signedVer = "$($pm.version)"; kind = $pk }
             if ($pk -ne $kp['Kind']) { Write-SitLog "$chan`: $name is a '$pk' release of the other channel - its sequence does not count here" WARN; return $r }
-            if ($pr -ne $mRing) { Write-SitLog "Pro channel: $name is a ring '$pr' release, this install pulls ring $Ring - written again" WARN; return $r }
+            if ($pr -ne $mRing) { Write-SitLog "$chan`: $name is a ring '$pr' release, this install pulls ring $Ring - written again" WARN; return $r }
             $r.seq = [long]$pm.sequence; $r
-        } catch { Write-SitLog "Pro channel: $name does not verify ($($_.Exception.Message)) - written again" WARN; @{ seq = 0L; ver = "$($p.version)"; signedVer = ''; kind = '' } }
+        } catch { Write-SitLog "$chan`: $name does not verify ($($_.Exception.Message)) - written again" WARN; @{ seq = 0L; ver = "$($p.version)"; signedVer = ''; kind = '' } }
     }
     $cloudNow = & $seqOf 'cloud-latest.json'; $canaryNow = & $seqOf 'latest-canary.json'
     $curSeq = $cloudNow.seq; $curVer = $cloudNow.ver
@@ -150,17 +150,17 @@ function Invoke-SitProPull {
             throw "REFUSED $ver from the $chan - lower than the applied signed $($now.signedVer) of the other channel"
         }
     }
-    if ($seq -eq $curSeq -and $canaryNow.seq -ge $seq) { Write-SitLog "Pro channel: $ver (sequence $seq) is applied"; $script:SitLastPull.Result = 'applied'; return 'applied' }
+    if ($seq -eq $curSeq -and $canaryNow.seq -ge $seq) { Write-SitLog "$chan`: $ver (sequence $seq) is applied"; $script:SitLastPull.Result = 'applied'; return 'applied' }
     $ms = $m.PSObject.Properties['manualStep']
     if ($ms -and "$($ms.Value)".Trim()) {
-        Write-SitLog "Pro channel: $ver HELD - it needs a manual step first: $("$($ms.Value)".Trim())" WARN
+        Write-SitLog "$chan`: $ver HELD - it needs a manual step first: $("$($ms.Value)".Trim())" WARN
         & $Audit 'release.hold' "$ver sequence $seq needs a manual step: $("$($ms.Value)".Trim())" @{ Target = "release|$ver"; Outcome = 'held' }
         $script:SitLastPull.Result = 'held'; return 'held'
     }
     # minFromVersion (signed): an install older than it cannot take this release directly - held, said
     $mf = $m.PSObject.Properties['minFromVersion']; $cv = $curVer -replace '-dirty$', ''
     if ($mf -and "$($mf.Value)" -match '^\d+(\.\d+){2,3}$' -and $cv -match '^\d+(\.\d+){2,3}$' -and [version]$cv -lt [version]"$($mf.Value)") {
-        Write-SitLog "Pro channel: $ver HELD - it needs at least $($mf.Value) installed first (this install runs $curVer)" WARN
+        Write-SitLog "$chan`: $ver HELD - it needs at least $($mf.Value) installed first (this install runs $curVer)" WARN
         & $Audit 'release.hold' "$ver sequence $seq needs at least $($mf.Value) first; installed $curVer" @{ Target = "release|$ver"; Outcome = 'held' }
         $script:SitLastPull.Result = 'held'; return 'held'
     }
@@ -204,7 +204,7 @@ function Invoke-SitProPull {
     } finally { Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
     $what = if ($curVer) { "$curVer -> $ver" } else { $ver }
     & $Audit 'release.apply' "Invardia $chan`: $what (sequence $seq, ring $($m.ring)$(if ($commit) { ", commit $commit" })): cloud job code now, the agent to the canary" @{ Target = "release|$ver"; Before = @{ version = "$curVer" }; After = @{ version = $ver; sequence = $seq; commit = $commit; channel = $chan } }
-    Write-SitLog "Pro channel: release $what applied (sequence $seq, signature + SHA-256 checked) - cloud job code from the next run; the agent on the canary pointer" OK
+    Write-SitLog "$chan`: release $what applied (sequence $seq, signature + SHA-256 checked) - cloud job code from the next run; the agent on the canary pointer" OK
     $script:SitLastPull.Result = 'applied-new'; $script:SitLastPull.RanBefore = "$curVer"
     'applied-new'
 }
@@ -385,7 +385,7 @@ function Invoke-SitLicenceKnock {
     caj-sit-updater, every run of a Pro customer install (SIT_CHANNEL pro): knocks for its licence, pulls it once approved,
     claims its install key and stores it in the install's own vault. Returns has-key | waiting | rejected | claimed - and, once
     the key is held (1.2.31 (p), Invoke-SitLicenceRenewal): has-key | pending | rejected | no newer licence | renewed <old>-><new>
-    | superseded <old>-><new>.
+    | superseded <old>-><new> | current | current mismatch | check failed (1.2.32 (r), the daily safety check).
     Throws a plain-words reason on a refusal. -Http is a test seam (Method, Uri, Headers, Body -> StatusCode, Content,
     RetryAfter); every other call is the module's own.
     #>
@@ -542,9 +542,10 @@ function Invoke-SitLicenceKnock {
 # again: no renewal before the end, no re-issued (superseded / upgraded) licence. Invardia's contract (licencerequests.ts,
 # framework 12.6b / CR8 B2): a knock that names its licence (currentLicenceId) and PROVES it holds it (the id and the SHA-256
 # of the licence file it keeps, currentLicenceSha256) gets the newest licence that supersedes it, or a licence that ends later
-# (a renewal), approved automatically - no owner mail. Without a newer licence the request waits for the owner (Pending), so
-# the install knocks only when one is DUE, never as a blind daily check (each such knock would put a decision before the owner
-# that, approved, signs a second licence). The uplink heartbeat's answer names a re-issue (supersededBy, uplink.ts): the
+# (a renewal), approved automatically - no owner mail. 1.2.32 (r): since Invardia 1.0.1661 a proven knock whose licence is
+# already the newest valid one is answered 200 { status: 'current', licenceId } - no request, no mail, never a second licence -
+# so the install also knocks once a day as a safety check (nothing stored on 'current', the time recorded in
+# releases/licence-request.json licenceCheckedUtc). The uplink heartbeat's answer names a re-issue (supersededBy, uplink.ts): the
 # watcher leaves it for the updater (it may not write releases/), the updater records it in releases/licence-request.json.
 $script:SitSupersededHintBlob = 'uplink/licence-superseded.json'   # in the logs container: the watcher writes, the updater reads
 $script:SitGuidPattern = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -578,11 +579,13 @@ function ConvertTo-SitKnockEdition {
 }
 function Get-SitLicenceRenewalDue {
     <# Pure. Does an install that holds its install key knock again this run? -> { Action = none | wait | knock | pull; Reason =
-       superseded | renewal | ''; Why }.
+       superseded | renewal | daily | ''; Why }.
          a licence that cannot prove anything (no verified id, another tenant / product) -> none
          Reason superseded: the state's supersededBy (the uplink's word) is a licence id other than the stored one
          Reason renewal:    the stored licence ends within 30 days, or is in grace / expired
-         neither -> none (no blind knock: it would reach the owner as a request)
+         Reason daily:      neither (1.2.32 (r), the daily safety check): knocked when the last knock AND the last 'current'
+                            answer (licenceCheckedUtc) are 24 h old or more, else none - Invardia answers a proven knock with
+                            nothing newer as 'current' (no request, no owner mail), so it never reaches the owner
          a request open at Invardia (Pending / Signing, its pull token held, knocked < 30 days ago) -> pulled at its poll time
                   with its OWN token, whatever the reason now (review round 2 M-a: a new knock would replace the request and
                   its token, so an approval of the old one could never be collected) - as the first-claim path
@@ -607,13 +610,23 @@ function Get-SitLicenceRenewalDue {
     $hint = "$($State['supersededBy'])".ToLowerInvariant()
     $to = if ($Licence.ValidTo) { ([datetime]$Licence.ValidTo).ToUniversalTime() } else { $null }
     $reason = if ($hint -match $script:SitGuidPattern -and $hint -ne $id) { 'superseded' }
-              elseif ("$($Licence.Status)" -in 'Grace', 'Expired' -or ($to -and $to -le $NowUtc.AddDays(30))) { 'renewal' } else { '' }
-    if (-not $reason) { return (& $o 'none' '' "the licence is valid until $(if ($to) { $to.ToString('yyyy-MM-dd') }) and not re-issued") }
+              elseif ("$($Licence.Status)" -in 'Grace', 'Expired' -or ($to -and $to -le $NowUtc.AddDays(30))) { 'renewal' } else { 'daily' }
     $retry = & $at 'renewRetryAfterUtc'
     if ($retry -and $NowUtc -lt $retry) { return (& $o 'wait' $reason 'backoff') }
     if ($status -eq 'Rejected') { $rj = & $at 'renewRejectedUtc'; if ($rj -and ($NowUtc - $rj).TotalDays -lt 7) { return (& $o 'wait' $reason 'rejected') } }
+    if ($reason -eq 'daily') {
+        # 1.2.32 (r): the daily safety check - Invardia answers a proven knock whose licence is the newest valid one with
+        # 'current' (no request, no mail, never a second licence), so a knock at most once per 24 h is safe. The last knock or
+        # check within 24 h = nothing to do (the old 'has-key').
+        # review round 1 (1.2.32, B1): a daily check that was refused or failed (licenceCheckAttemptUtc, any answer) counts too,
+        # so the daily check is at most one knock per 24 h whatever Invardia answers
+        $checked = & $at 'licenceCheckedUtc'
+        $tried = & $at 'licenceCheckAttemptUtc'
+        $last = @($knocked, $checked, $tried | Where-Object { $_ } | Sort-Object -Descending)[0]
+        if ($last -and ($NowUtc - $last).TotalHours -lt 24) { return (& $o 'none' '' "checked within 24 h; the licence is valid until $(if ($to) { $to.ToString('yyyy-MM-dd') }) and not re-issued") }
+    }
     if ($knocked -and ($NowUtc - $knocked).TotalHours -lt 24) { return (& $o 'wait' $reason 'asked within 24 h') }
-    & $o 'knock' $reason $(if ($reason -eq 'superseded') { "Invardia re-issued the licence as $hint" } else { "the licence ends $(if ($to) { $to.ToString('yyyy-MM-dd') })" })
+    & $o 'knock' $reason $(switch ($reason) { 'superseded' { "Invardia re-issued the licence as $hint" } 'renewal' { "the licence ends $(if ($to) { $to.ToString('yyyy-MM-dd') })" } default { 'the daily licence check' } })
 }
 function Read-SitSupersededHint {
     <# The watcher's note of the uplink answer's supersededBy (logs/uplink/licence-superseded.json { supersededBy, licenceId,
@@ -652,6 +665,11 @@ function Invoke-SitLicenceRenewal {
       pending            asked / waiting for Invardia (the stored licence stays and works)
       rejected           Invardia rejected the request (asked again after 7 days)
       no newer licence   Invardia delivered nothing newer than the stored licence (nothing stored)
+      current            1.2.32 (r): Invardia says the stored licence is the newest valid one (nothing stored, the check's time
+                         recorded); 'current mismatch' when the answer names another licence id (WARN, nothing stored);
+                         a 'current' answer to a renewal knock (the licence ends within 30 days / grace) is a WARN
+      check failed       1.2.32 review round 1: the DAILY check was refused or failed (any non-2xx answer) - WARN, the attempt
+                         recorded, asked again in 24 h; never a throw (the stored licence is valid)
       renewed <old>-><new> / superseded <old>-><new>   the new licence is stored; the caller publishes the edition again
     Throws (the stored licence kept) on a licence that does not verify, a 422 (asked again after 1 h, at once when Invardia's
     back office changed), and an answer it does not know.
@@ -687,7 +705,7 @@ function Invoke-SitLicenceRenewal {
     $clearHint = { $st.Remove('supersededBy'); $st.Remove('supersededSeenUtc') }
     $hasTok = [bool](& $getTok)
     $due = Get-SitLicenceRenewalDue -Licence $cur -State $st -NowUtc $NowUtc -HasPullToken $hasTok
-    $what = if ($due.Reason -eq 'superseded') { "the re-issued licence$(if ("$($st['supersededBy'])") { " $($st['supersededBy'])" })" } else { 'a renewed licence' }
+    $what = switch ($due.Reason) { 'superseded' { "the re-issued licence$(if ("$($st['supersededBy'])") { " $($st['supersededBy'])" })" } 'daily' { 'a newer licence (the daily check)' } default { 'a renewed licence' } }
     if ($due.Action -eq 'wait' -and $due.Why -eq 'backoff' -and "$($st['renewRefusedKind'])" -eq 'validation' -and "$($st['renewRefusedBoVersion'])") {
         # as the first knock (Invardia ruling 2026-12-05): a validation 422 is asked again at once when the back office changed
         $bo = Get-SitBackOfficeVersion -BaseUrl $BaseUrl -Http $Http
@@ -707,6 +725,30 @@ function Invoke-SitLicenceRenewal {
         $r = & $Http 'POST' "$BaseUrl/api/licence-requests" @{} $body
         if ($r.StatusCode -eq 202 -or $r.StatusCode -eq 200) {
             $a = $r.Content | ConvertFrom-Json
+            if ("$($a.status)" -eq 'current') {
+                # 1.2.32 (r): Invardia says the proven licence is already the newest valid one - no request was made, nothing is
+                # stored, no pull token. The time is recorded (the 24 h limit), the recorded supersededBy cleared as after any
+                # answer that stores nothing. An answer naming ANOTHER licence id is an error: WARN, nothing stored.
+                $cid = "$($a.licenceId)".Trim().ToLowerInvariant()
+                foreach ($k in 'renewRetryAfterUtc', 'renewRefusedKind', 'renewRefusedBoVersion', 'renewRefusedUtc') { $st.Remove($k) }
+                $st.renewKnockedUtc = & $iso $NowUtc; $st.renewReason = $due.Reason
+                & $clearHint
+                if ($cid -ne $curId) {
+                    $st.renewStatus = 'CurrentMismatch'; & $save
+                    Write-SitLog "licence: Invardia answered 'current' for the licence '$cid', but the stored licence is $curId - nothing stored; asked again in 24 h" WARN
+                    return 'current mismatch'
+                }
+                $st.renewStatus = 'Current'; $st.licenceCheckedUtc = & $iso $NowUtc; & $save
+                if ($due.Reason -eq 'renewal') {
+                    # review round 1 (1.2.32, B2): the licence ends within 30 days or is in grace / expired and nothing newer
+                    # exists - said as a WARN, so the install never walks silently into grace (the knock body is unchanged)
+                    $end = if ($cur.ValidTo) { ([datetime]$cur.ValidTo).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) } else { 'unknown' }
+                    Write-SitLog "licence: Invardia says no newer licence exists; the licence ends $end ($curId, $($cur.Status)) - renew it with Invardia; checked again in 24 h" WARN
+                    return 'current'
+                }
+                Write-SitLog "licence: Invardia says the licence $curId is the newest valid one ($($due.Why)) - nothing stored; checked again in 24 h" OK
+                return 'current'
+            }
             if (-not "$($a.pullToken)") { Write-SitLog "licence: Invardia answered the renewal request without a pull token ($($a.status)) - asked again in 24 h" WARN; $st.renewKnockedUtc = & $iso $NowUtc; & $clearHint; & $save; return 'pending' }
             & $setTok "$($a.pullToken)"
             foreach ($k in 'renewRetryAfterUtc', 'renewRefusedKind', 'renewRefusedBoVersion', 'renewRefusedUtc', 'renewRejectedUtc') { $st.Remove($k) }
@@ -717,6 +759,14 @@ function Invoke-SitLicenceRenewal {
             & $Audit 'licence.request' "ScheduleIT Pro asked Invardia for $what (request $($a.requestId), $($a.status); its licence $curId named and proven)"
             Write-SitLog "licence: asked Invardia for $what ($($due.Why); request $($a.requestId), $($a.status))" OK
             if ("$($a.status)" -ne 'Approved') { return 'pending' }
+        } elseif ($due.Reason -eq 'daily') {
+            # review round 1 (1.2.32, B1): a refused or failed DAILY check (429, 422, any other 4xx, 0 / 5xx) records its attempt
+            # (licenceCheckAttemptUtc, read by Get-SitLicenceRenewalDue), logs a WARN and returns - never a throw: the stored
+            # licence is valid and the update run must not fail. Asked again in 24 h whatever the answer (no 1 h retry). The
+            # renewal / superseded knocks keep their own handling below.
+            $st.licenceCheckAttemptUtc = & $iso $NowUtc; $st.renewReason = 'daily'; & $save
+            Write-SitLog "licence: the daily licence check was not answered: $(ConvertTo-SitUplinkError request $r.StatusCode $r.Content) - the licence $curId stays valid and in use; checked again in 24 h" WARN
+            return 'check failed'
         } elseif ($r.StatusCode -eq 429) {
             $st.renewRetryAfterUtc = & $iso $NowUtc.AddSeconds([math]::Max(60, [int]$r.RetryAfter)); & $save
             Write-SitLog "licence: $(ConvertTo-SitUplinkError request 429 $r.Content) - the licence $curId stays" WARN; return 'pending'

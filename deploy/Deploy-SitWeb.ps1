@@ -423,6 +423,13 @@ foreach ($o in $old) {
 }
 $hc.Dispose()
 Write-SitLog "after the swap: Single, 1 active revision $($active[0].name) at 100 %; $($old.Count) older revision hostname(s) do not answer" OK
+# ---- 7. IMAGE-PRUNE (1.2.33; owner FINAL 2026-11-16 "we agreed NOT to keep 1 previous, only the current"): sit-web keeps what
+# runs + the image just built, with their referrers; read back. Only after the swap is proven above (the old revision is gone).
+# deploy/SitImagePrune.ps1: no new right (an ACR run deletes; pull reads through RAW-TOKEN-1's one registry token exchange)
+if (-not $SkipBuild) {
+    . (Join-Path $PSScriptRoot 'SitImagePrune.ps1')
+    $null = Invoke-SitDeployImagePrune -Registry "$($base.registry)" -AcrId $acrId -RgId $rgId -Facts $base -Auth $auth -New ([ordered]@{ 'sit-web' = $Tag })
+}
 
 $out = $inst.WebFile   # the install's own portal facts
 @{ url = $url; appId = $appId; appObjectId = $app.id; servicePrincipalId = $sp.id; image = $image; webAppAlwaysOn = [bool]$wao.Value; minReplicas = $minReplicas

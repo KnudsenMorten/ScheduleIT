@@ -54,6 +54,11 @@ BEGIN
     -- until the installer runs again.)
     IF @object = N'audit' COLLATE Latin1_General_CI_AS AND @permission IN (N'UPDATE', N'DELETE')
         THROW 50015, N'the audit trail is append-only: UPDATE or DELETE on sit.audit is never granted', 1;
+    -- the statistics procedure (owner decision d7f82991) holds ONE grant, given by the admin run (005): never through the
+    -- release path, whatever its schema (1.2.33 release review round 1, m1)
+    IF @object LIKE N'%usp[_]DatabaseStats%' COLLATE Latin1_General_CI_AS
+        THROW 50016, N'the statistics procedure is never granted through the release path (deploy/sql/005-database-stats.sql gives its one grant)', 1;
+    -- only an object of schema sit: a name with a schema, brackets or any other character is refused before the lookup
     IF @object IS NULL OR @object LIKE N'%[^A-Za-z0-9_]%' COLLATE Latin1_General_BIN2 OR OBJECT_ID(N'sit.' + QUOTENAME(@object)) IS NULL
         THROW 50013, N'object must be an existing object of schema sit', 1;
     DECLARE @sql nvarchar(400) = N'GRANT ' + @permission + N' ON sit.' + QUOTENAME(@object) + N' TO ' + QUOTENAME(@role);

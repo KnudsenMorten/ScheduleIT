@@ -718,7 +718,7 @@ function Get-SitReportRights {
        words: "<identity>: <right>" - azure, graph and sql rights, the support roles included. #>
     param([Parameter(Mandatory)]$Rights, $SqlGrants, [System.Collections.IDictionary]$Names = @{})
     # the install's REAL resource names in place of the rights file's placeholders (install review LOW)
-    $real = { param([string]$s) foreach ($k in @('kv-sit-<t>', 'sql-sit<t>', '<pkg-reader-rgs>', '<caj>/', '<ca>/', '<sql>', '<st>', '<kv>', '<acr>')) { if ($Names.Contains($k) -and "$($Names[$k])") { $s = $s.Replace($k, "$($Names[$k])") } }; $s }
+    $real = { param([string]$s) foreach ($k in @('kv-sit-<t>', 'sql-sit<t>', '<pkg-reader-rgs>', '<caj>/', '<ca>/', '<sql>', '<st>', '<kv>', '<acr>', '<rg>')) { if ($Names.Contains($k) -and "$($Names[$k])") { $s = $s.Replace($k, "$($Names[$k])") } }; $s }
     $supportWho = 'the Invardia Support app (standing, with the customer''s consent; SUPPORT-ACCESS-1, owner 2026-11-04: "customer can control it through invardia customer portal"; SECAUDIT-1a 4b, owner 2026-10-31: "we must be able to support all customers with the support app if they agreed with support app")'
     $deployWho = 'the identity that ran the install (opened for the run and closed at its end; SECAUDIT-1a, owner 2026-10-31: the Support app''s access becomes just-in-time)'
     # the SQL rights from deploy/sql/grants.json (what ships in a release package), and the support grant job's own
@@ -906,6 +906,30 @@ function Get-SitRoleAssignmentName {
        grant of the same right is the same assignment (idempotent). #>
     param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$Role)
     [guid]::new([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes("$Scope|$PrincipalId|$Role".ToLowerInvariant()))).ToString()
+}
+function Get-SitGraphRolesNotHeld {
+    <# Pure (1.2.33). The Graph app roles of -Want that the read-back (-Held: the role values the identity holds on Microsoft
+       Graph after the grant) does not show - Grant-SitGraphRoles stops on any. #>
+    param([AllowEmptyCollection()][string[]]$Want = @(), [AllowEmptyCollection()][string[]]$Held = @())
+    @(@($Want) | Where-Object { $_ -and $_ -cnotin @($Held) })
+}
+function Wait-SitGraphRolesReadBack {
+    <# 1.2.33 release review round 1 (B, MAJOR): Microsoft Graph replicates a new app role assignment with a delay, so a read
+       right after the grant may miss it. Reads back (-Read { } -> the role values held) every -IntervalSec, at most -MaxSec,
+       until every role of -Want is there. -> { Held; Missing; Reads; Seconds } - Missing empty = all read back. Never throws
+       on a missing role (the caller decides); a -Read error is retried like a miss and, at the end, thrown. #>
+    param([AllowEmptyCollection()][string[]]$Want = @(), [Parameter(Mandatory)][scriptblock]$Read, [int]$IntervalSec = 10, [int]$MaxSec = 120,
+          [scriptblock]$Wait = { param($Sec) Start-Sleep -Seconds $Sec })
+    $reads = 0; $waited = 0; $held = @(); $missing = @($Want | Where-Object { $_ }); $err = $null
+    while ($true) {
+        $reads++
+        try { $held = @(& $Read); $err = $null; $missing = @(Get-SitGraphRolesNotHeld -Want $Want -Held $held) } catch { $err = $_ }
+        if (-not $err -and -not $missing.Count) { break }
+        if ($waited + $IntervalSec -gt $MaxSec) { break }
+        & $Wait $IntervalSec; $waited += $IntervalSec
+    }
+    if ($err) { throw $err }
+    [pscustomobject]@{ Held = $held; Missing = $missing; Reads = $reads; Seconds = $waited }
 }
 function Get-SitAppScopedRights {
     <# Pure. The role names a role of the rights file holds on ONE container app (-App), written '<role>@<ca>/<app>'

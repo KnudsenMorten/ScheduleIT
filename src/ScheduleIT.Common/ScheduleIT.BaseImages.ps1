@@ -39,6 +39,20 @@ $script:SitBaseImageVersions = @{
 function Get-SitBaseImageParts { <# the parts and their Dockerfiles (a copy) #> @($script:SitBaseImageParts | ForEach-Object { $o = [ordered]@{}; foreach ($k in $_.Keys) { $o[$k] = $_[$k] }; $o }) }
 function Get-SitBaseImageVersions { <# the digest -> versions table (a copy) #> $h = @{}; foreach ($k in $script:SitBaseImageVersions.Keys) { $h[$k] = $script:SitBaseImageVersions[$k].Clone() }; $h }
 
+# 1.2.33 (l33e, proof by layers): the bases EARLIER releases pinned (git history of the four Dockerfiles), in the same one
+# table, so an install whose images were built before the image records (1.2.31) can be proven by its layers
+# (Find-SitLayerBase). Read from mcr.microsoft.com 2026-12-08 (linux/amd64 config: DOTNET_VERSION / DOTNET_SDK_VERSION /
+# created). A candidate only - nothing is recorded from this table without a full layer match.
+foreach ($sitHist in @(
+        @{ d = 'sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d'; image = 'dotnet/sdk:10.0-noble'; dotnet = '10.0.15'; sdk = '10.0.404'; published = '2026-11-23' }
+        @{ d = 'sha256:2b1e13a22e46b55117f9cdb4b38e73172de08a30370166c8227d06cdaff82473'; image = 'dotnet/sdk:10.0-noble'; dotnet = '10.0.15'; sdk = '10.0.404'; published = '2026-11-23' }
+        @{ d = 'sha256:bef136a371963aaa46ec97882845ef6f54dec15728bb4b128b1c2a400ffbc9b4'; image = 'dotnet/sdk:10.0-noble'; dotnet = '10.0.15'; sdk = '10.0.404'; published = '2026-11-18' }
+        @{ d = 'sha256:c8dd08a50d8ffd19bd8da72edee05a7ac15b486a5b1869cf46fdb370bf1fbc76'; image = 'dotnet/aspnet:10.0-noble-chiseled-extra'; dotnet = '10.0.15'; sdk = ''; published = '2026-11-24' }
+        @{ d = 'sha256:cae5b962bfb786606def03d250c6a645cc98839095c89e806e4bd8978a68115b'; image = 'dotnet/aspnet:10.0-noble-chiseled-extra'; dotnet = '10.0.15'; sdk = ''; published = '2026-11-10' })) {
+    if (-not $script:SitBaseImageVersions.ContainsKey($sitHist.d)) { $script:SitBaseImageVersions[$sitHist.d] = @{ image = $sitHist.image; dotnet = $sitHist.dotnet; sdk = $sitHist.sdk; published = $sitHist.published } }
+}
+Remove-Variable sitHist
+
 function Get-SitBaseImagePins {
     <# Pure. The base image each part is BUILT on by these Dockerfiles (-Dockerfiles @{ 'cloud/Dockerfile' =
        '<text>'; ... }): the LAST FROM line on mcr.microsoft.com (a multi-stage build runs on its final stage - the portal's
@@ -135,13 +149,17 @@ function Get-SitDockerfileBase {
 }
 function New-SitImageRecord {
     <# Pure. One record: the image -Repo:-Tag set on -Components, built FROM -Base ('' = not known: the components are then
-       left out of the heartbeat, never reported on an older record), by -By at -NowUtc. #>
+       left out of the heartbeat, never reported on an older record), by -By at -NowUtc. -Source 'layers' (1.2.33 l33e):
+       proven by the image's layers (Find-SitLayerBase), not set by a writer - Merge-SitImageRecords never lets it replace
+       an existing record. #>
     param([Parameter(Mandatory)][string]$Repo, [AllowEmptyString()][string]$Tag = '', [AllowEmptyString()][string]$Base = '', [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Components,
-          [Parameter(Mandatory)][string]$By, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Partial)
+          [Parameter(Mandatory)][string]$By, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Partial, [ValidateSet('', 'layers')][string]$Source = '')
     if ($Repo -notmatch '^[a-z0-9][a-z0-9._/-]{0,79}$') { throw "image record: '$Repo' is not an image repository" }
-    [ordered]@{ repo = $Repo; tag = "$Tag"; base = $(if ($Base -match '^sha256:[0-9a-f]{64}$') { $Base } else { '' })
+    $o = [ordered]@{ repo = $Repo; tag = "$Tag"; base = $(if ($Base -match '^sha256:[0-9a-f]{64}$') { $Base } else { '' })
         components = @($Components | Where-Object { $_ } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Select-Object -Unique)
         recordedUtc = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); by = $By; partial = [bool]$Partial }
+    if ($Source) { $o.source = $Source }
+    $o
 }
 function ConvertTo-SitImageRecordTags {
     <# Pure. A record as caj-sit-updater's tags (each value <= 256): sit-img-<repo> = '<tag>;<base hex or ->;<yyyyMMddTHHmmssZ>;<by>'
@@ -192,11 +210,18 @@ function Merge-SitImageRecords {
         $t = ConvertTo-SitRecordTime $r.recordedUtc
         if (-not $t) { continue }
         if ($t -gt $cap) { $t = $cap }
+        $byLayers = "$(& $get $r 'source')" -eq 'layers'
         foreach ($c in @($r.components)) {
+            # 1.2.33 (l33e): a record proven by layers only fills a component that has NO record - never replaces one
+            if ($byLayers -and $comps.Contains("$c")) { continue }
             $old = $comps[$c]; $ot = if ($old) { ConvertTo-SitRecordTime (& $get $old 'recordedUtc') } else { $null }
             if ($ot -and $ot -gt $cap) { $ot = $null }   # a stored time in the future is not believed: the new record wins
-            if ($ot -and $ot -ge $t) { continue }
+            # 1.2.33 release review round 1 (minor 3): a real record (a deploy's or a patch's read-back) ALWAYS replaces one
+            # proven by layers, whatever the times - the layer proof only stands in until an image is really recorded
+            $oldByLayers = $old -and "$(& $get $old 'source')" -eq 'layers'
+            if ($ot -and $ot -ge $t -and -not (-not $byLayers -and $oldByLayers)) { continue }
             $comps[$c] = [ordered]@{ repo = "$($r.repo)"; tag = "$($r.tag)"; base = "$($r.base)"; recordedUtc = $t.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); by = "$($r.by)" }
+            if ($byLayers) { $comps[$c].source = 'layers' }
             $changed = $true
         }
         if ($r.partial) {
@@ -321,4 +346,208 @@ function ConvertTo-SitBaseImagesSetting {
         $o
     }
     ConvertTo-Json -InputObject ([ordered]@{ checkedUtc = $State.checkedUtc; parts = @($parts) }) -Depth 5 -Compress
+}
+
+# ---------------------------------------------------------------- proof by layers (1.2.33 lane l33e)
+# The images of an install built BEFORE the image records (1.2.31) were never rebuilt, so no record names their base and the
+# heartbeat left them out (Invardia's Security images page: "Not known"). Their base is PROVEN - never guessed - when a
+# candidate Microsoft base's full, ordered layer list (linux/amd64) equals the first N layers of the image that runs, read
+# from the install's OWN registry. Candidates: the release's Dockerfile pin for the component's part, every digest of the one
+# table above, and the digest an older image patch named on the resource (sit-patch-base). The layers compare as the
+# manifest's (compressed) digests, else as the config's rootfs.diff_ids (uncompressed): an ACR build re-pushes the base
+# layers with other compressed digests (caj-sit-imagepatch's first live run, 2026-11-27), so the uncompressed ids are what
+# match there. A full match -> ONE record like a deploy's, source 'layers'; a partial match, no match or two different
+# bases that match equally -> no record. caj-sit-updater runs it (its AcrPull on the install's registry for the image, its
+# existing ARM reads for which image a component runs, its Blob Data Contributor on releases for the record) once a day per
+# component, only while that component has no record (Invoke-SitLayerProof).
+$script:SitLayerProofBlob = 'image-layer-proof.json'
+function Test-SitLayerPrefix {
+    <# Pure. $true when -Base (a base image's ordered layers) is EXACTLY the first N layers of -Image (each sha256:<64 hex>);
+       an empty base, a malformed id or an image with fewer layers = $false. #>
+    param([AllowEmptyCollection()][AllowNull()][string[]]$Base = @(), [AllowEmptyCollection()][AllowNull()][string[]]$Image = @())
+    $b = @($Base | Where-Object { $null -ne $_ }); $i = @($Image | Where-Object { $null -ne $_ })
+    if (-not $b.Count -or $i.Count -lt $b.Count) { return $false }
+    for ($n = 0; $n -lt $b.Count; $n++) {
+        if ("$($b[$n])" -cnotmatch '^sha256:[0-9a-f]{64}$' -or -not [string]::Equals("$($b[$n])", "$($i[$n])", [StringComparison]::Ordinal)) { return $false }
+    }
+    $true
+}
+function Select-SitPlatformManifest {
+    <# Pure. A manifest document (parsed): an index (multi-arch) -> the digest of its linux/amd64 image manifest (what Azure
+       Container Apps runs); an image manifest -> ''. An index without linux/amd64 throws. #>
+    param([Parameter(Mandatory)]$Manifest)
+    $isIndex = if ($Manifest -is [System.Collections.IDictionary]) { $Manifest.Contains('manifests') } else { [bool]$Manifest.PSObject.Properties['manifests'] }
+    if (-not $isIndex) { return '' }
+    $one = @(@($Manifest.manifests) | Where-Object { $_ -and "$($_.platform.os)" -eq 'linux' -and "$($_.platform.architecture)" -eq 'amd64' })
+    if (-not $one -or "$($one[0].digest)" -notmatch '^sha256:[0-9a-f]{64}$') { throw 'the index has no linux/amd64 image' }
+    "$($one[0].digest)"
+}
+function Read-SitImageLayers {
+    <# One image (-Repo + -Reference = tag or digest) through -Fetch (param($Path, $Accept) -> @{ digest; content }, the shape of
+       New-SitMcrFetch) -> @{ Digest (the reference's own digest); Platform (the linux/amd64 manifest's digest); Layers (the
+       manifest's ordered layer digests); DiffIds (the config's rootfs.diff_ids; empty when the config cannot be read) }. #>
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Reference, [Parameter(Mandatory)][scriptblock]$Fetch)
+    $top = & $Fetch "/v2/$Repo/manifests/$Reference" $script:SitMcrAccept
+    $doc = "$($top.content)" | ConvertFrom-Json
+    $digest = if ("$($top.digest)" -match '^sha256:[0-9a-f]{64}$') { "$($top.digest)" } elseif ($Reference -match '^sha256:[0-9a-f]{64}$') { $Reference } else { '' }
+    $platform = $digest
+    $amd = Select-SitPlatformManifest -Manifest $doc
+    if ($amd) { $doc = "$((& $Fetch "/v2/$Repo/manifests/$amd" $script:SitMcrAccept).content)" | ConvertFrom-Json; $platform = $amd }
+    $layers = @(@($doc.layers) | Where-Object { $_ } | ForEach-Object { "$($_.digest)" })
+    $diff = @()
+    if ("$($doc.config.digest)" -match '^sha256:[0-9a-f]{64}$') {
+        try { $diff = @(("$((& $Fetch "/v2/$Repo/blobs/$($doc.config.digest)" 'application/octet-stream').content)" | ConvertFrom-Json).rootfs.diff_ids | ForEach-Object { "$_" }) } catch { $diff = @() }
+    }
+    [pscustomobject]@{ Digest = $digest; Platform = $platform; Layers = $layers; DiffIds = $diff }
+}
+function Get-SitLayerProofCandidates {
+    <# Pure. The candidate Microsoft bases of a component of -Part: the release's Dockerfile pin of that part (-Dockerfiles,
+       the last FROM), -Extra ('[mcr.microsoft.com/]dotnet/<repo>[:tag]@sha256:<64 hex>', e.g. an older image patch's
+       sit-patch-base tag) and every digest of -Versions (the one table) -> @( @{ repo (mcr repository); digest } ), unique,
+       the pin first. #>
+    param([AllowEmptyString()][string]$Part = '', [hashtable]$Dockerfiles = @{}, [hashtable]$Versions = $script:SitBaseImageVersions, [string[]]$Extra = @())
+    $out = [System.Collections.Generic.List[object]]::new(); $seen = @{}
+    $add = { param($r, $d) if ("$r" -match '^dotnet/[a-z0-9][a-z0-9._-]{0,60}$' -and "$d" -match '^sha256:[0-9a-f]{64}$' -and -not $seen.ContainsKey("$d")) { $seen["$d"] = $true; $out.Add([ordered]@{ repo = "$r"; digest = "$d" }) } }
+    if ($Part -and $Dockerfiles.Count) {
+        $pins = Get-SitBaseImagePins -Dockerfiles $Dockerfiles -Versions $Versions
+        if ($pins[$Part]) { & $add ("$($pins[$Part].image)" -replace ':.*$', '') $pins[$Part].digest }
+    }
+    foreach ($e in @($Extra | Where-Object { $_ })) { if ("$e" -match '^(?:mcr\.microsoft\.com/)?([a-z0-9][a-z0-9._/-]{0,80}?)(?::[A-Za-z0-9._-]+)?@(sha256:[0-9a-f]{64})$') { & $add $Matches[1] $Matches[2] } }
+    foreach ($k in @($Versions.Keys | Sort-Object)) { & $add ("$($Versions[$k].image)" -replace ':.*$', '') $k }
+    $out.ToArray()
+}
+function Find-SitLayerBase {
+    <# Which candidate Microsoft base -Image (Read-SitImageLayers of the running image) is built on: each -Candidates entry
+       (@{ repo; digest }) read anonymously through -McrFetch (-Cache keeps one read per digest across components). PROVEN =
+       the candidate's FULL ordered layer list is the image's first N layers (manifest digests, else rootfs.diff_ids). The
+       longest proven base wins; two DIFFERENT bases proven with the same length = ambiguous = none. -> @{ Base ('' = not
+       proven); By ('layers' | 'diff_ids' | ''); Why } - never a partial match. #>
+    param([Parameter(Mandatory)]$Image, [object[]]$Candidates = @(), [Parameter(Mandatory)][scriptblock]$McrFetch, [hashtable]$Cache = @{})
+    $hits = [System.Collections.Generic.List[object]]::new(); $errs = 0
+    foreach ($c in @($Candidates | Where-Object { $_ })) {
+        $key = "$($c.repo)@$($c.digest)"
+        if (-not $Cache.ContainsKey($key)) { $Cache[$key] = try { Read-SitImageLayers -Repo "$($c.repo)" -Reference "$($c.digest)" -Fetch $McrFetch } catch { $null } }
+        $b = $Cache[$key]
+        if (-not $b) { $errs++; continue }
+        if (Test-SitLayerPrefix -Base $b.Layers -Image $Image.Layers) { $hits.Add([pscustomobject]@{ Base = "$($c.digest)"; By = 'layers'; N = @($b.Layers).Count }); continue }
+        if (@($b.DiffIds).Count -and (Test-SitLayerPrefix -Base $b.DiffIds -Image $Image.DiffIds)) { $hits.Add([pscustomobject]@{ Base = "$($c.digest)"; By = 'diff_ids'; N = @($b.DiffIds).Count }) }
+    }
+    if (-not $hits.Count) { return [pscustomobject]@{ Base = ''; By = ''; Why = "no candidate's full layer list starts the image ($(@($Candidates).Count) candidates$(if ($errs) { ", $errs not readable" }))" } }
+    $max = ($hits | Measure-Object -Property N -Maximum).Maximum
+    $top = @($hits | Where-Object { $_.N -eq $max } | Select-Object -ExpandProperty Base -Unique)
+    if ($top.Count -gt 1) { return [pscustomobject]@{ Base = ''; By = ''; Why = "ambiguous: $($top.Count) different bases match $max layers" } }
+    $w = @($hits | Where-Object { $_.Base -eq $top[0] })[0]
+    [pscustomobject]@{ Base = $w.Base; By = $w.By; Why = "the base's $max layers start the image ($($w.By))" }
+}
+function Select-SitLayerProofDue {
+    <# Pure. The components to prove this run: those of -Components with NO record in -Records (running-images.json
+       .components) and not tried in the 24 h before -NowUtc (-State = image-layer-proof.json: components.<name>.triedUtc).
+       Unique, lower-case, ScheduleIT components only (Get-SitComponentPart). #>
+    param([string[]]$Components = @(), $Records = @{}, $State = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $has = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { $o.Contains($k) } elseif ($o) { [bool]$o.PSObject.Properties[$k] } else { $false } }
+    $val = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o -and $o.PSObject.Properties[$k]) { $o.$k } else { $null } }
+    $rec = @{}
+    if ($Records -is [System.Collections.IDictionary]) { foreach ($k in $Records.Keys) { $rec["$k".ToLowerInvariant()] = $true } } elseif ($Records) { foreach ($p in $Records.PSObject.Properties) { $rec["$($p.Name)".ToLowerInvariant()] = $true } }
+    $tried = & $val $State 'components'
+    $nowU = $NowUtc.ToUniversalTime()
+    $names = @($Components | Where-Object { $_ } | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ -match '^[a-z0-9][a-z0-9._-]{0,79}$' -and (Get-SitComponentPart -Name $_) } | Select-Object -Unique)
+    @(foreach ($n in $names) {
+            if ($rec.ContainsKey($n)) { continue }
+            $t = if (& $has $tried $n) { ConvertTo-SitRecordTime (& $val (& $val $tried $n) 'triedUtc') } else { $null }
+            # a time in the future is not believed (it would hold the component off for ever)
+            if ($t -and $t -le $nowU.AddMinutes(5) -and ($nowU - $t).TotalHours -lt 24) { continue }
+            $n
+        })
+}
+function Test-SitOwnRegistry {
+    <# Pure. The registry a component's image names may get this identity's token only when it is a ScheduleIT registry
+       (acrsit<token>.azurecr.io), the SAME host as the updater's own image, and - when the storage account is stsit<token> -
+       the same token (RAW-TOKEN-1: never a token to another host). #>
+    param([AllowEmptyString()][string]$Registry, [AllowEmptyString()][string]$OwnRegistry, [AllowEmptyString()][string]$StorageAccount = '')
+    if ("$Registry" -cnotmatch '^acrsit([0-9a-f]{6}|[0-9a-f]{12})\.azurecr\.io$') { return $false }
+    $tok = $Matches[1]
+    if (-not [string]::Equals("$Registry", "$OwnRegistry", [StringComparison]::Ordinal)) { return $false }
+    if ("$StorageAccount" -cmatch '^stsit([0-9a-f]{6}|[0-9a-f]{12})$' -and $Matches[1] -cne $tok) { return $false }
+    $true
+}
+function Split-SitImageRef {
+    <# Pure. '<registry>/<repo>:<tag>' or '<registry>/<repo>[:<tag>]@sha256:<64 hex>' -> @{ Registry; Repo; Reference (the
+       digest when named, else the tag); Tag }; $null when it is neither. #>
+    param([AllowEmptyString()][string]$Image)
+    if ("$Image" -cmatch '^(?<reg>[a-z0-9.-]+)/(?<repo>[a-z0-9][a-z0-9._/-]{0,79}?)(?::(?<tag>[A-Za-z0-9._-]{1,128}))?(?:@(?<dig>sha256:[0-9a-f]{64}))?$' -and ($Matches['tag'] -or $Matches['dig'])) {
+        return [pscustomobject]@{ Registry = $Matches.reg; Repo = $Matches.repo; Reference = $(if ($Matches['dig']) { $Matches['dig'] } else { $Matches['tag'] }); Tag = "$($Matches['tag'])" }
+    }
+    $null
+}
+function Invoke-SitLayerProof {
+    <# The proof by layers for the -Components without a record (Select-SitLayerProofDue). Seams (tests use fixtures):
+       -ReadResource param($Name) -> @{ image; tags } (the job's / app's ARM read; throws on 403 / 404); -RegistryFetch
+       param($Path, $Accept) -> @{ digest; content } (the install's own registry, -OwnRegistry); -McrFetch (anonymous MCR).
+       -> @{ Records (new records, source 'layers'); State (image-layer-proof.json: every tried component's triedUtc +
+       result); Lines (@{ Text; Level }); Due }. A component is never given a record without a full layer match. #>
+    param([string[]]$Components = @(), $Records = @{}, $State = $null, [hashtable]$Dockerfiles = @{}, [hashtable]$Versions = $script:SitBaseImageVersions,
+          [Parameter(Mandatory)][scriptblock]$ReadResource, [Parameter(Mandatory)][scriptblock]$RegistryFetch, [Parameter(Mandatory)][scriptblock]$McrFetch,
+          [AllowEmptyString()][string]$OwnRegistry = '', [AllowEmptyString()][string]$StorageAccount = '', [string[]]$PkgJobs = @(),
+          [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxSeconds = 180, [string]$By = 'caj-sit-updater')
+    $now = $NowUtc.ToUniversalTime(); $stamp = $now.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $st = [ordered]@{}
+    $prev = if ($State -is [System.Collections.IDictionary]) { $State['components'] } elseif ($State) { $State.components } else { $null }
+    if ($prev -is [System.Collections.IDictionary]) { foreach ($k in $prev.Keys) { $st["$k"] = $prev[$k] } } elseif ($prev) { foreach ($p in $prev.PSObject.Properties) { $st[$p.Name] = $p.Value } }
+    $due = @(Select-SitLayerProofDue -Components $Components -Records $Records -State $State -NowUtc $now)
+    $recs = [System.Collections.Generic.List[object]]::new(); $lines = [System.Collections.Generic.List[object]]::new()
+    $imgCache = @{}; $mcrCache = @{}; $clock = [Diagnostics.Stopwatch]::StartNew()
+    $cut = { param($m) $x = ("$m" -split "`n")[0]; if ($x.Length -gt 160) { $x.Substring(0, 160) } else { $x } }
+    foreach ($n in $due) {
+        if ($clock.Elapsed.TotalSeconds -gt $MaxSeconds) { $lines.Add(@{ Text = "proof by layers: out of time - $n and the rest the next run"; Level = 'WARN' }); break }
+        $res = $null; $result = ''; $why = ''; $base = ''
+        try { $res = & $ReadResource $n }
+        catch {
+            $m = "$($_.Exception.Message)"
+            $result = if ($m -match '403|AuthorizationFailed|Forbidden') { 'no-read' } elseif ($m -match '404|NotFound') { 'not-deployed' } else { 'error' }
+            $why = & $cut $m
+        }
+        if ($res) {
+            $ref = Split-SitImageRef "$($res.image)"
+            if (-not $ref) { $result = 'error'; $why = "the image '$($res.image)' is not <registry>/<repo>:<tag>" }
+            elseif (-not (Test-SitOwnRegistry -Registry $ref.Registry -OwnRegistry $OwnRegistry -StorageAccount $StorageAccount)) { $result = 'not-own-registry'; $why = "$($ref.Registry) is not this install's own registry - no token sent" }
+            else {
+                $ik = "$($ref.Repo)@$($ref.Reference)"
+                try {
+                    if (-not $imgCache.ContainsKey($ik)) { $imgCache[$ik] = Read-SitImageLayers -Repo $ref.Repo -Reference $ref.Reference -Fetch $RegistryFetch }
+                    $tags = $res.tags
+                    $pb = if ($tags -is [System.Collections.IDictionary]) { "$($tags['sit-patch-base'])" } elseif ($tags -and $tags.PSObject.Properties['sit-patch-base']) { "$($tags.'sit-patch-base')" } else { '' }
+                    $cand = @(Get-SitLayerProofCandidates -Part (Get-SitComponentPart -Name $n -PkgJobs $PkgJobs) -Dockerfiles $Dockerfiles -Versions $Versions -Extra @($pb))
+                    $f = Find-SitLayerBase -Image $imgCache[$ik] -Candidates $cand -McrFetch $McrFetch -Cache $mcrCache
+                    if ($f.Base) {
+                        $base = $f.Base; $result = 'proven'; $why = $f.Why
+                        $recs.Add((New-SitImageRecord -Repo $ref.Repo -Tag $ref.Tag -Base $f.Base -Components @($n) -By $By -NowUtc $now -Source layers))
+                    } else { $result = 'no-match'; $why = $f.Why }
+                } catch { $result = 'error'; $why = & $cut $_.Exception.Message }
+            }
+        }
+        $st[$n] = [ordered]@{ triedUtc = $stamp; result = $result; base = $base; why = $why }
+        $lines.Add(@{ Text = "proof by layers: $n $(if ($base) { "runs base $($base.Substring(0, 19)) ($why) - recorded" } else { "$result - no record ($why)" })"; Level = $(if ($result -eq 'proven') { 'OK' } elseif ($result -in 'no-read', 'not-deployed', 'no-match') { 'INFO' } else { 'WARN' }) })
+    }
+    @{ Records = @($recs); State = [ordered]@{ checkedUtc = $stamp; components = $st }; Lines = @($lines); Due = $due }
+}
+function Invoke-SitAcrRead {
+    <# The install's OWN registry, read with this identity's AcrPull (data plane, an existing right): its ARM token exchanged at
+       <registry>/oauth2/exchange for a refresh token, then a pull-scoped token per repository (-Cache keeps both for the
+       run). Only a ScheduleIT registry (acrsit<token>.azurecr.io; the caller checks it is the install's own,
+       Test-SitOwnRegistry). -> @{ digest (Docker-Content-Digest); content (the body as text) } - the shape of New-SitMcrFetch. #>
+    param([Parameter(Mandatory)][string]$Registry, [Parameter(Mandatory)][string]$Path, [string]$Accept = $script:SitMcrAccept, [hashtable]$Auth = @{ Kind = 'Auto' }, [hashtable]$Cache = @{})
+    if ("$Registry" -cnotmatch '^acrsit([0-9a-f]{6}|[0-9a-f]{12})\.azurecr\.io$') { throw "the registry '$Registry' is not a ScheduleIT registry - no token is sent to it" }
+    if ($Path -cnotmatch '^/v2/([a-z0-9][a-z0-9._/-]{0,79})/(manifests|blobs)/[A-Za-z0-9._:-]{1,140}$') { throw "not a registry read: $Path" }
+    $repo = $Matches[1]
+    if (-not $Cache['refresh']) {
+        $arm = Get-SitAccessToken -Resource Arm -Auth $Auth -Purpose $(if ($Auth.Kind -eq 'Proxy') { 'acr-token-exchange' } else { '' })
+        $p = $arm.Split('.')[1].Replace('-', '+').Replace('_', '/'); $p += '=' * ((4 - $p.Length % 4) % 4)
+        $tid = "$(([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json).tid)"
+        $Cache['refresh'] = (Invoke-RestMethod -Method POST -Uri "https://$Registry/oauth2/exchange" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 30 -Body @{ grant_type = 'access_token'; service = $Registry; tenant = $tid; access_token = $arm }).refresh_token
+    }
+    $tk = "repo:$repo"
+    if (-not $Cache[$tk]) { $Cache[$tk] = (Invoke-RestMethod -Method POST -Uri "https://$Registry/oauth2/token" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 30 -Body @{ grant_type = 'refresh_token'; service = $Registry; scope = "repository:${repo}:pull"; refresh_token = $Cache['refresh'] }).access_token }
+    $r = Invoke-WebRequest -Uri "https://$Registry$Path" -Headers @{ Accept = $Accept; Authorization = "Bearer $($Cache[$tk])" } -TimeoutSec 30 -MaximumRedirection 5
+    $ms = [IO.MemoryStream]::new(); $r.RawContentStream.Position = 0; $r.RawContentStream.CopyTo($ms)
+    [pscustomobject]@{ digest = "$(@($r.Headers['Docker-Content-Digest'])[0])"; content = [Text.Encoding]::UTF8.GetString($ms.ToArray()) }
 }

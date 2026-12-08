@@ -590,6 +590,20 @@ function Get-SitViewLink {
     "$($PortalUrl.TrimEnd('/'))/?view=$View#$View"
 }
 
+function New-SitDocsMail {
+    <# The daily docs-check mail (framework DOCS-1.7; 1.2.33: it carries the Health link like every other alert mail): the
+       gaps, the next step and the button to the portal's Health page (Get-SitViewLink -View health; no button when the
+       portal address is not known). The gaps go in as encoded text. -> New-SitAlertMail's { Kind; What; Body; Type }. Pure. #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Gaps, [AllowEmptyString()][string]$PortalUrl = '')
+    $n = @($Gaps).Count
+    $items = (@($Gaps | ForEach-Object { "<li>$([Net.WebUtility]::HtmlEncode("$_"))</li>" }) -join '')
+    New-SitAlertMail -Problem @{ Kind = 'DOCS'; Subject = "$n gap(s) between the docs and the code"
+        What = "The released ScheduleIT docs do not match the released code ($n gap(s), listed below)."
+        Next = 'Fix the docs (or the code) and release; the test gate (tests/ScheduleIT.Docs.Tests.ps1) runs the same check.'
+        Link = (Get-SitViewLink -PortalUrl $PortalUrl -View health); LinkText = 'Open Health in ScheduleIT'
+        Extra = "<ul style=""margin:8px 0 0 0"">$items</ul>" } -MailAction new
+}
+
 # ---- the mail ---------------------------------------------------------------------------------------------------------
 function New-SitAlertMail {
     <# The mail of one alert (ALERT-MAIL-1 point 1): what happened, the likely cause, what ScheduleIT already did, the ONE

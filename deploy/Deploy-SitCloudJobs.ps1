@@ -16,7 +16,8 @@ param(
     [string]$AlertFrom,                       # the M365 shared mailbox the watcher sends from (owner 2026-11-19)
     [string[]]$AlertTo,                       # default (internal install only): the owner; a customer install names its own
     [string]$MailScopeProbe,                  # ONE mailbox of the tenant OUTSIDE the watcher's Exchange scope: the scope self-check tries to send as it (1.2.19, security round 2 N-M1); kept in the facts
-    [switch]$SetupReport,                    # send Invardia's Kind 'setup' report (only after Invardia imported support/setup-catalog.json)
+    [switch]$NoSetupReport,                  # 1.2.32: switch Invardia's Kind 'setup' report OFF (SIT_SETUP_REPORT=off); default ON, like the heartbeat (§8.7)
+    [switch]$SetupReport,                    # switch the setup report back ON after an earlier -NoSetupReport (a deploy keeps a live 'off' otherwise; review round 1 A4)
     [string]$UplinkKeyVaultUrl,               # versionless secret URI of the install key; default: kv-sit-<t>/invardia-install-key (the install's facts)
     [ValidatePattern('^[a-z0-9-]{2,40}$')][string]$Install = 'internal',
     [string]$Reason = 'ScheduleIT install: converge the cloud jobs'
@@ -40,14 +41,16 @@ $auth = $deployAuth.Auth
 # the watcher's mail (install review HIGH): only an explicit -AlertFrom / -AlertTo / -MailScopeProbe changes it; a run
 # without them keeps what the LIVE watcher sends with (else the facts) - a re-run never silently stops the alert mail, and
 # never clears the mail check mailbox (1.2.20, review E/F low: the internal install keeps no facts of its own)
-$liveFrom = ''; $liveTo = ''; $liveProbe = ''
-if (-not $PSBoundParameters.ContainsKey('AlertFrom') -or -not $toGiven -or -not $PSBoundParameters.ContainsKey('MailScopeProbe')) {
+$liveFrom = ''; $liveTo = ''; $liveProbe = ''; $liveSetup = ''
+# 1.2.32 review round 1 (A4): the same read carries the install's setup report choice (SIT_SETUP_REPORT) forward
+if (-not $PSBoundParameters.ContainsKey('AlertFrom') -or -not $toGiven -or -not $PSBoundParameters.ContainsKey('MailScopeProbe') -or -not ($SetupReport -or $NoSetupReport)) {
     try {
         $lj = Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/jobs/caj-sit-watcher?api-version=2025-01-01" -Auth $auth
         $le = @(@($lj.properties.template.containers)[0].env)
         $liveFrom = "$(@($le | Where-Object name -eq 'SIT_ALERT_FROM')[0].value)"; $liveTo = "$(@($le | Where-Object name -eq 'SIT_ALERT_TO')[0].value)"
         $liveProbe = "$(@($le | Where-Object name -eq 'SIT_MAIL_PROBE')[0].value)"
-    } catch { if ("$_" -notmatch 'HTTP 404|ResourceNotFound') { throw "the live watcher's mail settings could not be read - name -AlertFrom, -AlertTo and -MailScopeProbe, or run again: $(("$_" -split "`n")[0])" } }
+        $liveSetup = "$(@($le | Where-Object name -eq 'SIT_SETUP_REPORT')[0].value)"
+    } catch { if ("$_" -notmatch 'HTTP 404|ResourceNotFound') { throw "the live watcher's settings could not be read - name -AlertFrom, -AlertTo and -MailScopeProbe (and -SetupReport or -NoSetupReport), or run again: $(("$_" -split "`n")[0])" } }
 }
 $am = Resolve-SitAlertMail -From $AlertFrom -FromGiven $PSBoundParameters.ContainsKey('AlertFrom') -To $AlertTo -ToGiven $toGiven -LiveFrom $liveFrom -LiveTo $liveTo `
     -FactsFrom "$(Get-SitInstallFactValue -Facts $base -Key 'alertFrom')" -FactsTo "$(Get-SitInstallFactValue -Facts $base -Key 'alertTo')"
@@ -114,12 +117,20 @@ $cl = Get-SitBlob -Account $base.storageAccount -Container releases -Name 'cloud
 # the updater that would fix it included, stops (review 2026-11-29). The order: Publish-SitCloudCode (the one-time
 # bootstrap of the pull code) -> the licence + key in kv-sit-<t> -> Publish-SitRelease (ring 0) -> the updater's first
 # signed pull (or deploy/Invoke-SitProPullNow.ps1) -> THEN this deploy.
-$fix = 'publish with deploy/Publish-SitRelease.ps1 (ring 0), let the updater apply it (or run deploy/Invoke-SitProPullNow.ps1), then deploy'
+# The way out depends on the install's channel (its install profile, as SIT_CHANNEL above): Publish-SitRelease and
+# Invoke-SitProPullNow are the vendor's Pro / internal tools; a Community install gets its release from its own updater
+# (COMMUNITY-POINTER-KIND follow-up 1, 1.2.32 - message text only)
+$fix = if ("$($inst.Channel)" -eq 'community') {
+    'wait for the update job to apply the Community release (it checks every 15 minutes), then run the installer again'
+} else {
+    'publish with deploy/Publish-SitRelease.ps1 (ring 0), let the updater apply it (or run deploy/Invoke-SitProPullNow.ps1), then deploy'
+}
 if (-not $cl) { throw "no released job code (releases/cloud-latest.json) - $fix" }
 $clp = $cl.Content | ConvertFrom-Json
 if (-not $clp.PSObject.Properties['signed']) { throw "the live job code $($clp.version) is not Invardia-signed, and this image's runner takes only a signed release - $fix" }
-$clm = Test-SitSignedManifest -ManifestB64 "$($clp.signed.manifestB64)" -Signature "$($clp.signed.signature)" -KeyId "$($clp.signed.keyId)"
-if ("$($clm.version)" -ne "$($clp.version)") { throw "cloud-latest.json names $($clp.version), its signed manifest $($clm.version) - $fix" }
+# a release of EITHER channel (Test-SitReleasePointer: 'code' or 'community'): a Community install's pointer carries the
+# Community channel's signed manifest (l32d, 2026-12-08: the Community 1.2.31 install stopped here on kind 'code' only)
+$clm = try { Test-SitReleasePointer -Pointer $clp -Name 'cloud-latest.json' } catch { throw "$($_.Exception.Message) - $fix" }
 if ((Compare-SitVersion "$($clm.version)" $relVer) -lt 0) { throw "the signed job code is $($clm.version), older than VERSION $relVer - $fix" }
 Write-SitLog "released job code $($clm.version) is Invardia-signed (sequence $($clm.sequence)) - deploying the runner" OK
 
@@ -276,7 +287,12 @@ if (-not $AlertFrom) { Write-SitLog 'watcher deployed WITHOUT alert mail (no -Al
         @{ name = 'SIT_TENANT_ID'; value = $base.tenantId }
         # ENV-NAME-MASTER: the install's own name, shown only until Invardia's name is read (releases/environment.json)
         @{ name = 'SIT_ENVIRONMENT_NAME'; value = (Get-SitConfiguredEnvironmentName -Profile $inst) }
-        @{ name = 'SIT_SETUP_REPORT'; value = $(if ($SetupReport) { 'on' } else { '' }) }
+        # 1.2.32 (UPLINK-SETUP): the setup report is ON by default (the watcher still sends it only from an identified install);
+        # review round 1 (A4): until the portal has its own setting, a deploy keeps a live 'off' unless -SetupReport is given
+        @{ name = 'SIT_SETUP_REPORT'; value = (Get-SitSetupReportSetting -Existing $liveSetup -SetupReport:$SetupReport -NoSetupReport:$NoSetupReport) }
+        # 1.2.33: the setup report's findings are ON (Invardia stored the catalogue with their ids); the watcher also treats an
+        # empty / missing value as on (Test-SitSetupFindingsOn), so 'off' is the only value that stops them
+        @{ name = 'SIT_SETUP_FINDINGS'; value = 'on' }
         # setupSteps 'portal-deployed': the watcher checks the portal answers (its address from the container app)
         @{ name = 'SIT_PORTAL_URL'; value = $(try { 'https://' + (Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/containerApps/ca-sit-web?api-version=2025-01-01" -Auth $auth).properties.configuration.ingress.fqdn } catch { '' }) }
         # 1.2.25 (release review: a SECURITY alert closes only on evidence): '1' = this deploy deployed the mail-send runner;
@@ -542,29 +558,13 @@ if ($sharedProfiles) {
         if (-not $msv.Ok) { Write-SitLog "mail-send runner is deployed, but its mailbox scope is NOT confirmed: $($msv.Detail)" WARN }
     }
 }
-# ---- sit-pkgrun: only the deployed tag stays (owner FINAL 2026-11-16 "no old image in any repo"; review A 2026-11-27) ----
+# ---- IMAGE-PRUNE (1.2.33; owner FINAL 2026-11-16 "we agreed NOT to keep 1 previous, only the current"): the two repositories
+# this deploy BUILT keep what runs (every job and app of the install, read fresh - a package job skipped above keeps its image)
+# + the image just built, with their referrers; read back. deploy/SitImagePrune.ps1: no new right (an ACR run deletes; pull
+# reads through the registry's token exchange - RAW-TOKEN-1's one raw token, to THIS install's own registry only)
 if (-not $SkipBuild) {
-    try {
-        # RAW-TOKEN-1 (Invardia 2026-12-04): the ONE raw token at a customer - one read of the sit-pkgrun tag list through the
-        # registry's token exchange (the token goes in its form body, which the recording wrapper cannot carry); its issue is
-        # recorded, and the purge itself is a registry task over ARM, recorded
-        # the token goes only to THIS install's own registry (security review L1): acrsit + its own name token
-        Assert-SitOwnRegistry -Registry "$($base.registry)" -Facts $base
-        $tok = Get-SitAccessToken -Resource Arm -Auth $auth -Purpose acr-token-exchange
-        $rt = (Invoke-RestMethod -Method POST -Uri "https://$($base.registry)/oauth2/exchange" -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'access_token'; service = $base.registry; tenant = $base.tenantId; access_token = $tok }).refresh_token
-        $at = (Invoke-RestMethod -Method POST -Uri "https://$($base.registry)/oauth2/token" -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'refresh_token'; service = $base.registry; scope = 'repository:sit-pkgrun:pull'; refresh_token = $rt }).access_token
-        # keep: the deployed tag + every tag a caj-sit-pkg-* job RUNS right now (a package job skipped above keeps its image)
-        $keep = @($Tag) + @((Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/jobs?api-version=2025-01-01" -Auth $auth).value | Where-Object { $_.name -like 'caj-sit-pkg-*' } |
-            ForEach-Object { "$($_.properties.template.containers[0].image)" } | Where-Object { $_ -match '/sit-pkgrun:([^@]+)' } | ForEach-Object { ($_ -split ':', 2)[1] -replace '@.*$', '' })
-        $old = @((Invoke-RestMethod -Uri "https://$($base.registry)/v2/sit-pkgrun/tags/list?n=1000" -Headers @{ Authorization = "Bearer $at" }).tags | Where-Object { $_ -and $_ -notin $keep })
-        if ($old) {
-            $f = ($old | ForEach-Object { "--filter '^sit-pkgrun`$:^" + [regex]::Escape($_) + "`$'" }) -join ' '
-            $py = "version: v1.1.0`nsteps:`n  - cmd: acr purge $f --ago 0d --untagged`n    disableWorkingDirectoryOverride: true`n    timeout: 600`n"
-            $pr = Invoke-SitRest -Method POST -Uri "$arm$acrId/scheduleRun?api-version=2019-06-01-preview" -Auth $auth -Body @{ type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($py)); platform = @{ os = 'Linux' }; timeout = 900 }
-            $null = Wait-AcrRun $pr.properties.runId 'sit-pkgrun clean-up'
-            Write-SitLog "sit-pkgrun: kept $(($keep | Select-Object -Unique) -join ', '), deleted $($old -join ', ')" OK
-        }
-    } catch { Write-SitLog "sit-pkgrun clean-up failed: $(($_.Exception.Message -split "`n")[0]) - delete the old tags by hand" WARN }
+    . (Join-Path $PSScriptRoot 'SitImagePrune.ps1')
+    $null = Invoke-SitDeployImagePrune -Registry "$($base.registry)" -AcrId $acrId -RgId $rgId -Facts $base -Auth $auth -New ([ordered]@{ 'sit-jobs' = $Tag; 'sit-pkgrun' = $Tag })
 }
 # the image patch's scope (1.2.16; 2026-12-02 caj-sit-events was missed; per install since 1.2.23): a job deployed here must
 # be one the patch covers. A customer's caj-sit-support is never patched (Invardia ruling 2026-12-05): the patch job keeps the

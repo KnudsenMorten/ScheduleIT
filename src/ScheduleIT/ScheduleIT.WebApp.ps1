@@ -297,3 +297,86 @@ function Invoke-SitWebAppAlwaysOn {
         & $ret 'failed' $r $(if ($app) { Get-SitWebAppLiveFact $app } else { $null })
     }
 }
+
+# ---- the web app's sign-in layer for the heartbeat (framework HEARTBEAT-FIELDS SignIn, SEC-12; 1.2.33) --------------------
+# Read from the RUNNING ca-sit-web, never from a config file: a container named signin-front -> 'signin-front' + its image
+# tag's version; else ARM authConfigs/current with platform.enabled AND an enabled identity provider (ScheduleIT's
+# Microsoft built-in sign-in, Deploy-SitWeb step 4) -> 'easyauth'; else 'none' (an open web app is reported, never left
+# out). The watcher holds no ARM read, so the UPDATER reads it (its one right on the app, Container Apps Contributor on
+# ca-sit-web, already covers both GETs - no new right) and records releases/signin-state.json; the watcher sends it while
+# the record is at most 48 h old (ConvertTo-SitHeartbeatSignIn).
+$script:SitSignInStateBlob = 'signin-state.json'
+$script:SitAuthConfigArmApi = '2024-10-02-preview'   # the version Deploy-SitWeb writes and reads authConfigs/current at
+$script:SitSignInMaxAgeHours = 48
+
+function Get-SitSignInLayer {
+    <# Pure. The sign-in layer of the web app as read: -App (the container app, ARM shape) and -AuthConfig (its
+       authConfigs/current; $null = none configured, a 404). Returns [ordered]@{ layer; version } - version only for
+       signin-front: the image tag up to its first '-' (signin-front:1.2.1-src-<hash> -> 1.2.1), $null when the tag has no
+       usable version. $null without an app (nothing to report). #>
+    param($App, $AuthConfig)
+    if (-not $App -or -not $App.properties) { return $null }
+    $front = @(@($App.properties.template.containers) + @($App.properties.template.initContainers) | Where-Object { $_ -and "$($_.name)" -eq 'signin-front' })[0]
+    if ($front) {
+        $img = ("$($front.image)" -split '@')[0]
+        $tag = if ($img -match ':([^:/]+)$') { $Matches[1] } else { '' }
+        $ver = ($tag -split '-')[0]
+        return [ordered]@{ layer = 'signin-front'; version = $(if ($ver -match '^[0-9A-Za-z.+]{1,50}$' -and $ver -match '\d') { $ver } else { $null }) }
+    }
+    $p = if ($AuthConfig) { $AuthConfig.properties } else { $null }
+    $on = [bool]($p -and $p.platform -and $p.platform.enabled -eq $true)
+    $prov = $false
+    if ($on -and $p.identityProviders) {
+        foreach ($ip in @($p.identityProviders.PSObject.Properties)) {
+            $v = $ip.Value
+            if ($v -and $v -isnot [string] -and $v.PSObject.Properties['registration'] -and $v.registration -and $v.enabled -ne $false) { $prov = $true }
+        }
+    }
+    [ordered]@{ layer = $(if ($on -and $prov) { 'easyauth' } else { 'none' }); version = $null }
+}
+
+function Read-SitSignInState {
+    <# Every updater run: reads ca-sit-web (-AppId, its ARM id) and its authConfigs/current, and returns { Record; Line;
+       Level }. Record = what goes to releases/signin-state.json: { layer; version; app; checkedUtc } - layer $null when the
+       install has no web app (the watcher then leaves SignIn out). Record $null = nothing to write (the read failed or the
+       right is not granted yet): the last record stays and ages out after 48 h at the watcher - never a guess. Never throws. #>
+    param([Parameter(Mandatory)][string]$AppId, [hashtable]$Auth = @{ Kind = 'Auto' }, [datetime]$NowUtc = [datetime]::UtcNow)
+    $name = ($AppId -split '/')[-1]
+    $at = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $rec = { param($l, $v) [ordered]@{ layer = $l; version = $v; app = $name; checkedUtc = $at } }
+    try {
+        $app = try { Invoke-SitRest -Uri "https://management.azure.com$AppId`?api-version=$($script:SitWebAppArmApi)" -Auth $Auth } catch { if ("$_" -match 'HTTP 404|ResourceNotFound') { $null } else { throw } }
+        if (-not $app) { return [pscustomobject]@{ Record = (& $rec $null $null); Line = "sign-in layer: no $name in this install - SignIn is left out of the heartbeat"; Level = 'INFO' } }
+        $ac = try { Invoke-SitRest -Uri "https://management.azure.com$AppId/authConfigs/current?api-version=$($script:SitAuthConfigArmApi)" -Auth $Auth } catch { if ("$_" -match 'HTTP 404|NotFound') { $null } else { throw } }
+        $s = Get-SitSignInLayer -App $app -AuthConfig $ac
+        [pscustomobject]@{ Record = (& $rec $s.layer $s.version); Line = "sign-in layer: $name reads $($s.layer)$(if ($s.version) { " $($s.version)" })$(if ($s.layer -eq 'none') { ' - the web app has NO sign-in layer (open)' })"; Level = $(if ($s.layer -eq 'none') { 'WARN' } else { 'INFO' }) }
+    } catch {
+        $em = ("$($_.Exception.Message)" -split "`n")[0]
+        $why = if (Test-SitWebAppNotGranted $em) { $script:SitWebAppNotGrantedText } else { $em }
+        [pscustomobject]@{ Record = $null; Line = "sign-in layer: $name could not be read ($why) - the last record stays (left out of the heartbeat after 48 h)"; Level = 'WARN' }
+    }
+}
+
+function ConvertTo-SitHeartbeatSignIn {
+    <# Pure. The heartbeat's SignIn block from releases/signin-state.json as the updater recorded it (-Record, parsed JSON),
+       in exactly Invardia's validator shape (heartbeatstate.ts SIGNIN_STATE_CONTRACT): { layer signin-front | easyauth |
+       none; version (signin-front only, ^[0-9A-Za-z.+-]{1,50}$) }. $null (SignIn left out) when there is no record, no
+       layer (no web app), a layer outside the closed list, or a record older than 48 h or without its time. #>
+    param($Record, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Record) { return $null }
+    $layer = "$($Record.layer)"
+    if ($layer -cnotin 'signin-front', 'easyauth', 'none') { return $null }
+    $c = $Record.checkedUtc
+    $t = $null
+    if ($c -is [datetime]) { $t = $c.ToUniversalTime() }
+    elseif ("$c" -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$') {
+        $x = [datetime]::MinValue
+        if ([datetime]::TryParse("$c", [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$x)) { $t = $x }
+    }
+    if (-not $t) { return $null }
+    $age = ($NowUtc.ToUniversalTime() - $t).TotalHours
+    if ($age -gt $script:SitSignInMaxAgeHours -or $age -lt -1) { return $null }
+    $o = [ordered]@{ layer = $layer }
+    if ($layer -eq 'signin-front' -and "$($Record.version)" -match '^[0-9A-Za-z.+-]{1,50}$') { $o.version = "$($Record.version)" }
+    $o
+}

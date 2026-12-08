@@ -498,11 +498,13 @@ function New-SitEditionUnreadable {
 function Get-SitHeartbeatLicence {
     <# Pure. The heartbeat's licence fields (1.2.31 (k), trial proof 2026-12-07: a trial in grace showed as plain 'trial'),
        from Get-SitEditionState, in the shape Invardia's uplink validator takes (uplink.ts):
-         LicenceState  top-level, Invardia's CLOSED list valid | grace | expired | none - any other value refuses the WHOLE
-                       heartbeat, so 'waiting' (a Pro install before its licence) and 'unreadable' are NOT sent there;
-         LicenceStatus top-level detail field (kept in the record's Detail, never refused): the finer state - valid | grace |
-                       expired | waiting | unreadable | none - so Invardia sees waiting / unreadable too;
-         GraceUntil    top-level detail field, yyyy-MM-dd: the last day of the grace period of a verified licence.
+         LicenceState  top-level, Invardia's CLOSED list valid | grace | expired | none | waiting | unreadable (1.2.32 (u)3:
+                       Invardia 1.0.1661 takes waiting - a Pro install before its licence - and unreadable; any other value
+                       refuses the WHOLE heartbeat, so only these six are ever sent);
+         LicenceStatus top-level detail field (kept in the record's Detail, never refused): the same finer state, kept for
+                       the readers that already use it;
+         GraceUntil    top-level, optional, yyyy-MM-dd: the last day of the grace period - sent ONLY with LicenceState
+                       grace (HEARTBEAT-FIELDS 2026-12-07), never with valid / expired.
        Every field is left out while the edition is not known yet (no summary published). -> ordered dictionary. #>
     param($State)
     $o = [ordered]@{}
@@ -510,9 +512,10 @@ function Get-SitHeartbeatLicence {
     $st = "$($State.status)"
     $fine = if ($State.waiting) { 'waiting' } elseif ($State.unreadable) { 'unreadable' } else {
         switch ($st) { 'Valid' { 'valid' } 'Grace' { 'grace' } 'Expired' { 'expired' } default { 'none' } } }
-    if ($fine -in 'valid', 'grace', 'expired', 'none') { $o.LicenceState = $fine }
+    if ($fine -in 'valid', 'grace', 'expired', 'none', 'waiting', 'unreadable') { $o.LicenceState = $fine }
     $o.LicenceStatus = $fine
-    if ($st -in 'Valid', 'Grace', 'Expired' -and "$($State.graceUntil)" -match '^\d{4}-\d{2}-\d{2}$') { $o.GraceUntil = "$($State.graceUntil)" }
+    # HEARTBEAT-FIELDS (2026-12-07): GraceUntil goes only WITH LicenceState grace - never with valid / expired / none.
+    if ($fine -eq 'grace' -and "$($State.graceUntil)" -match '^\d{4}-\d{2}-\d{2}$') { $o.GraceUntil = "$($State.graceUntil)" }
     $o
 }
 function Get-SitHeartbeatLicenceId {

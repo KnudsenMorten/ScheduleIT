@@ -55,9 +55,13 @@
           "Container Apps Contributor@<ca>/ca-sit-web",
           "ScheduleIT SQL Audit Writer (<t>)@<sql>",
           "Container Apps Jobs Contributor@<caj>/caj-sit-updater",
-          "Container Apps Jobs Contributor@<caj>/caj-sit-events"
+          "Container Apps Jobs Contributor@<caj>/caj-sit-events",
+          "Reader@<rg>"
         ],
-        "graph": [],
+        "graph": [
+          "Application.Read.All",
+          "GroupMember.Read.All"
+        ],
         "exchange": []
       }
     },

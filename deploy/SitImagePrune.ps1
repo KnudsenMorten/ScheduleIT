@@ -1,0 +1,165 @@
+#Requires -Version 7.2
+<#
+  SitImagePrune.ps1 -- IMAGE-PRUNE right after a deploy's build (1.2.33, lane l33d; framework IMAGE-PRUNE, owner FINAL
+  2026-11-16: "we agreed NOT to keep 1 previous, only the current"; rollback = roll forward). Dot-sourced by
+  deploy/Deploy-SitCloudJobs.ps1 (sit-jobs, sit-pkgrun), deploy/Deploy-SitWeb.ps1 (sit-web) and
+  deploy/Deploy-SitImagePatchJob.ps1 (sit-imagepatch), after deploy/SitInstall.ps1 (Assert-SitOwnRegistry) and with
+  ScheduleIT.Common imported (Get-SitImageKeepPlan / Get-SitImagePruneCommand: the ONE keep rule, shared with the image
+  patch job).
+
+  Each repository the deploy BUILT keeps what RUNS (every caj-sit-* job and container app of the install, read fresh) plus
+  the image the deploy just built (and a pending self-update image of sit-imagepatch), with their children and referrers;
+  every other tag goes, and the untagged manifests only when no kept manifest is untagged. The plan line is said BEFORE
+  any delete, the registry is read back after it. Nothing is deleted while a security patch is in proof (its way back), when
+  what runs cannot be read, or when a running image is not in the registry. Never fails the deploy: it says what it did.
+
+  Rights: NONE new. The deletes run as an ACR run (scheduleRun - the right every deploy already builds with; the run uses
+  the registry's own run token), and the reads use pull only (the tag list, the manifests, the referrers API) through the
+  registry's token exchange. RAW-TOKEN-1 (Invardia 2026-12-04): at a customer the ONE raw token is that exchange, made in
+  ONE place - Get-SitAcrRefreshToken below - for THIS install's own registry only (Assert-SitOwnRegistry first).
+#>
+
+$script:SitAcrAccept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+
+function Get-SitRunningImageRefs {
+    <# What the install RUNS, per repository of -Registry (pure): -Resources = the ARM list of its container app jobs and
+       container apps. -> InProof (resources a security patch has in proof: their way back must stay), Refs (repo -> tags or
+       'sha256:<digest>' for an image referenced by digest), PendingSelf (a self-update of the image patch job that started
+       for another tag: caj-sit-updater's sit-patch-self = '<seq>;started;<commit>'). #>
+    param([AllowEmptyCollection()][object[]]$Resources = @(), [Parameter(Mandatory)][string]$Registry)
+    $refs = [ordered]@{}; $proof = [System.Collections.Generic.List[string]]::new(); $selfNow = ''; $selfStarted = ''
+    $re = '^' + [regex]::Escape($Registry) + '/(?<repo>[a-z0-9._/-]+?)(?::(?<tag>[A-Za-z0-9._-]{1,128}))?(?:@(?<dig>sha256:[0-9a-f]{64}))?$'
+    foreach ($r in @($Resources | Where-Object { $_ })) {
+        $tags = $r.tags
+        $tv = { param($k) if ($tags -is [System.Collections.IDictionary]) { "$($tags[$k])" } elseif ($tags -and $tags.PSObject.Properties[$k]) { "$($tags.$k)" } else { '' } }
+        if ((& $tv 'sit-patch-state') -eq 'proof') { $proof.Add("$($r.name)") }
+        if ("$($r.name)" -eq 'caj-sit-updater' -and (& $tv 'sit-patch-self') -match '^\d{1,12};started;([0-9a-f]{7,40})$') { $selfStarted = $Matches[1] }
+        foreach ($c in @(@($r.properties.template.containers) + @($r.properties.template.initContainers) | Where-Object { $_ })) {
+            if ("$($c.image)" -notmatch $re) { continue }
+            $ref = if ($Matches.dig) { $Matches.dig } elseif ($Matches.tag) { $Matches.tag } else { 'latest' }
+            if (-not $refs.Contains($Matches.repo)) { $refs[$Matches.repo] = [System.Collections.Generic.List[string]]::new() }
+            if ($ref -notin $refs[$Matches.repo]) { $refs[$Matches.repo].Add($ref) }
+            if ("$($r.name)" -eq 'caj-sit-imagepatch') { $selfNow = $ref }
+        }
+    }
+    [pscustomobject]@{ InProof = @($proof); Refs = $refs; PendingSelf = @(if ($selfStarted -and $selfStarted -ne $selfNow) { $selfStarted }) }
+}
+
+function Test-SitImagePatchRunning {
+    # Pure. Does caj-sit-imagepatch have an execution that has not ended? (-Executions: ARM's executions list values)
+    param([AllowEmptyCollection()][object[]]$Executions = @())
+    [bool]@($Executions | Where-Object { $_ -and "$($_.properties.status)" -in 'Running', 'Processing' }).Count
+}
+
+function Get-SitAcrRefreshToken {
+    # RAW-TOKEN-1: THE one raw token at a customer - the registry's token exchange, to THIS install's own registry only
+    param([Parameter(Mandatory)][string]$Registry, [Parameter(Mandatory)]$Facts, [Parameter(Mandatory)]$Auth)
+    Assert-SitOwnRegistry -Registry $Registry -Facts $Facts
+    $tok = Get-SitAccessToken -Resource Arm -Auth $Auth -Purpose acr-token-exchange
+    (Invoke-RestMethod -Method POST -Uri "https://$Registry/oauth2/exchange" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 60 -Body @{ grant_type = 'access_token'; service = $Registry; tenant = "$($Facts.tenantId)"; access_token = $tok }).refresh_token
+}
+
+function Get-SitAcrPullHeaders([string]$Registry, [string]$RefreshToken, [string]$Repo) {
+    $at = (Invoke-RestMethod -Method POST -Uri "https://$Registry/oauth2/token" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 60 -Body @{ grant_type = 'refresh_token'; service = $Registry; scope = "repository:${Repo}:pull"; refresh_token = $RefreshToken }).access_token
+    @{ Authorization = "Bearer $at" }
+}
+
+function ConvertFrom-SitAcrContent($Content) { if ($Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Content) } else { "$Content" } }
+
+function Read-SitAcrManifest([string]$Registry, [string]$Repo, [string]$Ref, [hashtable]$Headers) {
+    # one manifest (pull): { digest; children } ; $null = not there
+    $r = Invoke-WebRequest -Uri "https://$Registry/v2/$Repo/manifests/$Ref" -Headers ($Headers + @{ Accept = $script:SitAcrAccept }) -TimeoutSec 30 -SkipHttpErrorCheck
+    if ([int]$r.StatusCode -eq 404) { return $null }
+    if ([int]$r.StatusCode -ne 200) { throw "$Repo manifest $Ref -> HTTP $([int]$r.StatusCode)" }
+    $txt = ConvertFrom-SitAcrContent $r.Content
+    $d = "$(@($r.Headers['Docker-Content-Digest'])[0])"
+    if ($d -notmatch '^sha256:[0-9a-f]{64}$') { $d = 'sha256:' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($txt))).ToLowerInvariant() }
+    [pscustomobject]@{ digest = $d; children = @(($txt | ConvertFrom-Json).manifests | Where-Object { $_ } | ForEach-Object { "$($_.digest)" }) }
+}
+
+function Read-SitAcrRepoView([string]$Registry, [string]$Repo, [hashtable]$Headers, [string[]]$Seeds) {
+    <# The repository as pull can see it: every TAGGED manifest (tag list + each tag's manifest) and, for the kept seeds
+       (tags / digests) and what they reach, their children and REFERRERS (OCI referrers API) - at most 200 reads; more =
+       throw (nothing is deleted). -> manifests @{ digest; tags; subject; children } #>
+    $by = [ordered]@{}; $reads = 0
+    $add = { param($d, $tag, $subject, $children)
+        if (-not $by.Contains($d)) { $by[$d] = @{ digest = $d; tags = [System.Collections.Generic.List[string]]::new(); subject = ''; children = @() } }
+        if ($tag -and $tag -notin $by[$d].tags) { $by[$d].tags.Add($tag) }
+        if ($subject) { $by[$d].subject = $subject }
+        if ($children) { $by[$d].children = @($children) } }
+    $tl = Invoke-WebRequest -Uri "https://$Registry/v2/$Repo/tags/list?n=1000" -Headers $Headers -TimeoutSec 30 -SkipHttpErrorCheck
+    if ([int]$tl.StatusCode -eq 404) { return @() }
+    if ([int]$tl.StatusCode -ne 200) { throw "$Repo tags -> HTTP $([int]$tl.StatusCode)" }
+    foreach ($t in @((ConvertFrom-SitAcrContent $tl.Content | ConvertFrom-Json).tags | Where-Object { $_ })) {
+        if (++$reads -gt 200) { throw "$Repo has more than 200 tags and referrers to read" }
+        $m = Read-SitAcrManifest $Registry $Repo "$t" $Headers
+        if ($m) { & $add $m.digest "$t" '' $m.children }
+    }
+    $todo = [System.Collections.Generic.Queue[string]]::new(); $seen = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($s in @($Seeds | Where-Object { $_ })) {
+        $d = if ($s -match '^sha256:[0-9a-f]{64}$') { $s } else { @($by.Values | Where-Object { $s -in $_.tags } | ForEach-Object { $_.digest })[0] }
+        if ($d -and $seen.Add($d)) { $todo.Enqueue($d) }
+    }
+    while ($todo.Count) {
+        $d = $todo.Dequeue()
+        if (++$reads -gt 200) { throw "$Repo has more than 200 tags and referrers to read" }
+        if (-not $by.Contains($d)) { $m = Read-SitAcrManifest $Registry $Repo $d $Headers; if (-not $m) { continue }; & $add $m.digest '' '' $m.children }
+        foreach ($c in @($by[$d].children)) { if ($c -and $seen.Add("$c")) { & $add "$c" '' '' @(); $todo.Enqueue("$c") } }
+        $rr = Invoke-WebRequest -Uri "https://$Registry/v2/$Repo/referrers/$d" -Headers ($Headers + @{ Accept = 'application/vnd.oci.image.index.v1+json' }) -TimeoutSec 30 -SkipHttpErrorCheck
+        if ([int]$rr.StatusCode -eq 404) { continue }
+        if ([int]$rr.StatusCode -ne 200) { throw "$Repo referrers of $d -> HTTP $([int]$rr.StatusCode)" }
+        foreach ($x in @((ConvertFrom-SitAcrContent $rr.Content | ConvertFrom-Json).manifests | Where-Object { $_ })) { & $add "$($x.digest)" '' $d @(); if ($seen.Add("$($x.digest)")) { $todo.Enqueue("$($x.digest)") } }
+    }
+    @($by.Values | ForEach-Object { [pscustomobject]@{ digest = $_.digest; tags = @($_.tags); subject = $_.subject; children = @($_.children) } })
+}
+
+function Invoke-SitDeployImagePrune {
+    <# IMAGE-PRUNE for the repositories a deploy built. -New: repo -> the tag it built (kept as the PENDING image until a job
+       runs it). -> one result per repository { Repo; Ok; Skipped; Line }; every step is said (Write-SitLog). #>
+    param([Parameter(Mandatory)][string]$Registry, [Parameter(Mandatory)][string]$AcrId, [Parameter(Mandatory)][string]$RgId, [Parameter(Mandatory)]$Facts,
+          [Parameter(Mandatory)]$Auth, [Parameter(Mandatory)][System.Collections.IDictionary]$New)
+    $arm = 'https://management.azure.com'
+    $res = @(foreach ($repo in @($New.Keys)) { [pscustomobject]@{ Repo = $repo; Ok = $false; Skipped = $true; Line = '' } })
+    $skip = { param($why, $lvl) foreach ($x in $res) { $x.Line = "$($x.Repo): $why - nothing deleted" }; Write-SitLog "image prune: $why - nothing deleted in $(@($New.Keys) -join ', ')" $lvl; $res }
+    try {
+        $all = @(Invoke-SitRest -Uri "$arm$RgId/providers/Microsoft.App/jobs?api-version=2025-01-01" -Auth $Auth -All) + @(Invoke-SitRest -Uri "$arm$RgId/providers/Microsoft.App/containerApps?api-version=2025-01-01" -Auth $Auth -All)
+    } catch { return (& $skip "what runs could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'WARN') }
+    # 1.2.33 release review round 1 (m5 / IMAGE-PRUNE): never while the image patch job runs - its fresh images are not in a
+    # job yet (they are kept for 24 h by the keep rule and acr purge --ago 1d too; this is the second guard)
+    if (@($all | Where-Object { "$($_.name)" -eq 'caj-sit-imagepatch' }).Count) {
+        $ipRun = try { Test-SitImagePatchRunning -Executions @((Invoke-SitRest -Uri "$arm$RgId/providers/Microsoft.App/jobs/caj-sit-imagepatch/executions?api-version=2025-01-01" -Auth $Auth).value) } catch { $null }
+        if ($null -eq $ipRun) { return (& $skip "the image patch job's executions could not be read" 'WARN') }
+        if ($ipRun) { return (& $skip 'the image patch job is running (its new images are not in a job yet; the next deploy or its own clean-up prunes)' 'WARN') }
+    }
+    $run = Get-SitRunningImageRefs -Resources $all -Registry $Registry
+    if ($run.InProof.Count) { return (& $skip "a security patch is in proof on $($run.InProof -join ', ') (its way back stays; the image patch job cleans after its proof)" 'WARN') }
+    try { $rt = Get-SitAcrRefreshToken -Registry $Registry -Facts $Facts -Auth $Auth }
+    catch { return (& $skip "the registry could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'WARN') }
+    foreach ($x in $res) {
+        $repo = $x.Repo
+        try {
+            $h = Get-SitAcrPullHeaders $Registry $rt $repo
+            $running = @($run.Refs[$repo] | Where-Object { $_ })
+            $pending = @(@($New[$repo]) + @(if ($repo -eq 'sit-imagepatch') { $run.PendingSelf }) | Where-Object { $_ } | Select-Object -Unique)
+            $ms = @(Read-SitAcrRepoView $Registry $repo $h @($running + $pending))
+            $plan = Get-SitImageKeepPlan -Repo $repo -Manifests $ms -Running $running -Pending $pending -TaggedOnly
+            Write-SitLog "image prune: $($plan.Line)$(if (-not $plan.UntaggedSafe -and $plan.Delete.Count) { ' (a kept manifest is untagged - a referrer, a child or an image run by digest - so only the other TAGS go; the untagged manifests stay)' })" INFO   # said BEFORE any delete
+            $cmd = Get-SitImagePruneCommand -Plan $plan
+            if (-not $cmd) { $x.Ok = -not $plan.Missing.Count; $x.Skipped = $false; $x.Line = "$repo`: $(if ($plan.Missing.Count) { 'a running image is not in the registry - nothing deleted' } else { 'nothing to delete' })"; continue }
+            $yaml = "version: v1.1.0`nsteps:`n  - cmd: $cmd`n    disableWorkingDirectoryOverride: true`n    timeout: 600`n"
+            $pr = Invoke-SitRest -Method POST -Uri "$arm$AcrId/scheduleRun?api-version=2019-06-01-preview" -Auth $Auth -Body @{
+                type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux' }; timeout = 900 }
+            $until = [datetime]::UtcNow.AddMinutes(12)
+            do { Start-Sleep 10; $st = "$((Invoke-SitRest -Uri "$arm$AcrId/runs/$($pr.properties.runId)?api-version=2019-06-01-preview" -Auth $Auth).properties.status)" } while ($st -in 'Queued', 'Started', 'Running' -and [datetime]::UtcNow -lt $until)
+            # the read-back: every kept manifest is still there, no deleted tag is left
+            $after = @(Read-SitAcrRepoView $Registry $repo $h @($running + $pending))
+            $leftTags = @($after | ForEach-Object { @($_.tags) } | Where-Object { $_ })
+            $lost = @($plan.Keep | Where-Object { $_ -notin @($after.digest) -and -not (Read-SitAcrManifest $Registry $repo $_ $h) })
+            $stale = @($plan.DeleteTags | Where-Object { $_ -in $leftTags })
+            $x.Skipped = $false; $x.Ok = $st -eq 'Succeeded' -and -not $lost.Count -and -not $stale.Count
+            $x.Line = "$repo`: ACR run $($pr.properties.runId) $st; $(@($plan.DeleteTags).Count) tag(s) deleted, $($leftTags.Count) left ($($leftTags -join ', '))$(if ($lost) { " - WARNING: kept manifest(s) missing: $($lost -join ', ')" })$(if ($stale) { " - still there: $($stale -join ', ')" })"
+        } catch { $x.Skipped = $false; $x.Ok = $false; $x.Line = "$repo`: $((("$($_.Exception.Message)") -split "`n")[0]) - what is not yet deleted is kept" }
+        Write-SitLog "image prune (read back): $($x.Line)" $(if ($x.Ok) { 'OK' } else { 'WARN' })
+    }
+    $res
+}

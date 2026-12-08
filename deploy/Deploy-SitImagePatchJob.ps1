@@ -120,6 +120,9 @@ $env = @(
     @{ name = 'SIT_UPDATER_IMAGEPRUNE'; value = $ImagePrune }
 )
 if ($keepImgs.Count) { $env += @{ name = 'SIT_PATCH_KEEP'; value = ($keepImgs -join ',') } }
+# 1.2.32 review round 1 (A2): the wake is verified as the install's OWN channel kind (Get-SitPatchWakeKind) - a customer's
+# channel from its install profile (pro / community); none = 'code'
+if ($customer -and "$($inst.Channel)") { $env += @{ name = 'SIT_CHANNEL'; value = "$($inst.Channel)" } }
 # the Security image release overview (vendor's install): the job ADDS its step rows to sit.security_releases, nothing else
 # (role sit_imagepatch, INSERT only; owner decision c0921405 2026-11-29). A customer's image patch holds no SQL right.
 if (-not $customer -and $base.PSObject.Properties['sqlServer'] -and $base.sqlServer -and $base.sqlDatabase) { $env += @{ name = 'SIT_SQL'; value = "$($base.sqlServer)/$($base.sqlDatabase)" } }
@@ -234,31 +237,17 @@ if ($updP -match '^[0-9a-fA-F-]{36}$') {
     Write-SitLog 'id-sit-updater holds no right on caj-sit-imagepatch (read back)' OK
 }
 
-# the job's own repository keeps ONLY the deployed tag (owner 2026-11-16 / 2026-11-27: no old image, Defender noise;
-# Invardia 2026-11-27): the same exact-tag purge as the job's (Get-SitPurgeFilter), as an ACR run
-if ($prevImage -match "/sit-imagepatch:$([regex]::Escape($Tag))$") { Write-SitLog "the same tag was deployed again - the registry is not cleaned (its previous image is unknown)" OK }
-elseif (-not $prevKnown) { Write-SitLog "the job deployed, but its previous image could not be read - the registry is NOT cleaned (re-run to clean)" WARN }
-else {
-    . (Join-Path $repo 'deploy\image-patch\Invoke-SitImagePatch.ps1') -Library
-    $keep = @($Tag)   # owner FINAL 2026-11-16: no old image in any repo - only what runs (a running execution has its image already)
-    # RAW-TOKEN-1 (Invardia 2026-12-04): the ONE raw token at a customer - the registry's token exchange, to THIS install's own
-    # registry only (security review L1)
-    if ($customer) { Assert-SitOwnRegistry -Registry "$($base.registry)" -Facts $base }
-    $armTok = if ($customer) { Get-SitAccessToken -Resource Arm -Auth $auth -Purpose acr-token-exchange } else { Get-SitAccessToken -Resource 'Arm' -Auth $auth }
-    $rt = (Invoke-RestMethod -Method POST -Uri "https://$($base.registry)/oauth2/exchange" -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'access_token'; service = $base.registry; tenant = $base.tenantId; access_token = $armTok }).refresh_token
-    $at = (Invoke-RestMethod -Method POST -Uri "https://$($base.registry)/oauth2/token" -ContentType 'application/x-www-form-urlencoded' -Body @{ grant_type = 'refresh_token'; service = $base.registry; scope = 'repository:sit-imagepatch:pull'; refresh_token = $rt }).access_token
-    $tags = @((Invoke-RestMethod -Uri "https://$($base.registry)/v2/sit-imagepatch/tags/list?n=1000" -Headers @{ Authorization = "Bearer $at" }).tags | Where-Object { $_ })
-    $f = try { Get-SitPurgeFilter 'sit-imagepatch' $tags $keep } catch { throw "the job deployed, but the registry is NOT cleaned: $_" }
-    if (-not $f) { Write-SitLog "sit-imagepatch: only $($keep -join ' + ') - nothing to delete" OK }
+# IMAGE-PRUNE (1.2.33; owner FINAL 2026-11-16 "we agreed NOT to keep 1 previous, only the current"; Invardia 2026-11-27:
+# old images are Defender noise): the job's own repository keeps what runs (the job just read back on $image) + a pending
+# self-update image, with their referrers - the SAME keep rule as the job's (Get-SitImageKeepPlan), read back.
+# deploy/SitImagePrune.ps1: no new right (an ACR run deletes; pull reads through RAW-TOKEN-1's one registry token exchange)
+if (-not $SkipBuild -or $prevImage -ne $image) {
+    if (-not $prevKnown) { Write-SitLog "the job deployed, but its previous image could not be read - the registry is NOT cleaned (re-run to clean)" WARN }
     else {
-        $yaml = "version: v1.1.0`nsteps:`n  - cmd: acr purge --filter '$f' --ago 0d --untagged`n    disableWorkingDirectoryOverride: true`n    timeout: 600`n"
-        $pr = Invoke-SitRest -Method POST -Uri "$arm$acrId/scheduleRun?api-version=2019-06-01-preview" -Auth $auth -Body @{
-            type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux' }; timeout = 900 }
-        do { Start-Sleep 10; $ps = (Invoke-SitRest -Uri "$arm$acrId/runs/$($pr.properties.runId)?api-version=2019-06-01-preview" -Auth $auth).properties.status } while ($ps -in 'Queued', 'Started', 'Running')
-        $left = @((Invoke-RestMethod -Uri "https://$($base.registry)/v2/sit-imagepatch/tags/list?n=1000" -Headers @{ Authorization = "Bearer $at" }).tags | Where-Object { $_ })
-        $ok = $ps -eq 'Succeeded' -and -not @($left | Where-Object { $_ -notin $keep }).Count
-        Write-SitLog "sit-imagepatch purge $ps (ACR run $($pr.properties.runId)); tags left: $($left -join ', ') (kept $($keep -join ' + '))" $(if ($ok) { 'OK' } else { 'ERROR' })
-        if (-not $ok) { throw "the job deployed, but the registry is NOT clean (purge $ps; left $($left -join ', '))" }
+        . (Join-Path $PSScriptRoot 'SitImagePrune.ps1')
+        $pruned = @(Invoke-SitDeployImagePrune -Registry "$($base.registry)" -AcrId $acrId -RgId $rgId -Facts $base -Auth $auth -New ([ordered]@{ 'sit-imagepatch' = $Tag }))
+        # a prune never fails a deploy (deploy/SitImagePrune.ps1; 1.2.33 release review round 1, minor 1): said as a WARN
+        if (@($pruned | Where-Object { -not $_.Ok -and -not $_.Skipped }).Count) { Write-SitLog "the job deployed; the registry is NOT clean yet (the next deploy or the image patch job prunes again): $(@($pruned | ForEach-Object Line) -join '; ')" WARN }
     }
 }
 # the scope check (1.2.16; per install since 1.2.23): the deployed job, the rights file and every job / app that runs our images must agree

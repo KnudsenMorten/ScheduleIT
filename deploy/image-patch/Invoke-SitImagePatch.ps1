@@ -47,8 +47,8 @@
   SELF-UPDATE (customer, 1.2.31 (f), owner decision a5491fd1): once the release verified, a job whose own image is not the
   release's commit builds sit-imagepatch:<commit> from the release's image-patch folder, PUTs ITS OWN job with only the
   image changed, reads trigger / scale rule / identity / timeout back field by field (the saved definition is put back on
-  any difference), once per release sequence (marker: sit-patch-self on caj-sit-updater), keeps N and N-1 in its registry,
-  and ends; the next wake patches the other jobs with the new code (Invoke-SitSelfUpdate).
+  any difference), once per release sequence (marker: sit-patch-self on caj-sit-updater), keeps ONLY the image it now runs
+  in its registry (1.2.33, IMAGE-PRUNE "only the current"; rollback = roll forward), and ends; the next wake patches the other jobs with the new code (Invoke-SitSelfUpdate).
   Exit 0 = nothing to do / done / waiting; 4 = rolled back or stopped (a task says why); 1 = any other failure.
 
   -Library defines the functions only (the Pester suite; no call leaves the process).
@@ -60,6 +60,11 @@ $script:Holder = 'caj-sit-imagepatch'
 $script:Product = 'scheduleit'
 $script:ProofMinutes = 25   # watcher every 5 min, updater every 15 min (5 min timeout): both have run on the new image within 25 min
 $script:Required = @('caj-sit-watcher', 'caj-sit-updater')
+# the canonical OS-update layer and IMAGE-PRUNE's keep rule (1.2.33): ONE definition, shared with the Dockerfiles, the deploys
+# and the change label - in the image next to this script (/app/ScheduleIT.Common), in the repository under src/
+$ibFile = @((Join-Path $PSScriptRoot 'ScheduleIT.Common/ScheduleIT.ImageBuild.ps1'), (Join-Path $PSScriptRoot '../../src/ScheduleIT.Common/ScheduleIT.ImageBuild.ps1')) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $ibFile) { throw 'ScheduleIT.ImageBuild.ps1 (ScheduleIT.Common) is missing next to this script' }
+. $ibFile
 # The runtime of each image, the same lines as cloud/Dockerfile and web/Dockerfile (tests/ScheduleIT.ImagePatch.Tests.ps1
 # fails when they drift). 'os' = an OS-update layer (the sdk image has apt; the chiseled aspnet image has none).
 $script:Images = [ordered]@{
@@ -122,8 +127,10 @@ function New-SitPatchDockerfile([string]$Repo, [string]$PayloadImage, [string]$B
     $l.Add("FROM $PayloadImage AS payload")
     $l.Add("FROM mcr.microsoft.com/$($d.base):$($d.tag)@$BaseDigest")
     if ($d.os) {
+        # the SAME canonical OS-update layer as cloud/Dockerfile and cloud/Dockerfile.pkgrun (1.2.33, Invardia rule 2026-12-08):
+        # the upgrade, the guard in force and the pwsh start check - a customer rebuild proves the same as the vendor's build
         $l.Add('USER root')
-        $l.Add('RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends -o Dpkg::Options::=--force-confold && rm -rf /var/lib/apt/lists/*')
+        foreach ($x in ((Get-SitOsUpdateLayer) -split "`n")) { $l.Add($x) }
     }
     foreach ($x in $d.runtime) { $l.Add($x) }
     ($l -join "`n") + "`n"
@@ -274,11 +281,19 @@ function ConvertTo-SitReleasePruneTag([string]$TaskId, $Report) {
     if ($s.Length -gt 256) { $s = $p + "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted);more" }
     $s
 }
+function Get-SitPatchWakeKind {
+    <# Pure. The manifest kind a wake must carry: the install's OWN channel (SIT_CHANNEL, written by the image patch deploy) -
+       'community' at a Community install, else 'code' (a Pro install, the vendor's, or a job deployed before 1.2.32 without
+       SIT_CHANNEL), as Invoke-SitProPull takes only its own channel (1.2.32 review round 1, A2). #>
+    param([AllowEmptyString()][AllowNull()][string]$Channel = '')
+    if ("$Channel".Trim() -ieq 'community') { 'community' } else { 'code' }
+}
 function Test-SitPatchWake {
     <# One message of the customer's wake queue -> the verified image-only release, or a throw that says why it is refused.
        The body is base64 JSON { kind: 'image-patch-release', manifestB64, signature, keyId, downloadUrl, prune, at } (the
        updater's New-SitPatchWakeMessage). -Verify is Test-SitSignedManifest (ScheduleIT.Common: the PINNED key, product
-       scheduleit, kind code); the version must be four parts (<base>.N). Nothing here trusts a field the signature does not
+       scheduleit, the install's OWN channel kind - 'community' at a Community install, else 'code' (Get-SitPatchWakeKind,
+       1.2.32 review round 1 A2: the replay check shares one sequence across channels, so the other channel is refused); the version must be four parts (<base>.N). Nothing here trusts a field the signature does not
        cover: the download link is only https, and its bytes are checked against the signed SHA-256 later. #>
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Body, [Parameter(Mandatory)][scriptblock]$Verify, [string]$AllowedHost = 'invardia.com')
     $j = try { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Body.Trim())) | ConvertFrom-Json } catch { throw 'the message is not base64 JSON' }
@@ -376,9 +391,12 @@ function Get-SitPrunePlan {
        referrers: Defender's attestations and their signatures). -> before / kept / children / delete (digests) + the line
        said BEFORE any delete. A repository with nothing kept is emptied (owner 2026-11-16: an abandoned repository's old
        image is what Defender maps onto the live app). #>
-    param([Parameter(Mandatory)][string]$Repo, [AllowEmptyCollection()][object[]]$Manifests = @(), [AllowEmptyCollection()][string[]]$KeepTags = @(), [AllowEmptyCollection()][string[]]$Children = @())
+    param([Parameter(Mandatory)][string]$Repo, [AllowEmptyCollection()][object[]]$Manifests = @(), [AllowEmptyCollection()][string[]]$KeepTags = @(), [AllowEmptyCollection()][string[]]$Children = @(),
+          [datetime]$NowUtc = [datetime]::UtcNow)
     $all = @($Manifests | Where-Object { $_ -and "$($_.digest)" })
-    $kept = @($all | Where-Object { @(@($_.tags) | Where-Object { "$_" -in $KeepTags }).Count })
+    # 1.2.33 release review round 1 (m5 / IMAGE-PRUNE, a blocker for Invardia): a manifest created in the last 24 h is KEPT,
+    # running or not - a deploy's fresh build before its PUT is never deleted by this job (Test-SitImageFresh, ScheduleIT.Common)
+    $kept = @($all | Where-Object { @(@($_.tags) | Where-Object { "$_" -in $KeepTags }).Count -or (Test-SitImageFresh -Created $_.createdTime -NowUtc $NowUtc) })
     $keptD = @($kept | ForEach-Object { "$($_.digest)" })
     $child = @($all | Where-Object { "$($_.digest)" -notin $keptD -and "$($_.digest)" -in $Children })
     $childD = @($child | ForEach-Object { "$($_.digest)" })
@@ -452,8 +470,8 @@ function Get-SitPurgeRuns {
         }
     }
     $cmds = @()
-    if ($plain.Count) { $cmds += "acr purge $($plain -join ' ') --ago 0d --untagged" }
-    if ($tagsOnly.Count) { $cmds += "acr purge $($tagsOnly -join ' ') --ago 0d" }
+    if ($plain.Count) { $cmds += "acr purge $($plain -join ' ') --ago 1d --untagged" }   # --ago 1d: never a tag / manifest changed in the last 24 h (1.2.33 review round 1)
+    if ($tagsOnly.Count) { $cmds += "acr purge $($tagsOnly -join ' ') --ago 1d" }
     @{ Commands = $cmds; KeptUntagged = $kept }
 }
 function Step-SitPruneBeat {
@@ -607,13 +625,24 @@ function Compare-SitSelfJob {
     @($d)
 }
 function Get-SitSelfKeep {
-    # the images of THIS job the clean-up keeps (pure; 1.2.31 (f): N and N-1): what it runs now (its own GET), the image
-    # before the last self-update (the marker's prev tag) and - only when its own GET failed - the deployed SIT_SELF_IMAGE
-    param([AllowEmptyString()][string]$OwnImage = '', [AllowEmptyString()][string]$PrevTag = '', [AllowEmptyString()][string]$EnvSelf = '', [Parameter(Mandatory)][string]$AcrHost)
+    # the images of THIS job the clean-up keeps (pure). 1.2.33 (IMAGE-PRUNE, owner FINAL 2026-11-16 "we agreed NOT to keep 1
+    # previous, only the current"; rollback = roll forward): ONLY what it runs now (its own GET; only when that GET failed the
+    # deployed SIT_SELF_IMAGE) - never the image before the last self-update (1.2.31 kept N and N-1). A PENDING self-update
+    # image (built, its PUT not yet read back: -PendingTag) is kept apart by Get-SitSelfPending, never deleted under it.
+    param([AllowEmptyString()][string]$OwnImage = '', [AllowEmptyString()][string]$EnvSelf = '', [Parameter(Mandatory)][string]$AcrHost)
     $k = [System.Collections.Generic.List[string]]::new()
     if ($OwnImage) { $k.Add($OwnImage) } elseif ($EnvSelf) { $k.Add($EnvSelf) }
-    if ($PrevTag -match '^[0-9a-zA-Z._-]{1,128}$' -and $PrevTag -ne '-') { $k.Add("$AcrHost/$($script:SelfRepo):$PrevTag") }
     @($k | Select-Object -Unique)
+}
+function Get-SitSelfPending {
+    # a PENDING self-update image (pure): the marker says a self-update STARTED (its image built or being built, its PUT not
+    # read back) for another tag than the one this job runs -> that image, else none. Kept by the clean-up when it exists,
+    # never a reason to keep nothing (it may never have been built: the next self-update writes a new marker).
+    param($Marker, [AllowEmptyString()][string]$OwnImage = '', [Parameter(Mandatory)][string]$AcrHost)
+    if (-not $Marker -or "$($Marker.State)" -ne 'started' -or "$($Marker.Commit)" -notmatch '^[0-9a-f]{7,40}$') { return @() }
+    $img = "$AcrHost/$($script:SelfRepo):$($Marker.Commit)"
+    if ($img -eq $OwnImage) { return @() }
+    @($img)
 }
 
 function Start-SitHardStop {
@@ -664,6 +693,7 @@ $script:Mode = if ("$env:SIT_PATCH_MODE" -eq 'customer') { 'customer' } else { '
 # images the clean-up must keep although this job may not patch them: SIT_PATCH_KEEP (what the out-of-scope jobs run,
 # e.g. caj-sit-support at a customer; written by the deploy) and the patch job's own image (SIT_SELF_IMAGE)
 $script:KeepExtra = @(@("$env:SIT_PATCH_KEEP" -split ',') + @("$env:SIT_SELF_IMAGE") | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+$script:KeepPending = @()   # a pending self-update image (Update-SitSelfKeep; kept only when it is in the registry)
 $script:ReadGaps = [System.Collections.Generic.List[string]]::new()   # in-scope resources that could not be read: no image is deleted then
 $script:PruneSwitch = ''   # the message's SIT_Updater_ImagePrune (customer); empty = the job's env, default on
 $script:PruneReport = $null; $script:PatchVersion = ''
@@ -852,7 +882,8 @@ function Test-SitPkgIsolationImage([string]$ImageByDigest) {
         Say "isolation self-test of $ImageByDigest (ACR run $id): $(if ($ok) { 'OK' } else { "NOT OK ($st)" })"
         $ok
     } catch { Say "isolation self-test of $ImageByDigest could not run: $(($_.Exception.Message -split "`n")[0])"; $false }
-}function Get-OsPending([string]$Repo, [string]$Digest) {
+}
+function Get-OsPending([string]$Repo, [string]$Digest) {
     # SIMULATED apt upgrade inside the running image (by digest), as an ACR run as root: the number of pending packages
     # from Ubuntu's -security pocket. Changes nothing anywhere. -> count, or throws (never "0" on doubt)
     # no '$' anywhere: ACR Tasks treats $name as an alias. A failed apt-get update prints SITOSERR (never a false 0).
@@ -1006,7 +1037,7 @@ function Get-AcrManifestList([string]$Repo, [hashtable]$Beat) {
         $r = Invoke-WebRequest -Uri $u -Headers $h -TimeoutSec 30 -SkipHttpErrorCheck
         if ([int]$r.StatusCode -eq 404) { return @() }
         if ([int]$r.StatusCode -ne 200) { throw "$Repo manifests -> HTTP $([int]$r.StatusCode)" }
-        $all += @((ConvertFrom-SitContent $r.Content | ConvertFrom-Json).manifests | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ digest = "$($_.digest)"; tags = @($_.tags | Where-Object { $_ }); mediaType = "$($_.mediaType)" } })
+        $all += @((ConvertFrom-SitContent $r.Content | ConvertFrom-Json).manifests | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ digest = "$($_.digest)"; tags = @($_.tags | Where-Object { $_ }); mediaType = "$($_.mediaType)"; createdTime = "$($_.createdTime)" } })
         $u = if ("$($r.Headers['Link'])" -match '<([^>]+)>') { "https://$acrHost$($Matches[1])" } else { $null }
     }
     $all
@@ -1063,9 +1094,16 @@ function Invoke-SitRegistryClean {
             $rep = New-SitImagePruneReport -Done $false -Version $script:PatchVersion -Why 'a resource in scope could not be read'
             $script:PurgeResult = 'image prune skipped: a resource in scope could not be read'; return $rep
         }
+        # a PENDING self-update image (1.2.33, IMAGE-PRUNE: what runs + a pending image): kept when it is in the registry
+        $pending = Merge-SitKeepSet -Extra @($script:KeepPending) -AcrHost $acrHost
         foreach ($repo in $Repos) {
             $ms = @(Get-AcrManifestList $repo $beat)
             if (-not $ms.Count) { continue }
+            foreach ($pt in @($pending[$repo] | Where-Object { $_ })) {
+                if ("$pt" -notin @($ms | ForEach-Object { @($_.tags) })) { Say "image prune ($When): the pending image $repo`:$pt is not in the registry - nothing to keep for it"; continue }
+                if (-not $keep.Contains($repo)) { $keep[$repo] = [System.Collections.Generic.List[string]]::new() }
+                if ("$pt" -notin $keep[$repo]) { $keep[$repo].Add("$pt"); Say "image prune ($When): keeps the pending self-update image $repo`:$pt" }
+            }
             $kt = @($keep[$repo] | Where-Object { $_ })
             $keptD = @($ms | Where-Object { @(@($_.tags) | Where-Object { "$_" -in $kt }).Count } | ForEach-Object digest)
             $closure = Get-AcrKeptClosure $repo $keptD $beat
@@ -1238,6 +1276,9 @@ function Receive-SitCustomerWake {
     $q = "https://$($env:SIT_WAKE_ACCOUNT).queue.core.windows.net/$($env:SIT_WAKE_QUEUE)"
     $ok = [System.Collections.Generic.List[object]]::new(); $taken = 0; $refused = 0
     $h = @{ Authorization = "Bearer $(Get-SitAccessToken -Resource 'Storage' -Auth $mi)"; 'x-ms-version' = '2023-11-03' }
+    # the install's OWN channel only (1.2.32 review round 1, A2)
+    $wakeKind = Get-SitPatchWakeKind "$env:SIT_CHANNEL"
+    $verifyWake = { param($a, $b, $c) Test-SitSignedManifest -ManifestB64 $a -Signature $b -KeyId $c -Kind $wakeKind }.GetNewClosure()
     for ($i = 0; $i -lt 10; $i++) {
         $r = Invoke-WebRequest -Uri "$q/messages?numofmessages=32&visibilitytimeout=60" -Headers $h -SkipHttpErrorCheck -TimeoutSec 30
         if ([int]$r.StatusCode -ne 200) { throw "get messages -> HTTP $([int]$r.StatusCode)" }
@@ -1246,7 +1287,7 @@ function Receive-SitCustomerWake {
         $msgs = @(([xml]$xml).QueueMessagesList.QueueMessage | Where-Object { $_ })
         if (-not $msgs) { break }
         foreach ($m in $msgs) {
-            try { $ok.Add((Test-SitPatchWake -Body "$($m.MessageText)" -AllowedHost ([uri]$inv).Host -Verify { param($a, $b, $c) Test-SitSignedManifest -ManifestB64 $a -Signature $b -KeyId $c })) }
+            try { $ok.Add((Test-SitPatchWake -Body "$($m.MessageText)" -AllowedHost ([uri]$inv).Host -Verify $verifyWake)) }
             catch { $refused++; Say "REFUSED a wake message: $((("$($_.Exception.Message)") -split "`n")[0]) - only a release with Invardia's signature drives this job" }
             $d = Invoke-WebRequest -Method DELETE -Uri (Get-SitWakeDeleteUri $q "$($m.MessageId)" "$($m.PopReceipt)") -Headers $h -SkipHttpErrorCheck -TimeoutSec 30
             if ([int]$d.StatusCode -notin 204, 404) { throw "delete message -> HTTP $([int]$d.StatusCode)" }
@@ -1277,11 +1318,14 @@ function Get-SitSelfImageNow {
     catch { Say "self-update: this job cannot read its own definition ($((("$($_.Exception.Message)") -split "`n")[0])) - the installer grants the right (1.2.31)"; '' }
 }
 function Update-SitSelfKeep {
-    # the clean-up's extra keep list (customer): SIT_PATCH_KEEP + this job's own N and N-1 (Get-SitSelfKeep). Its own image
+    # the clean-up's extra keep list (customer): SIT_PATCH_KEEP + what this job runs now (Get-SitSelfKeep; 1.2.33: current
+    # only, no N-1) + a PENDING self-update image (Get-SitSelfPending, kept only when it is in the registry). Its own image
     # comes from its GET, never only from SIT_SELF_IMAGE: after a self-update that env still names the deployed image
     $marker = try { ConvertFrom-SitSelfTag (Get-Resource 'jobs' 'caj-sit-updater').tags } catch { $null }
-    $self = @(Get-SitSelfKeep -OwnImage (Get-SitSelfImageNow) -PrevTag "$(if ($marker) { $marker.Prev })" -EnvSelf "$env:SIT_SELF_IMAGE" -AcrHost $acrHost)
+    $own = Get-SitSelfImageNow
+    $self = @(Get-SitSelfKeep -OwnImage $own -EnvSelf "$env:SIT_SELF_IMAGE" -AcrHost $acrHost)
     $script:KeepExtra = @(@("$env:SIT_PATCH_KEEP" -split ',') + $self | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
+    $script:KeepPending = @(Get-SitSelfPending -Marker $marker -OwnImage $own -AcrHost $acrHost)
 }
 function Set-SitSelfRecord([hashtable]$Tags) {
     # the self-update's marker / record on caj-sit-updater's tags (the release record's place, read by the updater: the
@@ -1365,9 +1409,10 @@ function Invoke-SitSelfUpdate {
         Set-SitSelfRecord ((New-SitSelfTags -Sequence ([long]$Wake.Sequence) -State ok -Commit $plan.Tag -Prev $plan.PrevTag -Why "runs $($plan.Image); trigger, scale rule, identity and timeout read back unchanged") +
             (ConvertTo-SitImageRecordTags (New-SitImageRecord -Repo $script:SelfRepo -Tag $plan.Tag -Base $selfBase -Components @($script:SelfJob) -By 'imagepatch-self')))
         Say "self-update OK: $($script:SelfJob) runs $($plan.Image) (was $own); trigger, scale rule, identity and timeout read back unchanged"
-        # the registry keeps N and N-1 of this job's images (the clean-up's one keep set: Update-SitSelfKeep)
+        # the registry keeps ONLY the image this job now runs (1.2.33, IMAGE-PRUNE "only the current"; rollback = roll
+        # forward): the one keep set (Update-SitSelfKeep), the new image intended - never the image it ran before
         Update-SitSelfKeep
-        $null = Invoke-SitRegistryClean -When 'after the self-update' -Repos @($script:SelfRepo) -Intended ([ordered]@{ $script:SelfRepo = @(@($plan.Tag, $plan.PrevTag) | Where-Object { $_ }) })
+        $null = Invoke-SitRegistryClean -When 'after the self-update' -Repos @($script:SelfRepo) -Intended ([ordered]@{ $script:SelfRepo = @($plan.Tag) })
         Say "self-update: $($script:PurgeResult)"
         'updated'
     } catch {
@@ -1398,7 +1443,8 @@ function Invoke-SitCustomerPatch {
     $script:tid = $w.TaskId; $tid = $w.TaskId; $script:PruneSwitch = $w.Prune; $script:PatchVersion = $w.Version; $script:PatchSequence = $w.Sequence
     if ($rv.Done) { Say "$($w.Version): $($rv.Why) - its release record is written again"; Set-SitReleaseRecord $tid $lt.State "$($lt.Why)" -KeepPrune; return 0 }
     if (-not $rv.Go) { Say "REFUSED: $($rv.Why)"; return 0 }
-    # this job's own images in the clean-up's keep set: N and N-1 from its own GET (1.2.31 (f))
+    # this job's own image in the clean-up's keep set: what it runs now, from its own GET (1.2.33: current only) + a pending
+    # self-update image
     Update-SitSelfKeep
     Set-SitReleaseRecord $tid 'running' "applying $($w.Version) ($($rv.Why))"   # the updater spends no wake while this runs
     $work = Join-Path ([IO.Path]::GetTempPath()) "sitpatch-$tid-$([guid]::NewGuid().ToString('N').Substring(0, 8))"; New-Item -ItemType Directory -Force $work | Out-Null   # this run's own (1.2.29)

@@ -536,9 +536,10 @@ try {
         Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'docscheck'; Day = $now.ToString('yyyyMMdd'); Gaps = $gaps.Count; AtUtc = [datetime]::UtcNow } -Auth $auth
         Write-SitLog "docs check: $($gaps.Count) gap(s)" $(if ($gaps) { 'WARN' } else { 'OK' })
         if ($gaps -and $mailOn) {
-            $body = "The released ScheduleIT docs do not match the released code ($($gaps.Count) gap(s)):`n`n" + (($gaps | ForEach-Object { " - $_" }) -join "`n") + "`n`nFix the docs (or the code) and release; the test gate (tests/ScheduleIT.Docs.Tests.ps1) runs the same check."
-            $fm = Format-Mail 'DOCS' "$($gaps.Count) gap(s) between the docs and the code" $body
-            Send-SitMail -From $env:SIT_ALERT_FROM -To $to -Subject $fm.Subject -Body $fm.Body -Auth $auth
+            # 1.2.33: the Health link, like every other alert mail (New-SitDocsMail -> New-SitAlertMail's Link / LinkText)
+            $dm = New-SitDocsMail -Gaps @($gaps | ForEach-Object { "$_" }) -PortalUrl "$env:SIT_PORTAL_URL"
+            $fm = Format-Mail 'DOCS' $dm.What $dm.Body $dm.Type
+            Send-SitMail -From $env:SIT_ALERT_FROM -To $to -Subject $fm.Subject -Body $fm.Body -BodyType $fm.BodyType -Auth $auth
         }
     }
 } catch { Write-SitLog "docs check: $($_.Exception.Message)" WARN }
@@ -554,9 +555,12 @@ try {
         $portalOk = [bool]($pr -and ([int]$pr.StatusCode -in 200, 401 -or ([int]$pr.StatusCode -eq 302 -and "$($pr.Headers.Location)" -match '^https://login\.microsoftonline\.com/')))
     }
     $mf = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailfail'" -Auth $auth)
+    # 1.2.33: the updater's daily rights check (releases/live-rights-state.json; the watcher holds no ARM or Graph read):
+    # live-rights-<role>, keyvault-purge-protection, keyvault-secrets-only, sql-admin-group; live-rights unknown until the first read
+    $liveRights = $null; try { $lb = Get-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Auth $auth; if ($lb) { $liveRights = $lb.Content | ConvertFrom-Json } } catch { Write-SitLog "live rights record not read: $(("$_" -split "`n")[0])" WARN }
     # 1.2.31 (f): the image patch job's self-update (the updater's copy of its record); none yet = no step
     $ipSelf = $null; try { $sb = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-self.json' -Auth $auth; if ($sb) { $ipSelf = $sb.Content | ConvertFrom-Json } } catch { }
-    $setupSteps = @(Get-SitSetupSteps -List $list -Runs $runs -Agents $agents -Alerts @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey ge '$($days[0])' and PartitionKey lt 'u'" -Auth $auth) -PortalOk $portalOk -AlertFrom $env:SIT_ALERT_FROM -LastMailFailedUtc $(if ($mf) { $mf[0].LastFailedUtc }) -NowUtc $nowUtc -ImagePatchSelf $ipSelf)
+    $setupSteps = @(Get-SitSetupSteps -List $list -Runs $runs -Agents $agents -Alerts @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey ge '$($days[0])' and PartitionKey lt 'u'" -Auth $auth) -PortalOk $portalOk -AlertFrom $env:SIT_ALERT_FROM -LastMailFailedUtc $(if ($mf) { $mf[0].LastFailedUtc }) -NowUtc $nowUtc -ImagePatchSelf $ipSelf -LiveRights $liveRights -WithLiveRights)
     Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setup'; Steps = ($setupSteps | ConvertTo-Json -Depth 4 -Compress -AsArray); AtUtc = [datetime]::UtcNow } -Auth $auth
 } catch { Write-SitLog "setup checks: $($_.Exception.Message)" WARN }
 # ---- MAIL-2 point 8 (1.2.19): while a REQUIRED Get Started step is open, ONE mail a day to the alert recipients (the
@@ -699,6 +703,15 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
                 if ($dbh.Contains('usedMb')) { $cnt.sqlUsedMb = $dbh.usedMb }; if ($dbh.Contains('maxSizeMb')) { $cnt.sqlMaxMb = $dbh.maxSizeMb }
                 if ($cnt.Count) { $hb.Counts = $cnt }
             }
+            # SignIn (framework HEARTBEAT-FIELDS / SEC-12, 1.2.33): the web app's sign-in layer as the UPDATER read it from the
+            # running ca-sit-web (releases/signin-state.json; the watcher holds no ARM read, no new right) - left out when
+            # there is no record, no web app, or the record is older than 48 h (ConvertTo-SitHeartbeatSignIn)
+            try {
+                $sb = Get-SitBlob -Account $acct -Container releases -Name 'signin-state.json' -Auth $auth
+                $sRec = if ($sb -and $sb.Content) { $sb.Content | ConvertFrom-Json } else { $null }
+                $sgn = ConvertTo-SitHeartbeatSignIn -Record $sRec -NowUtc $nowUtc
+                if ($sgn) { $hb.SignIn = $sgn } elseif (-not ($sRec -and $sRec.PSObject.Properties['layer'] -and $null -eq $sRec.layer)) { Write-SitLog 'uplink: no sign-in record of the last 48 h from the updater (releases/signin-state.json) - SignIn left out' WARN }
+            } catch { Write-SitLog "uplink: the sign-in record could not be read ($(("$_" -split "`n")[0])) - SignIn left out" WARN }
             # framework 12.6b: an identified heartbeat names the installed licence (a lower-case GUID; left out without one)
             $lid = Get-SitHeartbeatLicenceId $edSummary; if ($lid) { $hb.LicenceId = $lid }
             $code = Send-Uplink $hb
@@ -724,25 +737,32 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
                 else { Write-SitLog "uplink: heartbeat $hour sent" OK }
             }
         }
-        # Kind 'setup' (§8.7): once a day and on every change of state - ONLY when switched on (SIT_SETUP_REPORT=on, set by
-        # the deploy after Invardia imported support/setup-catalog.json: an unknown id would refuse the whole report)
-        if ($env:SIT_SETUP_REPORT -eq 'on' -and $setupSteps) {
-            $lat = $null; try { $lat = ((Get-SitBlob -Account $acct -Container releases -Name 'latest.json' -Auth $auth).Content | ConvertFrom-Json).version } catch { }
-            # identity-permissions from use: the log of each job's latest FAILED run, checked for a refused right (<= 10 reads)
-            $denied = @{}
-            foreach ($pr in @(Get-SitRightsProbeRuns -List $list -Runs $runs -NowUtc $nowUtc | Select-Object -First 10)) {
-                if (-not $pr.LogBlob) { continue }
-                try { $d = Get-SitAuthDenial ((Get-SitBlob -Account $acct -Container logs -Name $pr.LogBlob -Auth $auth).Content); if ($d) { $denied[[string]$pr.RowKey] = $d; Write-SitLog "rights: $($pr.JobId) run $($pr.RowKey) was refused a right: $d" WARN } } catch { }
+        # Kind 'setup' (§8.7): once a day and on every change of state. 1.2.32 (UPLINK-SETUP, §8.7 "Customer consent"): default
+        # ON for every identified install, like the heartbeat - sent unless SIT_SETUP_REPORT is 'off' (deploy -NoSetupReport);
+        # an empty / missing value (an install deployed before 1.2.32) is ON. Never where the heartbeat does not go: the same
+        # identified gate (install key + SIT_INSTALL_ID) as this block (Test-SitSetupReportOn)
+        # review round 1 (1.2.32, A3): its own try / catch - an error here is a WARN and never skips the run records below
+        try {
+            if ((Test-SitSetupReportOn -Setting "$env:SIT_SETUP_REPORT" -UplinkKey $uplinkKey -InstallId "$env:SIT_INSTALL_ID") -and $setupSteps) {
+                $lat = $null; try { $lat = ((Get-SitBlob -Account $acct -Container releases -Name 'latest.json' -Auth $auth).Content | ConvertFrom-Json).version } catch { }
+                # identity-permissions from use: the log of each job's latest FAILED run, checked for a refused right (<= 10 reads)
+                $denied = @{}
+                foreach ($pr in @(Get-SitRightsProbeRuns -List $list -Runs $runs -NowUtc $nowUtc | Select-Object -First 10)) {
+                    if (-not $pr.LogBlob) { continue }
+                    try { $d = Get-SitAuthDenial ((Get-SitBlob -Account $acct -Container logs -Name $pr.LogBlob -Auth $auth).Content); if ($d) { $denied[[string]$pr.RowKey] = $d; Write-SitLog "rights: $($pr.JobId) run $($pr.RowKey) was refused a right: $d" WARN } } catch { }
+                }
+                $rep = New-SitSetupReport -Install $inst -Steps $setupSteps -Runs $runs -Agents $agents -List $list -AlertTo $to -MailRestriction $($m2 = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailscope'" -Auth $auth); if ($m2 -and $m2[0].State -in 'verified', 'failed') { $m2[0].State } else { 'not-verified' }) -LatestAgent $lat -SqlStore (Test-SitSqlStore) -AuthDenied $denied -NowUtc $nowUtc -OnDemandHosts $onDemandHosts `
+                    -LiveRights $liveRights -SendFindings:(Test-SitSetupFindingsOn -Setting "$env:SIT_SETUP_FINDINGS")
+                $sig = (@($rep.getStarted | ForEach-Object { "$($_.step)=$($_.state)" }) + @($rep.controls | ForEach-Object { "$($_.id)=$($_.state)/$($_.value)" }) + @($rep.findings | ForEach-Object { "f:$($_.id)=$($_.severity)/$($_.count)" }) + @(if ($rep.Contains('permissions')) { "p:$($rep.permissions.expected)/$($rep.permissions.missing)/$($rep.permissions.extra)/$(@($rep.missingIds) -join ',')" })) -join ';'
+                $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sig))).Substring(0, 16)
+                # review round 1 (1.2.32, B3): a refused report is recorded (hash + UTC day) and resent only when either changes
+                if (Test-SitSetupReportDue -Hash $hash -Day $nowUtc.ToString('yyyyMMdd') -Sent $state['setupsent'] -Refused $state['setuprefused']) {
+                    $code = Send-Uplink $rep
+                    if ($code -ge 200 -and $code -lt 300) { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setupsent'; Hash = $hash; Day = $nowUtc.ToString('yyyyMMdd'); SentUtc = [datetime]::UtcNow } -Auth $auth; Write-SitLog "uplink: setup report sent ($hash)" OK }
+                    else { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setuprefused'; Hash = $hash; Day = $nowUtc.ToString('yyyyMMdd'); Code = [int]$code; RefusedUtc = [datetime]::UtcNow } -Auth $auth; Write-SitLog "uplink: setup report ($hash) answered HTTP $code - sent again when it changes or tomorrow" WARN }
+                }
             }
-            $rep = New-SitSetupReport -Install $inst -Steps $setupSteps -Runs $runs -Agents $agents -List $list -AlertTo $to -MailRestriction $($m2 = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailscope'" -Auth $auth); if ($m2 -and $m2[0].State -in 'verified', 'failed') { $m2[0].State } else { 'not-verified' }) -LatestAgent $lat -SqlStore (Test-SitSqlStore) -AuthDenied $denied -NowUtc $nowUtc -OnDemandHosts $onDemandHosts
-            $sig = (@($rep.getStarted | ForEach-Object { "$($_.step)=$($_.state)" }) + @($rep.controls | ForEach-Object { "$($_.id)=$($_.state)/$($_.value)" })) -join ';'
-            $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sig))).Substring(0, 16)
-            $last = $state['setupsent']
-            if (-not $last -or $last.Hash -ne $hash -or $last.Day -ne $nowUtc.ToString('yyyyMMdd')) {
-                $code = Send-Uplink $rep
-                if ($code -ge 200 -and $code -lt 300) { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setupsent'; Hash = $hash; Day = $nowUtc.ToString('yyyyMMdd'); SentUtc = [datetime]::UtcNow } -Auth $auth; Write-SitLog "uplink: setup report sent ($hash)" OK }
-            }
-        }
+        } catch { Write-SitLog "uplink: setup report skipped this cycle - $(("$($_.Exception.Message)" -split "`n")[0])" WARN }
         # run records: first activation starts from NOW (no history flood)
         if (-not $state.ContainsKey('wm')) { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'wm'; EndUtc = $nowUtc; RunKey = '' } -Auth $auth; $state['wm'] = @{ EndUtc = $nowUtc; RunKey = '' } }
         $wmEnd = ConvertTo-SitUtc $state['wm'].EndUtc; $wmKey = [string]$state['wm'].RunKey

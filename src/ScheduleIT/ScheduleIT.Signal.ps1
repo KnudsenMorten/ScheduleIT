@@ -40,15 +40,14 @@ function Get-SitLiveRuns {
 }
 
 function Get-SitSignedInstalled {
-    # the version the install RUNS: cloud-latest.json's version, only when its signed manifest verifies (else '')
+    # the version the install RUNS: cloud-latest.json's version, only when its signed manifest verifies (else '') - a
+    # release of EITHER channel (Test-SitReleasePointer: 'code' or 'community'; l32d: a Community install reported none)
     param([Parameter(Mandatory)][string]$Account, [hashtable]$Auth = @{ Kind = 'Auto' }, [hashtable]$Keys)
     $kp = @{}; if ($Keys) { $kp.Keys = $Keys }
     try {
         $p = (Get-SitBlob -Account $Account -Container releases -Name 'cloud-latest.json' -Auth $Auth).Content | ConvertFrom-Json
         if (-not $p.PSObject.Properties['signed']) { return '' }
-        $m = Test-SitSignedManifest -ManifestB64 "$($p.signed.manifestB64)" -Signature "$($p.signed.signature)" -KeyId "$($p.signed.keyId)" @kp
-        if ("$($m.version)" -ne "$($p.version)") { return '' }
-        "$($m.version)"
+        "$((Test-SitReleasePointer -Pointer $p -Name 'cloud-latest.json' @kp).version)"
     } catch { '' }
 }
 

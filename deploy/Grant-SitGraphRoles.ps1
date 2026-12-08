@@ -60,6 +60,12 @@ foreach ($name in $want.Keys) {
         if ($Revoke -and $PSCmdlet.ShouldProcess($name, "revoke Graph $rv")) { Invoke-SitGraph -Path "servicePrincipals/$pid_/appRoleAssignments/$($h.id)" -Method DELETE -Auth $auth | Out-Null; Write-SitLog "$name revoked $rv (not in the list)" WARN }
         else { Write-SitLog "$name holds $rv which is NOT in the list (run with -Revoke)" WARN }
     }
-    $after = @((Invoke-SitGraph -Path "servicePrincipals/$pid_/appRoleAssignments" -Auth $auth).value | Where-Object resourceId -eq $graph.id | ForEach-Object { $a = $_; ($graph.appRoles | Where-Object id -eq $a.appRoleId).value })
-    Write-SitLog "$name Graph roles now: $(if ($after) { $after -join ', ' } else { '(none)' })"
+    # the read-back (1.2.33): every role of the list must be there (a -WhatIf run grants nothing and checks nothing). Graph
+    # replicates a new assignment with a delay (release review round 1, B): read again every 10 s for up to 2 min
+    $readRoles = { @((Invoke-SitGraph -Path "servicePrincipals/$pid_/appRoleAssignments" -Auth $auth).value | Where-Object resourceId -eq $graph.id | ForEach-Object { $a = $_; ($graph.appRoles | Where-Object id -eq $a.appRoleId).value }) }
+    $rbk = if ($WhatIfPreference) { [pscustomobject]@{ Held = @(& $readRoles); Missing = @(); Reads = 1; Seconds = 0 } } else { Wait-SitGraphRolesReadBack -Want $want[$name] -Read $readRoles -IntervalSec 10 -MaxSec 120 }
+    $after = @($rbk.Held)
+    Write-SitLog "$name Graph roles now: $(if ($after) { $after -join ', ' } else { '(none)' })$(if ($rbk.Seconds) { " (read back after $($rbk.Seconds) s: Microsoft Graph replication)" })"
+    $notThere = @(Get-SitGraphRolesNotHeld -Want $want[$name] -Held $after)
+    if ($notThere.Count -and -not $WhatIfPreference) { throw "$name`: Graph role(s) $($notThere -join ', ') not read back after the grant - read $($rbk.Reads) times over $($rbk.Seconds) s (every 10 s, up to 2 min, for Microsoft Graph replication); run the installer again" }
 }

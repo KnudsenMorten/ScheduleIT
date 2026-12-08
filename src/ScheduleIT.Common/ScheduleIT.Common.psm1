@@ -1250,6 +1250,9 @@ $script:SitMinSignedVersion = [version]'1.2.3'
 . (Join-Path $PSScriptRoot 'ScheduleIT.Ship.ps1')
 # the base images of the parts (the deploy's Security card, the heartbeat's Update.runningImages) - shipped, never tools/ (1.2.31 (g))
 . (Join-Path $PSScriptRoot 'ScheduleIT.BaseImages.ps1')
+# the canonical OS-update layer and IMAGE-PRUNE's keep rule (1.2.33): one definition for the Dockerfiles, the image patch job,
+# the deploys and the change label
+. (Join-Path $PSScriptRoot 'ScheduleIT.ImageBuild.ps1')
 function ConvertFrom-SitBase64Url([string]$Text) {
     $t = $Text.Replace('-', '+').Replace('_', '/')
     switch ($t.Length % 4) { 2 { $t += '==' } 3 { $t += '=' } 1 { throw 'not base64url' } }
@@ -1296,7 +1299,8 @@ function Test-SitImagePatchFrom {
     if ($Target -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $From -notmatch '^\d+\.\d+\.\d+$') { return $false }
     if ($r -notmatch ('^' + [regex]::Escape($From) + '(\.\d+)?$')) { return $false }
     ([version]$r) -lt ([version]$Target)
-}function Assert-SitArchive {
+}
+function Assert-SitArchive {
     # the archive's bytes are the ones the signed manifest names (SHA-256, and the size when it gives one)
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Manifest)
     $h = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
@@ -1363,6 +1367,43 @@ function Get-SitSignedPart {
     if (-not (Test-Path -LiteralPath $inner -PathType Leaf)) { throw "$archive has no $Part-$($m.version).zip" }
     [pscustomobject]@{ Version = "$($m.version)"; Sequence = [long]$m.sequence; Ring = "$(if ($m.PSObject.Properties['ring']) { $m.ring })"; Zip = $inner; Sha256 = (Get-FileHash -LiteralPath $inner -Algorithm SHA256).Hash }
 }
+function Get-SitSqlModuleHash {
+    <# Pure. The SHA-256 (upper-case hex, over UTF-8) of a SQL module's text after the ONLY normalisation a stored definition
+       may differ by: line breaks as LF, the outer white space trimmed, and a leading CREATE OR ALTER PROCEDURE written as
+       CREATE PROCEDURE (SQL Server stores CREATE OR ALTER with the OR ALTER blanked out, found in the runner 2026-12-08). Everything else - every character of the body - counts. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $n = ("$Text" -replace "`r`n", "`n").Trim() -replace '^(?i)CREATE\s+(?:OR\s+ALTER\s+)?PROCEDURE\b', 'CREATE PROCEDURE'
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($n)))
+}
+function Get-SitDatabaseStatsDefinition {
+    <# Pure. 1.2.33 release review round 1 (M1): the exact text of sitstats.usp_DatabaseStats as deploy/sql/005-database-stats.sql
+       creates it (the EXEC string, its doubled quotes undone) and its hash (Get-SitSqlModuleHash) -> { Text; Sha256 }.
+       Deploy-SitSql.ps1 reads OBJECT_DEFINITION back and compares Get-SitSqlModuleHash of it. Throws when the file has no
+       such EXEC string. #>
+    param([Parameter(Mandatory)][string]$SqlText)
+    $m = [regex]::Match($SqlText, "(?s)EXEC \(N'(CREATE OR ALTER PROCEDURE sitstats\.usp_DatabaseStats.*?\nEND)'\);")
+    if (-not $m.Success) { throw '005-database-stats.sql has no EXEC (N''CREATE OR ALTER PROCEDURE sitstats.usp_DatabaseStats ... END'') block' }
+    $text = $m.Groups[1].Value.Replace("''", "'")
+    [pscustomobject]@{ Text = $text; Sha256 = (Get-SitSqlModuleHash $text) }
+}
+function Test-SitReleasePointer {
+    <#
+    .SYNOPSIS
+    A release pointer in the install's storage (releases/cloud-latest.json, latest-canary.json) -> its verified signed manifest (pure).
+    A pointer is a release of EITHER channel - 'code' (Pro) or 'community' (Community; EDITIONS-1), the same pinned key -
+    because a Community install's pointers carry the Community channel's manifest (l32d: the gp185 Community install of
+    1.2.31 stopped at the cloud jobs, "the manifest is for scheduleit/community, not scheduleit/code"). Throws when the
+    pointer is not signed, its signature does not verify, it is another product or kind, or it names another version than
+    its signed manifest.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowNull()]$Pointer, [hashtable]$Keys = $script:SitUpdateKeys, [string]$Name = 'cloud-latest.json')
+    if ($null -eq $Pointer -or -not $Pointer.PSObject.Properties['signed'] -or -not $Pointer.signed) { throw "$Name is not Invardia-signed" }
+    $s = $Pointer.signed
+    $m = Test-SitSignedManifest -ManifestB64 "$($s.manifestB64)" -Signature "$($s.signature)" -KeyId "$($s.keyId)" -Keys $Keys -Kind 'code', 'community'
+    if ("$($m.version)" -ne "$($Pointer.version)") { throw "$Name names $($Pointer.version), its signed manifest $($m.version)" }
+    $m
+}
 
 function New-SitTempPath {
     <# A temp path of THIS run only (1.2.29, support host 2026-12-05: two installs of one release removed each other's
@@ -1379,8 +1420,12 @@ function New-SitTempPath {
 
 Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Invoke-SitSql, Test-SitSqlStore, ConvertTo-SitSqlWhere, Get-SitFinding, Get-SitFindingsHash, Get-SitRunCodeVersion, Write-SitLog, New-SitAuth, Get-SitAccessToken, Invoke-SitRest, Test-SitAcaWriteApi, Get-SitScaleRuleIdentity, Test-SitScaleRuleIdentity, Invoke-SitGraph, Get-SitKeyVaultSecret, Send-SitMail,
     Invoke-SitStorage, Set-SitTableEntity, Get-SitTableEntity, Remove-SitTableEntity, Request-SitCommandClaim, Get-SitBlob, Set-SitBlob, Add-SitAppendBlob, New-SitEmptyJobList, Read-SitJobListBlob, Test-SitJobListMissing,
-    Save-SitBlobFile, Send-SitBlobFile, Test-SitSignedManifest, Test-SitImagePatchFrom, Assert-SitArchive, Get-SitSignedPart,
+    Save-SitBlobFile, Send-SitBlobFile, Test-SitSignedManifest, Test-SitImagePatchFrom, Assert-SitArchive, Get-SitSignedPart, Test-SitReleasePointer, Get-SitDatabaseStatsDefinition, Get-SitSqlModuleHash,
     Get-SitPublicTreeRoot, Get-SitPublicTreeRefusal, ConvertFrom-SitPublicTree,
     ConvertFrom-SitDockerfileFrom, New-SitMcrFetch, Get-SitImageDetail, Get-SitBaseImages, ConvertTo-SitBaseImagesSetting, Get-SitBaseImageParts, Get-SitBaseImageVersions, Get-SitBaseImagePins, Get-SitComponentPart, New-SitRunningImages,
     ConvertTo-SitRecordTime, Get-SitDockerfileBase, New-SitImageRecord, ConvertTo-SitImageRecordTags, ConvertFrom-SitImageRecordTags, Merge-SitImageRecords, Update-SitImageRecordBlob,
+    Get-SitOsUpdateLayer, Get-SitOsUpdateLayerPattern, Remove-SitOsUpdateLayer, Get-SitImageKeepPlan, Get-SitImagePruneCommand, Test-SitImageFresh,
     Test-SitDryRun, Get-SitDryRunChanges, Write-SitAudit, New-SitAuditEntity, Get-SitAuditActions, Hide-SitAuditSecret, Invoke-SitAuditRetention
+# 1.2.33 (l33e): the proof by layers (ScheduleIT.BaseImages.ps1) - its own statement, so the list above stays as it is
+Export-ModuleMember -Function Test-SitLayerPrefix, Select-SitPlatformManifest, Read-SitImageLayers, Get-SitLayerProofCandidates, Find-SitLayerBase, Select-SitLayerProofDue,
+    Test-SitOwnRegistry, Split-SitImageRef, Invoke-SitLayerProof, Invoke-SitAcrRead
