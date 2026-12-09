@@ -55,49 +55,9 @@ function Select-SitInstallJobs {
     @($Jobs)
 }
 
-function Get-SitRunLimitConfig {
-    # replicaTimeout / replicaRetryLimit / triggerType of a job as read (ARM shape); $null values when absent
-    param($Job)
-    $c = if ($Job -and $Job.properties) { $Job.properties.configuration } else { $null }
-    [pscustomobject]@{
-        Timeout = $(if ($c -and $null -ne $c.replicaTimeout -and "$($c.replicaTimeout)" -match '^\d+$') { [int]$c.replicaTimeout } else { $null })
-        Retry = $(if ($c -and $null -ne $c.replicaRetryLimit -and "$($c.replicaRetryLimit)" -match '^\d+$') { [int]$c.replicaRetryLimit } else { $null })
-        Trigger = $(if ($c) { "$($c.triggerType)" } else { '' })
-    }
-}
-
-function New-SitRunLimitPatch {
-    <# Pure. The ONE PATCH body that brings a job as read (-Job, ARM shape) to the run limit, or $null when it already has
-       it: configuration.replicaTimeout 604800 (only RAISED - a lower value, or none) and replicaRetryLimit 0, with the
-       job's own triggerType (a configuration PATCH keeps everything else). Returns { Body; Changes; Before; After }. #>
-    param([Parameter(Mandatory)]$Job)
-    $have = Get-SitRunLimitConfig $Job
-    $cfg = [ordered]@{}; $changes = [System.Collections.Generic.List[string]]::new()
-    if ($null -eq $have.Timeout -or $have.Timeout -lt $script:SitJobRunLimitSec) { $cfg.replicaTimeout = $script:SitJobRunLimitSec; $changes.Add("replicaTimeout $(if ($null -eq $have.Timeout) { 'none' } else { $have.Timeout }) -> $($script:SitJobRunLimitSec)") }
-    if ($have.Retry -ne 0) { $cfg.replicaRetryLimit = 0; $changes.Add("replicaRetryLimit $(if ($null -eq $have.Retry) { 'none' } else { $have.Retry }) -> 0") }
-    if (-not $cfg.Count) { return $null }
-    if ($have.Trigger) { $cfg.triggerType = $have.Trigger }
-    [pscustomobject]@{ Body = @{ properties = @{ configuration = $cfg } }; Changes = $changes.ToArray()
-        Before = [ordered]@{ replicaTimeout = $have.Timeout; replicaRetryLimit = $have.Retry }
-        After = [ordered]@{ replicaTimeout = $(if ($cfg.Contains('replicaTimeout')) { $script:SitJobRunLimitSec } else { $have.Timeout }); replicaRetryLimit = 0 } }
-}
-
-function Test-SitRunLimitApplied {
-    <# Pure. The read-back: what of the run limit the job as read (-Job) does NOT show. Empty = applied. With -Before (the
-       job as read before the PATCH): every scale rule that had an identity must still read back with it (framework
-       ACA-WRITE-API-1 pt 3 - caj-sit-events' queue rule). #>
-    param($Job, $Before)
-    if (-not $Job -or -not $Job.properties) { return @('the job could not be read back') }
-    $have = Get-SitRunLimitConfig $Job
-    $d = [System.Collections.Generic.List[string]]::new()
-    if ($null -eq $have.Timeout -or $have.Timeout -lt $script:SitJobRunLimitSec) { $d.Add("replicaTimeout $($have.Timeout), not $($script:SitJobRunLimitSec)") }
-    if ($have.Retry -ne 0) { $d.Add("replicaRetryLimit $($have.Retry), not 0") }
-    if ($Before) {
-        $exp = @{}; foreach ($r in @(Get-SitScaleRuleIdentity $Before | Where-Object { $_.Identity })) { $exp[$r.Rule] = $r.Identity }
-        if ($exp.Count) { foreach ($x in @(Test-SitScaleRuleIdentity -Resource $Job -Expected $exp)) { $d.Add($x) } }
-    }
-    $d.ToArray()
-}
+# Get-SitRunLimitConfig / New-SitRunLimitPatch / Test-SitRunLimitApplied live in ScheduleIT.Common (1.2.37, JOB-RUN-LIMIT): the
+# image patch job (deploy/image-patch/Invoke-SitImagePatch.ps1 Set-Image, whose image carries ScheduleIT.Common only) raises a
+# job's run limit with the SAME patch body and read-back as the updater here.
 
 function Invoke-SitJobRunLimit {
     <# Every updater run (JOB-RUN-LIMIT): for each job of -Jobs (Get-SitRunLimitJobs; any job outside the updater's four own

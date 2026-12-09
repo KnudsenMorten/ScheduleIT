@@ -22,8 +22,9 @@
   a customer name = its profile internal\installs\<name>.json (tenant, subscription, resource group, edition, ring) and its
   OWN facts file. Tags, edition and ring come from the profile; a customer gets no vendor-only role.
 
-  Auth: internal = the vendor's management SPN (certificate; deploy\internal\SitInternalInstall.ps1) -- the
-  machine rule: SPN + certificate, explicit subscription, never interactive, never a secret. A customer = the Invardia
+  Auth: internal = since 1.2.36 the Invardia Support app of the internal install's Support environment
+  (INTERNAL-VIA-SUPPORT, owner decision c5ee0575; deploy\internal\SitInternalInstall.ps1) - never the Tier-0 management
+  identity, never a fallback to it; explicit subscription, never interactive. A customer = the Invardia
   Support app of its tenant (Connect-InvardiaSupport -Environment <handle>), every change in the customer's audit log.
 #>
 [CmdletBinding()]
@@ -41,9 +42,12 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'SitInstall.ps1')
 $inst = Get-SitInstallProfile -Install $Install -Override $PSBoundParameters
+# the internal install: only inside a Support-app run opened for the deploy (it always closes the grants opened below) -
+# refused before any sign-in or write (1.2.36 review round 1 M1); a customer install is unchanged
+Assert-SitInternalDeployRun -Profile $inst -Script 'deploy\Deploy-ScheduleITBase.ps1'
 $TenantId = $inst.TenantId; $SubscriptionId = $inst.SubscriptionId; $ResourceGroup = $inst.ResourceGroup; $Location = $inst.Location
 Import-Module (Join-Path $PSScriptRoot '..\src\ScheduleIT.Common\ScheduleIT.Common.psm1') -Force
-$ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId:($inst.Kind -ne 'internal')
+$ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId   # INTERNAL-VIA-SUPPORT: the internal install's deploy identity is its Support app too
 $auth = $ia.Auth
 
 # Identities and their Azure rights come ONLY from deploy/sit-identity-rights.json (framework RIGHTS-1), as this install uses it
@@ -120,15 +124,16 @@ function Get-RoleDefId([string]$RoleName) {
     }
     $roleDef[$RoleName]
 }
-# the deploy identity's OWN grants at a customer install are opened for the run and closed at its end (SECAUDIT-1a). At a
-# customer the deploy identity never holds a standing grant (install review HIGH, 2026-12-04), so EVERY one is recorded -
+# the deploy identity's OWN grants are opened for the run and closed at its end (SECAUDIT-1a) - at EVERY install, the internal
+# one too (INTERNAL-VIA-SUPPORT, Invardia ruling 2026-12-08: the Support app holds at internal exactly what it holds at a
+# customer). The deploy identity never holds a standing grant (install review HIGH, 2026-12-04), so EVERY one is recorded -
 # also one that already existed - and recorded BEFORE it is made, in the install's grant record (<name>.open-grants.json),
 # so a run that stops anywhere leaves nothing the close does not see (deploy\Close-SitInstallGrants.ps1).
 function Grant([string]$Scope, [string]$PrincipalId, [string]$Role, [string]$Condition, [switch]$Standing) {
     # deterministic assignment name => idempotent (Get-SitRoleAssignmentName, deploy\SitInstall.ps1: the same in Deploy-SitWeb)
     $name = Get-SitRoleAssignmentName -Scope $Scope -PrincipalId $PrincipalId -Role $Role
     # -Standing: a right the customer's consent keeps (the Support app's sender on sit-support), never closed at the run's end
-    $track = $inst.Kind -ne 'internal' -and $PrincipalId -eq $ia.ObjectId -and -not $Standing
+    $track = $PrincipalId -eq $ia.ObjectId -and -not $Standing
     if ($track) { Add-SitOpenGrantRecord -Profile $inst -Entry "$Scope/providers/Microsoft.Authorization/roleAssignments/$name|$Role" }
     $body = @{ properties = @{ roleDefinitionId = "$subId/providers/Microsoft.Authorization/roleDefinitions/$(Get-RoleDefId $Role)"; principalId = $PrincipalId; principalType = $(if ($ia.PrincipalType -and $PrincipalId -eq $ia.ObjectId) { $ia.PrincipalType } else { 'ServicePrincipal' }) } }
     if ($Condition) { $body.properties.condition = $Condition; $body.properties.conditionVersion = '2.0' }
@@ -251,6 +256,7 @@ Grant $kvId $deployRole.principalId 'Key Vault Secrets Officer'
 # request's pull token (UPLINK, 1.2.18: its secret must exist for the updater's secret-scoped right)
 foreach ($sec in @(@{ n = $InstallKeySecret; p = 'Invardia install key (X-Invardia-Install-Key)' }, @{ n = 'invardia-licence'; p = 'Invardia licence file (sitlicense), sent with every manifest pull' },
         $(if ($inst.Kind -ne 'internal') { @{ n = 'invardia-licence-pull-token'; p = 'the licence request pull token (UPLINK), written by the updater' } }))) {   # customer installs only (install review L2)
+    if (-not $sec -or -not $sec.n) { continue }   # 1.2.37: at the internal install the third entry is $null - never a 'secrets/' call (the Support app's Key Vault path is strict)
     $secretUri = "https://$VaultName.vault.azure.net/secrets/$($sec.n)"
     $exists = $null
     for ($i = 0; $i -lt 12; $i++) {
@@ -366,6 +372,31 @@ foreach ($role in $rights.roles) {
     }
 }
 
+# ---- the read-back the other way (1.2.37, RIGHTS-HANDOVER-CONVERTER (e)): every Azure role assignment an id-sit-* identity
+# holds at, above or below the install's resource group that the list does NOT name is REPORTED (WARN) - never removed (the
+# deploy only grants). The updater's leftover Jobs Operator assignments of 2026-11-19 went unnoticed for 3 weeks. GET only.
+if (-not (Test-SitDryRun)) {
+    try {
+        $sitPrincipals = @{}
+        foreach ($i in @(Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.ManagedIdentity/userAssignedIdentities?api-version=2023-01-31" -Auth $auth -All)) { if ("$($i.name)" -like 'id-sit-*' -and $i.properties.principalId) { $sitPrincipals["$($i.properties.principalId)"] = "$($i.name)" } }
+        $listed = [System.Collections.Generic.List[object]]::new()
+        foreach ($row in @(Get-SitListedAzureRows -Rights $rights)) {
+            $p = $ids[$row.Identity].principalId; if (-not $p) { continue }
+            try { $rd = Get-RoleDefId $row.Role; foreach ($one in @(Resolve-Scope $row.Scope)) { if ($one) { $listed.Add([pscustomobject]@{ Scope = $one; PrincipalId = $p; RoleDefinitionId = $rd }) } } }
+            catch { Write-SitLog "rights read-back: the listed row $($row.Identity) $($row.Role)@$($row.Scope) not resolved ($(("$_" -split "`n")[0])) - an assignment of it would show below" INFO }
+        }
+        $liveRa = @(Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01" -Auth $auth -All)
+        $unlisted = @(Find-SitUnlistedRoleAssignments -Expected @($listed) -Live $liveRa -Principals $sitPrincipals)
+        $rdName = @{}; foreach ($k in @($roleDef.Keys)) { $rdName["$($roleDef[$k])".ToLowerInvariant()] = "$k" }
+        foreach ($u in $unlisted) {
+            $rn = $rdName[$u.RoleDefinitionId]
+            if (-not $rn) { try { $rn = "$((Invoke-SitRest -Uri "$arm$subId/providers/Microsoft.Authorization/roleDefinitions/$($u.RoleDefinitionId)?api-version=2022-04-01" -Auth $auth -MaxRetries 1).properties.roleName)"; $rdName[$u.RoleDefinitionId] = $rn } catch { $rn = '' } }
+            Write-SitLog (Get-SitUnlistedRightLine -Unlisted $u -RoleName $rn) WARN
+        }
+        if (-not $unlisted.Count) { Write-SitLog "rights read-back: every Azure role assignment of the $($sitPrincipals.Count) id-sit-* identities is in the list" OK }
+    } catch { Write-SitLog "rights read-back: not done ($(("$_" -split "`n")[0])) - nothing was changed; the next deploy reads again" WARN }
+}
+
 $out = [ordered]@{
     installId = $InstallId; tenantId = $TenantId
     subscriptionId = $SubscriptionId; resourceGroup = $ResourceGroup; location = $Location
@@ -379,12 +410,11 @@ $out = [ordered]@{
 foreach ($n in $CloudJobIdentities) { $out.identities[$n] = @{ clientId = $ids[$n].clientId; principalId = $ids[$n].principalId; id = "$rgId/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$n" } }
 # a customer install's facts name it (the guard: one install's facts are never written over another's)
 if ($inst.Kind -ne 'internal') { $out.install = $inst.Name; $out.supportHandle = $inst.SupportHandle; $out.nameToken = $t; $out.sqlLocation = $inst.SqlLocation }
-# the grants this run opened for the deploy identity (customer installs): in the grant record, written as they were made
-if ($inst.Kind -ne 'internal') {
-    $rec = Read-SitOpenGrants $inst; Save-SitOpenGrants -Profile $inst -Open $rec.open -Closed $rec.closed   # an older facts file's openGrants move to the record
-    $openNow = @($rec.open)
-    if ($openNow.Count) { Write-SitLog "$($openNow.Count) grant(s) open for the identity that runs this install - closed by deploy\Close-SitInstallGrants.ps1 at the end of the run" WARN }
-}
+# the grants this run opened for the deploy identity (every install, the internal one too): in the grant record, written as
+# they were made
+$rec = Read-SitOpenGrants $inst; Save-SitOpenGrants -Profile $inst -Open $rec.open -Closed $rec.closed   # an older facts file's openGrants move to the record
+$openNow = @($rec.open)
+if ($openNow.Count) { Write-SitLog "$($openNow.Count) grant(s) open for the identity that runs this install - closed by deploy\Close-SitInstallGrants.ps1 -Install $($inst.Name) at the end of the run" WARN }
 $outFile = $inst.FactsPath
 # facts other deploys add (Deploy-SitSql: sqlServer / sqlDatabase; Switch-SitStore: store) are kept, never dropped
 if (Test-Path $outFile) { $prev = Get-Content $outFile -Raw | ConvertFrom-Json; foreach ($k in 'sqlServer', 'sqlDatabase', 'store', 'pkgProfilesDeployed', 'costRate', 'pkgMailbox', 'sqlAdminGroupId', 'closedGrants', 'supportLevel', 'sqlLoginWaitSeconds', 'alertFrom', 'alertTo', 'sqlAuditCustomerTarget') { if ($prev.PSObject.Properties[$k]) { $out[$k] = $prev.$k } } }

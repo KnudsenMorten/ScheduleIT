@@ -201,10 +201,13 @@ function Get-SitGuardRecords {
         $sig = $keys -join ','
         if ($sig -eq $prevSig) { continue }
         # 1.2.35 review round 1 (B 3): at most one record an hour per guard unless what it HOLDS changes in number (a clear is
-        # always sent: its count changes to 0)
-        $prevN = @($prevSig -split ',' | Where-Object { $_ }).Count
+        # always sent: its count changes to 0). 1.2.35 review minor (1.2.36): or in MEMBERSHIP - another job / server held at
+        # the same count goes at once (the record names the job when it holds one); only a key that changed in its version
+        # part alone ('host|listVersion' after a job-list save, the same servers) waits for the hour
+        $prevKeysAll = @($prevSig -split ',' | Where-Object { $_ })
+        $member = { param($ks) @($ks | ForEach-Object { ("$_" -split '\|', 2)[0] } | Sort-Object -Unique) -join ',' }
         $sent = ConvertTo-SitUtc (Get-SitRowValue $prev 'SentUtc')
-        if ($keys.Count -and $prevSig -and $keys.Count -eq $prevN -and $sent -and ($NowUtc.ToUniversalTime() - $sent).TotalMinutes -lt 60) { continue }
+        if ($keys.Count -and $prevSig -and $keys.Count -eq $prevKeysAll.Count -and (& $member $keys) -eq (& $member $prevKeysAll) -and $sent -and ($NowUtc.ToUniversalTime() - $sent).TotalMinutes -lt 60) { continue }
         $r = Get-SitUplinkEnvelope 'guard' $Install
         $r.GuardId = $t.Id
         if ($keys.Count) {

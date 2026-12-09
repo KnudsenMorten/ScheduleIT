@@ -467,6 +467,11 @@ foreach ($j in $jobsToDeploy) {
     # a job on Invardia's queue account runs in Invardia's environment, whose subnet the account's firewall admits (framework
     # SEC-PATCH-PIPELINE-1 / EVENTS-WAKE-1; Invardia 2026-11-30) - the resource stays in rg-sit
     $envId = if ($j.Contains('environmentId')) { $j.environmentId } else { $base.environmentId }
+    # INTERNAL-VIA-SUPPORT (Invardia ruling 2026-12-08): the deploy identity holds what the Support app holds at a customer
+    # install - rights in the install's resource group - plus, at the internal install only, the ONE join right on Invardia's
+    # environment cae-invardia (owner decision cf06e931, granted by Invardia 2026-12-08; lane l36d): caj-sit-events runs there.
+    # A job in any other environment outside rg-sit is refused and left as it is
+    if (-not (Test-SitJobEnvironmentAllowed -Profile $inst -EnvironmentId "$envId" -ResourceGroupId $rgId)) { Write-SitLog (Get-SitJobEnvironmentRefusal -What $name -EnvironmentId "$envId") ERROR; continue }
     $body = @{
         location = $base.location; tags = @{ product = 'scheduleit'; jobId = $j.id }
         identity = @{ type = 'UserAssigned'; userAssignedIdentities = @{ $idInfo.id = @{} } }

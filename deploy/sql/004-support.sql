@@ -216,6 +216,246 @@ BEGIN
     SELECT level, app_id AS appId FROM sitsupport.support_consent WHERE id = 1;
 END
 GO
+-- SUPPORT-SETTABLE-1 (framework 2026-12-08; owner decision 371072cf, 2026-12-08: "A) Approve the lists, WITHOUT items 1-3"):
+-- the ONE path by which the Invardia Support app changes a customer setting. The CLOSED, code-literal list is the VALUES
+-- row below (its PowerShell twin: $script:SitSupportSettable in src/ScheduleIT/ScheduleIT.Support.ps1; a test keeps them
+-- equal). "Hold alerts for one job for a while" is NOT on it: ScheduleIT has no time-bounded hold of a job's alerts (only
+-- recurring quiet hours), and a new feature is not built for this list.
+-- Every condition, checked here, in this order, before anything is written:
+--   * the caller is the Support app's own database user [Invardia Support] (a person uses the portal);
+--   * the customer's support level allows support changes: troubleshoot or setup (the levels that open a support session);
+--   * a support session is open (an open, unexpired marker in support_grants - so the app is db_owner only now: the
+--     procedure takes NO new right, and no role is granted EXECUTE on it);
+--   * a ticket (letters, digits, -; the session's own ticket when the session has one) and a reason (3-200);
+--   * the setting is on the list, and its value passes the same checks the portal's save applies.
+-- Through the normal save path: the two portal settings are written to sit.settings exactly as the portal writes them
+-- (the same row, the same canonical text: web/src/AlertLevel.cs Format, web/src/NumberFormat.cs Choices); maintenance
+-- windows and holiday calendars are queued as the SAME command the portal queues (sit.commands, edit set-maintenance /
+-- set-rules), applied by the server agent with its normal rules, edition check and audit (job.edit).
+-- Every call is audited (support.setting): the ticket, the reason, the setting, old -> new; a refusal as outcome refused
+-- with its reason. Called outside a transaction only, so a refusal's audit row always stays.
+CREATE OR ALTER PROCEDURE sitsupport.usp_SupportSetSetting @setting nvarchar(100), @value nvarchar(2000), @ticket nvarchar(100) = NULL, @reason nvarchar(400) = NULL, @by nvarchar(400) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF @@TRANCOUNT > 0 THROW 50130, N'call sitsupport.usp_SupportSetSetting outside a transaction: its audit row must stay, also for a refusal', 1;
+    -- THE CLOSED LIST (owner decision 371072cf)
+    DECLARE @settable TABLE (k nvarchar(40) COLLATE Latin1_General_BIN2 NOT NULL PRIMARY KEY);
+    INSERT @settable (k) VALUES (N'alert-level-group'), (N'maintenance-window'), (N'holiday-calendar'), (N'number-format');
+    DECLARE @now datetime2(3) = SYSUTCDATETIME(), @why nvarchar(400) = NULL, @level nvarchar(16), @open bit = 0, @gTicket nvarchar(40), @gBy nvarchar(200),
+            @rid nvarchar(32) = LOWER(REPLACE(CONVERT(nvarchar(36), NEWID()), N'-', N'')), @target nvarchar(400) = N'support|setting', @details nvarchar(2000),
+            @before nvarchar(max), @after nvarchar(max), @name nvarchar(64), @new nvarchar(400), @host nvarchar(200), @payload nvarchar(2000);
+    SET @setting = LTRIM(RTRIM(ISNULL(@setting, N''))); SET @ticket = NULLIF(LTRIM(RTRIM(@ticket)), N''); SET @reason = NULLIF(LTRIM(RTRIM(@reason)), N''); SET @by = NULLIF(LTRIM(RTRIM(@by)), N'');
+    SELECT @level = level FROM sitsupport.support_consent WHERE id = 1;
+    SELECT TOP (1) @open = 1, @gTicket = ticket, @gBy = opened_by FROM sitsupport.support_grants WHERE closed_utc IS NULL AND expires_utc > @now ORDER BY added_utc DESC;
+    IF @by IS NULL SET @by = @gBy;
+    -- the conditions, the first one that fails is the reason
+    IF DATABASE_PRINCIPAL_ID(N'Invardia Support') IS NULL OR ISNULL(DATABASE_PRINCIPAL_ID(), -1) <> DATABASE_PRINCIPAL_ID(N'Invardia Support')
+        SET @why = N'only the Invardia Support app saves through this path - a person changes settings in the portal';
+    ELSE IF ISNULL(@level, N'none') NOT IN (N'troubleshoot', N'setup')
+        SET @why = CONCAT(N'the customer''s support level is ', ISNULL(@level, N'none'), N' - support changes need troubleshoot or setup');
+    ELSE IF @open = 0
+        SET @why = N'no support session is open - a support change is made only inside an open support session';
+    ELSE IF @ticket IS NULL OR LEN(@ticket) > 40 OR @ticket COLLATE Latin1_General_BIN2 LIKE N'%[^A-Za-z0-9-]%'
+        SET @why = N'a support change names its ticket (letters, digits and -, up to 40 characters)';
+    ELSE IF @gTicket IS NOT NULL AND @ticket COLLATE Latin1_General_BIN2 <> @gTicket COLLATE Latin1_General_BIN2
+        SET @why = CONCAT(N'the ticket ', @ticket, N' is not the ticket of the open support session (', @gTicket, N')');
+    ELSE IF @reason IS NULL OR LEN(@reason) < 3 OR LEN(@reason) > 200
+        SET @why = N'a support change needs a reason (3-200 characters)';
+    ELSE IF @by IS NULL OR LEN(@by) < 3 OR LEN(@by) > 200
+        SET @why = N'a support change names who at Invardia makes it (3-200 characters)';
+    ELSE IF NOT EXISTS (SELECT 1 FROM @settable WHERE k = @setting)
+        SET @why = CONCAT(N'''', LEFT(@setting, 40), N''' is not on ScheduleIT''s support-settable list (', (SELECT STRING_AGG(CONVERT(nvarchar(40), k) COLLATE DATABASE_DEFAULT, N', ') WITHIN GROUP (ORDER BY k) FROM @settable), N')');
+    ELSE IF @value IS NULL OR ISJSON(@value) = 0 OR LEFT(LTRIM(@value), 1) <> N'{'
+        SET @why = N'the value is one JSON object';
+
+    -- (5) the number format: the install's default, one of the portal's choices (web/src/NumberFormat.cs)
+    IF @why IS NULL AND @setting = N'number-format'
+    BEGIN
+        SET @name = N'NumberFormatDefault';
+        IF EXISTS (SELECT 1 FROM OPENJSON(@value) WHERE [key] COLLATE Latin1_General_BIN2 <> N'value') SET @why = N'number-format takes { "value": "<choice>" } only';
+        ELSE
+        BEGIN
+            SELECT @new = c FROM (VALUES (N'auto'), (N'da-DK'), (N'en-US'), (N'en-GB'), (N'de-DE'), (N'sv-SE'), (N'nb-NO')) x(c)
+            WHERE UPPER(c) COLLATE Latin1_General_BIN2 = UPPER(LTRIM(RTRIM(ISNULL(JSON_VALUE(@value, '$.value'), N'')))) COLLATE Latin1_General_BIN2;
+            IF @new IS NULL SET @why = N'the number format: one of auto, da-DK, en-US, en-GB, de-DE, sv-SE, nb-NO';
+        END
+    END
+    -- (1) the alert level of ONE job group (web/src/AlertLevel.cs Parse / Format). The install's own level is never changed
+    -- here. There is no "off" level: critical alerts mail at every level, and every alert is recorded at every level.
+    IF @why IS NULL AND @setting = N'alert-level-group'
+    BEGIN
+        SET @name = N'AlertLevel';
+        DECLARE @g nvarchar(100) = LTRIM(RTRIM(JSON_VALUE(@value, '$.group'))), @gl nvarchar(40) = LOWER(LTRIM(RTRIM(JSON_VALUE(@value, '$.level')))),
+                @cur nvarchar(400) = (SELECT Value FROM sit.settings WHERE Name = N'AlertLevel'), @rest nvarchar(400), @first nvarchar(400), @base nvarchar(20) = N'standard', @oldG nvarchar(20);
+        DECLARE @groups TABLE (g nvarchar(40) COLLATE Latin1_General_BIN2 NOT NULL, l nvarchar(20) NOT NULL);
+        IF EXISTS (SELECT 1 FROM OPENJSON(@value) WHERE [key] COLLATE Latin1_General_BIN2 NOT IN (N'group', N'level'))
+            SET @why = N'alert-level-group takes { "group": "<job group>", "level": "critical | standard | everything" } only';
+        ELSE IF @g IS NULL OR LEN(@g) > 40 OR @g COLLATE Latin1_General_BIN2 NOT LIKE N'[A-Za-z0-9]%' OR @g COLLATE Latin1_General_BIN2 LIKE N'%[^A-Za-z0-9 _.-]%'
+            SET @why = CONCAT(N'the group name ''', LEFT(ISNULL(@g, N''), 40), N''': 1-40 letters, digits, space . _ -');
+        ELSE IF ISNULL(@gl, N'') NOT IN (N'critical', N'standard', N'everything')
+            SET @why = N'the alert level of a group: one of critical, standard, everything (there is no off: critical alerts mail at every level)';
+        ELSE
+        BEGIN
+            -- the stored text "<level>[;<group>=<level>...]" read as the portal reads it (a part that cannot be read is left out)
+            SET @rest = LTRIM(ISNULL(@cur, N''));
+            WHILE LEFT(@rest, 1) = N';' SET @rest = LTRIM(SUBSTRING(@rest, 2, 400));
+            SET @first = RTRIM(CASE WHEN CHARINDEX(N';', @rest) > 0 THEN LEFT(@rest, CHARINDEX(N';', @rest) - 1) ELSE @rest END);
+            IF CHARINDEX(N'=', @first) = 0 AND LOWER(@first) IN (N'critical', N'standard', N'everything') SET @base = LOWER(@first);
+            INSERT @groups (g, l)
+            SELECT g, MAX(l) FROM (
+                SELECT LTRIM(RTRIM(LEFT(p, CASE WHEN CHARINDEX(N'=', p) > 1 THEN CHARINDEX(N'=', p) - 1 ELSE 0 END))) AS g, LOWER(LTRIM(RTRIM(SUBSTRING(p, CHARINDEX(N'=', p) + 1, 400)))) AS l
+                FROM (SELECT LTRIM(RTRIM([value])) AS p FROM STRING_SPLIT(ISNULL(@cur, N''), N';')) s WHERE CHARINDEX(N'=', p) > 1) x
+            WHERE LEN(g) BETWEEN 1 AND 40 AND g COLLATE Latin1_General_BIN2 LIKE N'[A-Za-z0-9]%' AND g COLLATE Latin1_General_BIN2 NOT LIKE N'%[^A-Za-z0-9 _.-]%'
+              AND l IN (N'critical', N'standard', N'everything')
+            GROUP BY g;
+            SET @oldG = ISNULL((SELECT TOP (1) l FROM @groups WHERE UPPER(g) = UPPER(@g) COLLATE Latin1_General_BIN2), @base);
+            DELETE @groups WHERE UPPER(g) = UPPER(@g) COLLATE Latin1_General_BIN2;   -- the watcher matches a group in any case
+            INSERT @groups (g, l) VALUES (@g, @gl);
+            DELETE @groups WHERE l = @base;   -- a group at the install's own level adds nothing (as Format)
+            SET @new = @base + ISNULL(N';' + (SELECT STRING_AGG(CONVERT(nvarchar(4000), (g COLLATE DATABASE_DEFAULT) + N'=' + l) COLLATE DATABASE_DEFAULT, N';') WITHIN GROUP (ORDER BY g) FROM @groups), N'');
+            IF LEN(@new) > 400 SET @why = N'too many group levels: the setting holds at most 400 characters';
+            ELSE
+            BEGIN
+                SET @before = (SELECT @g AS [group], @oldG AS level, @cur AS AlertLevel FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+                SET @after = (SELECT @g AS [group], @gl AS level, @new AS AlertLevel FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+                SET @details = CONCAT(N'alert level of group ', @g, N': ', @oldG, N' -> ', @gl, N' - the watcher applies it on its next run (within 5 minutes)');
+            END
+        END
+    END
+    IF @why IS NULL AND @setting = N'number-format'
+    BEGIN
+        DECLARE @nfOld nvarchar(400) = (SELECT Value FROM sit.settings WHERE Name = N'NumberFormatDefault');
+        SET @before = CASE WHEN @nfOld IS NULL THEN NULL ELSE (SELECT @nfOld AS NumberFormatDefault FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) END;
+        SET @after = (SELECT @new AS NumberFormatDefault FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+        SET @details = CONCAT(N'number format: ', ISNULL(@nfOld, N'(not set)'), N' -> ', @new);
+    END
+    -- (3) maintenance windows: add ONE one-off window (at most 14 days, as the agent checks) or remove one by its id
+    IF @why IS NULL AND @setting = N'maintenance-window'
+    BEGIN
+        DECLARE @jl nvarchar(max) = (SELECT Content FROM sit.config WHERE Name = N'jobs.json'), @add nvarchar(2000) = JSON_QUERY(@value, '$.add'), @rem nvarchar(100) = JSON_VALUE(@value, '$.remove'),
+                @scope nvarchar(20), @wname nvarchar(200), @wfrom datetime2(3), @wto datetime2(3), @wreason nvarchar(400);
+        SET @target = N'joblist|jobs.json';
+        IF EXISTS (SELECT 1 FROM OPENJSON(@value) WHERE [key] COLLATE Latin1_General_BIN2 NOT IN (N'add', N'remove')) OR (@add IS NULL AND @rem IS NULL) OR (@add IS NOT NULL AND @rem IS NOT NULL)
+            SET @why = N'maintenance-window takes { "add": { scope, name, fromUtc, toUtc, reason } } or { "remove": "<window id>" }';
+        ELSE IF @rem IS NOT NULL
+        BEGIN
+            IF @rem COLLATE Latin1_General_BIN2 LIKE N'%[^A-Za-z0-9-]%' OR LEN(@rem) NOT BETWEEN 1 AND 40 SET @why = N'the window id: letters, digits and -';
+            ELSE IF ISJSON(@jl) = 1 SET @before = (SELECT TOP (1) [value] FROM OPENJSON(@jl, '$.rules.maintenance') WHERE JSON_VALUE([value], '$.id') = @rem);
+            IF @why IS NULL AND @before IS NULL SET @why = CONCAT(N'there is no maintenance window ', @rem);
+            IF @why IS NULL
+            BEGIN
+                SET @payload = (SELECT N'set-maintenance' AS op, @rem AS removeId FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+                SET @details = CONCAT(N'maintenance window ', @rem, N' removed');
+            END
+        END
+        ELSE
+        BEGIN
+            SET @scope = JSON_VALUE(@add, '$.scope'); SET @wname = LTRIM(RTRIM(ISNULL(JSON_VALUE(@add, '$.name'), N''))); SET @wreason = LTRIM(RTRIM(ISNULL(JSON_VALUE(@add, '$.reason'), @reason)));
+            SET @wfrom = CASE WHEN JSON_VALUE(@add, '$.fromUtc') LIKE N'%Z' THEN TRY_CONVERT(datetime2(3), JSON_VALUE(@add, '$.fromUtc'), 127) END;
+            SET @wto = CASE WHEN JSON_VALUE(@add, '$.toUtc') LIKE N'%Z' THEN TRY_CONVERT(datetime2(3), JSON_VALUE(@add, '$.toUtc'), 127) END;
+            IF EXISTS (SELECT 1 FROM OPENJSON(@add) WHERE [key] COLLATE Latin1_General_BIN2 NOT IN (N'scope', N'name', N'fromUtc', N'toUtc', N'reason'))
+                SET @why = N'a support maintenance window is one-off: scope, name, fromUtc, toUtc, reason only (no repeat, no catch-up)';
+            ELSE IF ISNULL(@scope, N'') COLLATE Latin1_General_BIN2 NOT IN (N'all', N'group', N'host') SET @why = N'scope must be all|group|host';
+            ELSE IF @scope <> N'all' AND (LEN(@wname) = 0 OR LEN(@wname) > 100) SET @why = N'a group or server window names its group or server (up to 100 characters)';
+            ELSE IF LEN(@wname) > 100 OR LEN(@wreason) > 200 SET @why = N'the name is at most 100 and the reason at most 200 characters';
+            ELSE IF @wfrom IS NULL OR @wto IS NULL SET @why = N'fromUtc and toUtc are ISO-8601 UTC times (ending in Z)';
+            ELSE IF @wto <= @wfrom SET @why = N'the window must end after it starts';
+            ELSE IF DATEDIFF(MINUTE, @wfrom, @wto) > 14 * 24 * 60 SET @why = N'a maintenance window is at most 14 days';
+            ELSE IF @wto <= @now SET @why = N'the window has already ended';
+            ELSE
+            BEGIN
+                SET @after = (SELECT @scope AS scope, @wname AS name, CONVERT(nvarchar(30), @wfrom, 127) + N'Z' AS fromUtc, CONVERT(nvarchar(30), @wto, 127) + N'Z' AS toUtc, @wreason AS reason FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+                SET @payload = (SELECT N'set-maintenance' AS op, JSON_QUERY(@after) AS [window] FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+                SET @details = CONCAT(N'maintenance window ', @scope, CASE WHEN @wname <> N'' THEN N' ' + @wname ELSE N'' END, N' ', CONVERT(nvarchar(16), @wfrom, 120), N'Z - ', CONVERT(nvarchar(16), @wto, 120), N'Z added');
+            END
+        END
+    END
+    -- (4) holiday calendars: set one named calendar (holidays dk | none, extra days MM-dd) or remove it
+    IF @why IS NULL AND @setting = N'holiday-calendar'
+    BEGIN
+        DECLARE @jl2 nvarchar(max) = (SELECT Content FROM sit.config WHERE Name = N'jobs.json'), @cn nvarchar(100) = LTRIM(RTRIM(JSON_VALUE(@value, '$.name'))),
+                @hol nvarchar(20) = JSON_VALUE(@value, '$.holidays'), @extra nvarchar(2000) = JSON_QUERY(@value, '$.extraDays'), @remove nvarchar(10) = JSON_VALUE(@value, '$.remove'), @cal nvarchar(2000);
+        SET @target = N'joblist|jobs.json';
+        IF EXISTS (SELECT 1 FROM OPENJSON(@value) WHERE [key] COLLATE Latin1_General_BIN2 NOT IN (N'name', N'holidays', N'extraDays', N'remove'))
+            SET @why = N'holiday-calendar takes { "name", "holidays": "dk | none", "extraDays": ["MM-dd"] } or { "name", "remove": true }';
+        ELSE IF @cn IS NULL OR LEN(@cn) > 40 OR @cn COLLATE Latin1_General_BIN2 NOT LIKE N'[A-Za-z0-9]%' OR @cn COLLATE Latin1_General_BIN2 LIKE N'%[^A-Za-z0-9 _-]%'
+            SET @why = N'the calendar name: 1-40 letters, digits, space, _ and -';
+        ELSE IF @remove IS NOT NULL AND (@remove <> N'true' OR @hol IS NOT NULL OR @extra IS NOT NULL)
+            SET @why = N'remove a calendar with { "name", "remove": true } alone';
+        ELSE IF @remove IS NULL AND ISNULL(@hol, N'') COLLATE Latin1_General_BIN2 NOT IN (N'dk', N'none')
+            SET @why = N'holidays must be dk|none';
+        ELSE IF @remove IS NULL AND JSON_VALUE(@value, '$.extraDays') IS NOT NULL
+            SET @why = N'extraDays is a list of MM-dd';
+        ELSE IF @remove IS NULL AND @extra IS NOT NULL AND (LEFT(LTRIM(@extra), 1) <> N'[' OR (SELECT COUNT(*) FROM OPENJSON(@extra)) > 60
+                 OR EXISTS (SELECT 1 FROM OPENJSON(@extra) WHERE [type] <> 1 OR [value] COLLATE Latin1_General_BIN2 NOT LIKE N'[01][0-9]-[0-3][0-9]' OR LEFT([value], 2) NOT BETWEEN N'01' AND N'12' OR RIGHT([value], 2) NOT BETWEEN N'01' AND N'31'))
+            SET @why = N'extraDays is a list of at most 60 days, each MM-dd';
+        ELSE
+        BEGIN
+            IF ISJSON(@jl2) = 1 SET @before = JSON_QUERY(@jl2, N'$.rules.calendars."' + @cn + N'"');
+            IF @remove = N'true' AND @before IS NULL SET @why = CONCAT(N'there is no calendar ', @cn);
+            ELSE
+            BEGIN
+                SET @cal = CASE WHEN @remove = N'true' THEN N'null'
+                    ELSE (SELECT @hol AS holidays, JSON_QUERY(ISNULL((SELECT N'[' + STRING_AGG((N'"' + d.v + N'"') COLLATE DATABASE_DEFAULT, N',') WITHIN GROUP (ORDER BY d.v) + N']'
+                        FROM (SELECT DISTINCT CONVERT(nvarchar(10), [value]) AS v FROM OPENJSON(ISNULL(@extra, N'[]'))) d), N'[]')) AS extraDays FOR JSON PATH, WITHOUT_ARRAY_WRAPPER) END;
+                -- the name is letters, digits, space, _ and - only (checked above): safe as a JSON key
+                SET @payload = N'{"op":"set-rules","calendars":{"' + @cn + N'":' + @cal + N'}}';
+                SET @after = CASE WHEN @remove = N'true' THEN NULL ELSE @cal END;
+                SET @details = CASE WHEN @remove = N'true' THEN CONCAT(N'holiday calendar ', @cn, N' removed') ELSE CONCAT(N'holiday calendar ', @cn, N': ', @hol) END;
+            END
+        END
+    END
+    -- the job-list settings go to the freshest active server's agent, as the portal routes them (ADMIN-UX-1 phase 2)
+    IF @why IS NULL AND @payload IS NOT NULL
+    BEGIN
+        ;WITH h AS (SELECT LOWER(RowKey) AS n, JSON_VALUE(Doc, '$.State') AS st FROM sit.hosts WHERE PartitionKey = N'host'),
+              a AS (SELECT LOWER(RowKey) AS n, TRY_CONVERT(datetime2, JSON_VALUE(Doc, '$.HeartbeatUtc'), 127) AS hb FROM sit.agents WHERE PartitionKey = N'agent')
+        SELECT TOP (1) @host = x.n FROM (SELECT n FROM h WHERE st = N'Active' UNION SELECT a.n FROM a WHERE NOT EXISTS (SELECT 1 FROM h WHERE h.n = a.n)) x
+        WHERE x.n <> N'' ORDER BY (SELECT MAX(hb) FROM a WHERE a.n = x.n) DESC, x.n;
+        IF @host IS NULL SET @why = N'no active ScheduleIT server to apply the change - add or resume a server first';
+    END
+
+    DECLARE @actor nvarchar(200) = LEFT(COALESCE(@by, @gBy, USER_NAME(), N'Invardia support'), 200);
+    IF @why IS NOT NULL
+    BEGIN
+        -- the refusal, audited (autocommitted: no transaction is open), then raised. AfterJson = what was asked (JSON text,
+        -- held in a variable so it stays a string in the row)
+        DECLARE @asked nvarchar(max) = (SELECT LEFT(@setting, 40) AS setting, JSON_QUERY(CASE WHEN ISJSON(@value) = 1 AND LEFT(LTRIM(@value), 1) = N'{' AND LEN(@value) <= 1000 THEN @value END) AS requested FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+        DECLARE @refusal nvarchar(max) = (SELECT N'support.setting' AS Action, @actor AS Actor, N'api' AS ActorSource, CASE WHEN @name IS NULL THEN @target ELSE N'setting|' + @name END AS Target,
+            CONCAT(N'support change refused: ', LEFT(@setting, 40), CASE WHEN @ticket IS NOT NULL THEN N' (ticket ' + LEFT(@ticket, 40) + N')' ELSE N'' END) AS Details,
+            LEFT(@reason, 400) AS Reason, N'refused' AS Outcome, @why AS Error, CAST(0 AS bit) AS WhatIf, @asked AS AfterJson, @rid AS CorrelationId,
+            CONVERT(nvarchar(30), @now, 127) + N'Z' AS AtUtc FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+        INSERT sit.audit (PartitionKey, RowKey, Doc) VALUES (FORMAT(@now, 'yyyyMM'), FORMAT(@now, 'yyyyMMddHHmmssfff') + N'-' + @rid, @refusal);
+        THROW 50131, @why, 1;
+    END
+    -- the change and its audit row in ONE transaction
+    DECLARE @ok nvarchar(max) = (SELECT N'support.setting' AS Action, @actor AS Actor, N'api' AS ActorSource, CASE WHEN @name IS NULL THEN @target ELSE N'setting|' + @name END AS Target,
+        CONCAT(N'support change (ticket ', @ticket, N'): ', @details, CASE WHEN @host IS NOT NULL THEN N' - queued for the agent of ' + @host ELSE N'' END) AS Details,
+        @reason AS Reason, N'ok' AS Outcome, CAST(0 AS bit) AS WhatIf, @before AS BeforeJson, @after AS AfterJson, @rid AS CorrelationId,
+        CONVERT(nvarchar(30), @now, 127) + N'Z' AS AtUtc FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+    DECLARE @setBy nvarchar(200) = LEFT(CONCAT(@actor, N' (Invardia support, ticket ', @ticket, N')'), 200);
+    BEGIN TRAN;
+    IF @name IS NOT NULL
+    BEGIN
+        -- the row the portal's save writes (web/src/Store.cs SetSetting)
+        UPDATE sit.settings SET Value = @new, SetBy = @setBy, SetUtc = SYSUTCDATETIME() WHERE Name = @name;
+        IF @@ROWCOUNT = 0 INSERT sit.settings (Name, Value, SetBy) VALUES (@name, @new, @setBy);
+    END
+    ELSE
+    BEGIN
+        -- the command the portal queues (POST /api/commands, edit set-maintenance / set-rules); the agent's job.edit row
+        -- carries the same request id
+        DECLARE @cmd nvarchar(max) = (SELECT N'edit' AS Action, N'' AS JobId, @payload AS Payload, @setBy AS RequestedBy, LEFT(@reason, 300) AS Reason, N'Queued' AS Status,
+            CONVERT(nvarchar(30), @now, 127) + N'Z' AS QueuedUtc, @rid AS RequestId FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
+        INSERT sit.commands (PartitionKey, RowKey, Doc) VALUES (@host, FORMAT(@now, 'yyyyMMddHHmmssfff') + N'-' + LEFT(@rid, 6), @cmd);
+    END
+    INSERT sit.audit (PartitionKey, RowKey, Doc) VALUES (FORMAT(@now, 'yyyyMM'), FORMAT(@now, 'yyyyMMddHHmmssfff') + N'-' + @rid, @ok);
+    COMMIT;
+    SELECT @setting AS setting, N'ok' AS outcome, CASE WHEN @name IS NULL THEN N'queued' ELSE N'saved' END AS how, @name AS name, @new AS value,
+           CASE WHEN @host IS NULL THEN NULL ELSE @host + N'|' + FORMAT(@now, 'yyyyMMddHHmmssfff') + N'-' + LEFT(@rid, 6) END AS command, @rid AS requestId;
+END
+GO
 IF DATABASE_PRINCIPAL_ID(N'sit_support_signer') IS NOT NULL DROP USER sit_support_signer;
 IF CERT_ID(N'sit_support_signer') IS NOT NULL DROP CERTIFICATE sit_support_signer;
 DECLARE @pw nvarchar(200) = CONVERT(nvarchar(36), NEWID()) + N'Aa1!' + CONVERT(nvarchar(36), NEWID());

@@ -302,7 +302,8 @@ const minorOf = v => { const m = /^(\d+)\.(\d+)/.exec(v || ''); return m ? `${m[
 const relKey = r => `${r.version}|${r.releasedUtc || ''}`;
 function showRelease(r) {
   $('#ver').textContent = 'v ' + minorOf(r.version);
-  $('#ver').title = `ScheduleIT ${r.version}${r.commit ? ' (' + r.commit + ')' : ''}${r.releasedUtc ? ', released ' + fmtT(r.releasedUtc) : ''}\n\nWhat's new:\n- ${(r.notes || []).join('\n- ')}`;
+  // an image update (a four-part version) shows as its release + "a Microsoft base image update", never the four-part number
+  $('#ver').title = `ScheduleIT ${relBase(r.version)}${/^\d+\.\d+\.\d+\.\d+$/.test(r.version || '') ? ' with a Microsoft base image update' : ''}${r.commit ? ' (' + r.commit + ')' : ''}${r.releasedUtc ? ', released ' + fmtT(r.releasedUtc) : ''}\n\nWhat's new:\n- ${(r.notes || []).join('\n- ')}`;
 }
 // framework UPDATE-NOTICE-1 (owner 2026-12-02: "it would be great to show if it is fx security img patching or new feature
 // update"): an image-only patch - a 4-part version of the same release (1.2.15 -> 1.2.15.1), or the same version
@@ -316,8 +317,9 @@ function checkRelease(r) {
   const b = $('#newver'), patch = isImagePatch(S.release.version, r.version);
   const when = r.releasedUtc ? `, released ${esc(fmtT(r.releasedUtc))}` : '';
   // a patch carries no feature notes (the notes are the release's own); a feature update lists them
+  // the image update is never named by its four-part number (owner 2026-12-08, SEC-LANGUAGE-1): the version stays a key
   b.innerHTML = patch
-    ? `<div class="nv-icon" aria-hidden="true">🛡</div><div><b>Security update: Microsoft base image patch (no feature changes)</b>${r.version !== S.release.version ? ' - ' + esc(r.version) : ''}${when}
+    ? `<div class="nv-icon" aria-hidden="true">🛡</div><div><b>Security update: Microsoft base image patch (no feature changes)</b>${when}
       <div class="nv-sub">Reload to use the patched version.</div></div><span class="grow"></span><button id="nv-reload">Reload now</button><button class="x" id="nv-later">Later</button>`
     : `<div class="nv-icon" aria-hidden="true">🚀</div><div><b>Feature update to ${esc(r.version)}</b> (from ${esc(S.release.version)})${when}
       <ul>${(r.notes || []).slice(0, 6).map(n => `<li>${esc(n)}</li>`).join('')}</ul></div><span class="grow"></span><button class="ghost" id="nv-wn">What's new</button><button id="nv-reload">Reload now</button><button class="x" id="nv-later">Later</button>`;
@@ -1586,7 +1588,10 @@ async function loadSecRel() {
   const past = ((hist && hist.patches) || []).filter(h => !tasks.some(([id]) => id.slice(0, 8).toUpperCase() === String(h.task).toUpperCase()));
   for (const h of past) {
     const live = h.liveUtc.length <= 10 ? srDay(h.liveUtc) : fmtT(h.liveUtc);
-    body.push(`<tr><td><span class="mono">${esc(h.task)}</span> <span class="muted">${esc(h.version)}</span></td><td colspan="3" class="muted">Recorded afterwards from the release history: ${esc(h.parts)} on ${esc(h.image)} → ${esc(h.digest)}…</td><td>${esc(live)}</td><td>${badge('Succeeded', 'Live')}</td><td>${nr}</td></tr>`);
+    // an image update is named by Microsoft's image + .NET version + release date, never by a four-part number (owner
+    // 2026-12-08, SEC-LANGUAGE-1): h.version stays a machine key of the file and is not shown
+    const ms = `Microsoft's ${esc(h.image)}${h.dotnet ? ` (.NET ${esc(h.dotnet)}${h.published ? `, released by Microsoft ${esc(srDay(h.published))}` : ''})` : ''}`;
+    body.push(`<tr><td><span class="mono">${esc(h.task)}</span></td><td colspan="3" class="muted">Recorded afterwards from the release history: ${esc(h.parts)} on ${ms} → ${esc(h.digest)}…</td><td>${esc(live)}</td><td>${badge('Succeeded', 'Live')}</td><td>${nr}</td></tr>`);
   }
   // the last patch that went live: no patch since then was needed while every base image is Microsoft's newest
   const lastLive = [...tasks.map(([, t]) => t.live && t.live.AtUtc), ...past.map(h => h.liveUtc)].filter(Boolean).map(x => new Date(x).toISOString()).sort().pop();

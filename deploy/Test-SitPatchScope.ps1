@@ -13,7 +13,7 @@
   Any difference is a finding; the caller throws (a patch that misses a job would delete the image that job runs).
 
   . deploy\Test-SitPatchScope.ps1                         # the functions only
-  pwsh -File deploy\Test-SitPatchScope.ps1 -Check         # the live check (management SPN); exit 1 on drift
+  pwsh -File deploy\Test-SitPatchScope.ps1 -Check         # the live check (the install's Support app); exit 1 on drift
 #>
 [CmdletBinding()]
 param([switch]$Check, [ValidatePattern('^[a-z0-9-]{2,40}$')][string]$CheckInstall = 'internal', [string]$CheckReason = 'ScheduleIT: image patch scope check')

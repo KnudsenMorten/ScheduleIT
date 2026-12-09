@@ -149,6 +149,39 @@ function Get-SitRightsFilePath {
     if ($rel -and (& $Exists $rel)) { return $rel }
     $ImagePath
 }
+function Merge-SitReleaseRights {
+    <# Pure (1.2.37, LIVE-RIGHTS-VENDOR-FILE m6 - 1.2.35 release review round 1, reviewer A m6). The vendor's daily rights
+       check takes the FULL file from its image (/app, Get-SitRightsFilePath -Vendor). After a code-only update (or a failed
+       image build) that file is OLDER than the release, so a right the new release lists would not be checked. -Full: the
+       full file taken; -Release: the RELEASE's own (shipped) copy, $null = none. Every azure / graph row of a role in
+       -Release that the same role of -Full lacks (compared without their [notes]) is added to a COPY of -Full, and a role
+       -Full lacks is added whole; nothing is ever removed (the full file's vendor-only roles and 'customer installs' marks
+       stay - the reason the vendor reads it). -> { Rights (the merged copy, or -Full itself when nothing is added);
+       Added = @('<role>: <row>'); Same = nothing added } #>
+    param([Parameter(Mandatory)]$Full, [AllowNull()]$Release)
+    $same = [pscustomobject]@{ Rights = $Full; Added = @(); Same = $true }
+    if (-not $Release -or -not $Release.PSObject.Properties['roles'] -or -not $Full.PSObject.Properties['roles']) { return $same }
+    $bare = { param($x) ("$x" -replace '\s*\[[^\]]*\]', '').Trim() }
+    $copy = $Full | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+    $added = [System.Collections.Generic.List[string]]::new()
+    foreach ($rr in @($Release.roles | Where-Object { $_ -and "$($_.role)" })) {
+        $fr = @($copy.roles | Where-Object { "$($_.role)" -eq "$($rr.role)" }) | Select-Object -First 1
+        if (-not $fr) { $copy.roles = @(@($copy.roles) + $rr); $added.Add("$($rr.role): the whole role"); continue }
+        if (-not $rr.PSObject.Properties['rights'] -or -not $rr.rights) { continue }
+        if (-not $fr.PSObject.Properties['rights'] -or -not $fr.rights) { $fr | Add-Member -Force -NotePropertyName rights -NotePropertyValue ([pscustomobject]@{}) }
+        foreach ($k in 'azure', 'graph') {
+            if (-not $rr.rights.PSObject.Properties[$k]) { continue }
+            $have = @(if ($fr.rights.PSObject.Properties[$k]) { @($fr.rights.$k) | Where-Object { $_ } | ForEach-Object { & $bare $_ } })
+            $new = @(@($rr.rights.$k) | Where-Object { $_ -and (& $bare $_) -notin $have })
+            if (-not $new.Count) { continue }
+            $all = @(if ($fr.rights.PSObject.Properties[$k]) { @($fr.rights.$k) | Where-Object { $_ } }) + $new
+            $fr.rights | Add-Member -Force -NotePropertyName $k -NotePropertyValue $all
+            foreach ($n in $new) { $added.Add("$($rr.role): $n") }
+        }
+    }
+    if (-not $added.Count) { return $same }
+    [pscustomobject]@{ Rights = $copy; Added = $added.ToArray(); Same = $false }
+}
 function Format-SitScopeShort {
     <# Pure. An ARM scope in short words for a step's detail: the install's resource group = '<rg>', below it the last two
        path parts, a subscription '<subscription>', 'another resource group' / 'a management group' / 'another scope' WITHOUT a name, the tenant root '/'. #>
@@ -433,11 +466,16 @@ function Test-SitSetupFindingsOn {
 }
 function New-SitLiveRightsState {
     <# Pure. The record releases/live-rights-state.json: checkedUtc, rightsHash, the identities' results, the two Key Vault
-       steps and the SQL admin group's step + unexpected members. #>
-    param([Parameter(Mandatory)][datetime]$CheckedUtc, [Parameter(Mandatory)][string]$RightsHash, [object[]]$Identities = @(), [object[]]$KeyVault = @(), $SqlAdmin)
-    [ordered]@{ checkedUtc = $CheckedUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); rightsHash = $RightsHash
+       steps and the SQL admin group's step + unexpected members. 1.2.37: -InstallKind customer | vendor (installKind, left
+       out when none) - the watcher's heartbeat optionalComponents customer-install / vendor-install
+       (Get-SitLiveRightsInstallKind). #>
+    param([Parameter(Mandatory)][datetime]$CheckedUtc, [Parameter(Mandatory)][string]$RightsHash, [object[]]$Identities = @(), [object[]]$KeyVault = @(), $SqlAdmin,
+        [ValidateSet('', 'customer', 'vendor')][string]$InstallKind = '')
+    $o = [ordered]@{ checkedUtc = $CheckedUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); rightsHash = $RightsHash
         identities = @($Identities); keyVault = @($KeyVault)
         sqlAdmin = $(if ($SqlAdmin) { [ordered]@{ step = $SqlAdmin.Step; unexpected = @($SqlAdmin.Unexpected) } } else { $null }) }
+    if ($InstallKind) { $o.installKind = $InstallKind }
+    $o
 }
 function Invoke-SitLiveRightsRead {
     <# The updater's daily read (GET only; nothing is written to Azure or Graph). With the updater's own identity (-Auth):
@@ -557,7 +595,7 @@ function Invoke-SitLiveRightsRead {
     $sqlA = Get-SitSqlAdminGroupResult -Admin $admin -Members $members -ServerRead $srvRead -MembersRead $memRead -Identities $ident -InstallAppIds $InstallAppIds -At $at
     foreach ($u in @($sqlA.Unexpected)) { & $say "ACTION REQ: $(if ($u.Security) { 'SECURITY: ' })the SQL admin group holds $($u.What) - not an expected member (SQL-ADMIN-GROUP G5a); Invardia support removes it" $(if ($u.Security) { 'ERROR' } else { 'WARN' }) }
     foreach ($s in $kvSteps) { if ($s.state -eq 'missing') { & $say "rights check: $($s.title): $($s.detail)" 'WARN' } }
-    $state = New-SitLiveRightsState -CheckedUtc $NowUtc -RightsHash $RightsHash -Identities @($results) -KeyVault $kvSteps -SqlAdmin $sqlA
+    $state = New-SitLiveRightsState -CheckedUtc $NowUtc -RightsHash $RightsHash -Identities @($results) -KeyVault $kvSteps -SqlAdmin $sqlA -InstallKind $(if ($Customer) { 'customer' } else { 'vendor' })
     $n = @{ ok = @($results | Where-Object state -eq 'ok').Count; missing = @($results | Where-Object state -eq 'missing').Count; unknown = @($results | Where-Object state -eq 'unknown').Count }
     & $say "rights check: $($results.Count) identities read - $($n.ok) ok, $($n.missing) missing, $($n.unknown) not read; Key Vault: $(@($kvSteps | ForEach-Object { "$($_.key) $($_.state)" }) -join ', '); SQL admin: $($sqlA.Step.state)" $(if ($n.missing -or @($results | Where-Object { $_.never.Count }).Count) { 'WARN' } else { 'OK' })
     [pscustomobject]@{ State = $state; Lines = @($lines) }

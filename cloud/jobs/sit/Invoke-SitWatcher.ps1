@@ -684,7 +684,7 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             if ($hbSel.Over) { Write-SitLog "uplink: $($hbSel.Enabled) enabled jobs, but the heartbeat's Jobs[] carries at most 60 (Invardia's contract max) - $($hbSel.Enabled - 60) enabled job(s) are not reported; ask Invardia to raise the max" WARN }
             # Mail.restriction: failed when EITHER sending identity (the watcher, the mail-send runner) may send as any mailbox
             $hb = New-SitUplinkHeartbeat -MailRestriction (Get-SitMailRestriction -Watcher $(if ($msc) { "$($msc[0].State)" } else { '' }) -MailSend $(if ($msView) { "$($msView.State)" } else { '' })) -List $list -Runs $runs -Alerts @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey ge '$($days[0])' and PartitionKey lt 'u'" -Auth $auth) -Install $inst -NowUtc $nowUtc -LastMailFailedUtc $(if ($state['mailfail']) { $state['mailfail'].LastFailedUtc }) `
-                -Edition (Get-SitHeartbeatEdition $edState) -Licence (Get-SitHeartbeatLicence $edState) -UserRuns $userRuns -RunningImages $runImgs -AlertBlock $(if ($openOk) { $dk = @{}; foreach ($x in $decisions) { $dk[[string]$x.Key] = $true }
+                -Edition (Get-SitHeartbeatEdition $edState) -Licence (Get-SitHeartbeatLicence $edState) -UserRuns $userRuns -RunningImages $runImgs -PullState (Read-SitPullState -Account $acct -Auth $auth) -AlertBlock $(if ($openOk) { $dk = @{}; foreach ($x in $decisions) { $dk[[string]$x.Key] = $true }
                     New-SitHeartbeatAlerts -Open (@($decisions | ForEach-Object Row) + @($openRows | Where-Object { -not $dk.ContainsKey([string]$_.RowKey) })) -Level $alertLevel.Level -NowUtc $nowUtc })
             # HEARTBEAT-SCHEMA-1: every step's detail redacted (ConvertTo-SitRedactedText) - the live-rights steps carry read errors
             foreach ($s in @($setupSteps)) { if ($s -is [System.Collections.IDictionary] -and $s.Contains('detail') -and $s.detail) { $s.detail = ConvertTo-SitRedactedText "$($s.detail)" } }
@@ -725,6 +725,11 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             } catch { Write-SitLog "uplink: the sign-in record could not be read ($(("$_" -split "`n")[0])) - SignIn left out" WARN }
             # framework 12.6b: an identified heartbeat names the installed licence (a lower-case GUID; left out without one)
             $lid = Get-SitHeartbeatLicenceId $edSummary; if ($lid) { $hb.LicenceId = $lid }
+            # RIGHTS-LIVE-1 point 4 (1.2.37): which optional components are on - pkg-mail-send from the deploy's SIT_PKG_MAILSEND
+            # ('1' on, '0' off; unknown = left out), so Invardia judges the rights rows marked featureKey pkg-mail-send only when on.
+            # 1.2.37 (RIGHTS-HANDOVER-CONVERTER): customer-install / vendor-install from the install kind the updater recorded
+            # (releases/live-rights-state.json installKind: SIT_CHANNEL set = customer); none recorded = both left out
+            $oc = @(Get-SitHeartbeatOptionalComponents -MailSendFlag "$env:SIT_PKG_MAILSEND" -InstallKind (Get-SitLiveRightsInstallKind $liveRights)); if ($oc.Count) { $hb.optionalComponents = $oc }
             $code = Send-Uplink $hb
             if ($code -ge 400 -and $code -lt 500) {
                 # §8.17: a refused heartbeat is lost - resend once without the optional fields, but KEEP LastRun (1.2.25: it
@@ -800,7 +805,7 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
                         else { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setuprefused'; Hash = $hash; BaseHash = $base.Hash; Day = $today; Code = [int]$code; RefusedUtc = [datetime]::UtcNow } -Auth $auth; Write-SitLog "uplink: setup report ($hash) answered HTTP $code - sent again when it changes or tomorrow" WARN }
                     } elseif ($lastRow -and "$($lastRow.BaseHash)" -ne $base.Hash) {
                         # the full report is the one already sent: remember this first report's hash, so the older runs are not read again
-                        try { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = $(if ($lastRow -eq $state['setupsent']) { 'setupsent' } else { 'setuprefused' }); Hash = "$($lastRow.Hash)"; BaseHash = $base.Hash; Day = $today } -Auth $auth } catch { }
+                        try { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = $(if ($lastRow -eq $state['setupsent']) { 'setupsent' } else { 'setuprefused' }); Hash = "$($lastRow.Hash)"; BaseHash = $base.Hash; Day = $today } -Auth $auth } catch { Write-SitLog "uplink: the setup report's BaseHash could not be saved ($((("$($_.Exception.Message)") -split "`n")[0])) - the older runs are read again next run" WARN }   # 1.2.35 review minor (1.2.36): said, never swallowed
                     }
                 }            }
         } catch { Write-SitLog "uplink: setup report skipped this cycle - $(("$($_.Exception.Message)" -split "`n")[0])" WARN }

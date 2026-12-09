@@ -134,6 +134,35 @@ function Resolve-SitMailSendViewDeployed {
     [pscustomobject]@{ State = 'none'; Alert = $null; Line = 'mail-send scope: no mail-send runner is deployed in this install (the deploy says so) - its last records are not used' }
 }
 
+function Get-SitHeartbeatOptionalComponents {
+    <# Pure (1.2.37, framework RIGHTS-LIVE-1 point 4). The heartbeat's optionalComponents [{ key, state }]: the optional
+       components whose rights rows carry a featureKey in deploy/sit-identity-rights.json, so Invardia's daily rights read
+       judges a 'feature' row only when its component is on. Today ONE: 'pkg-mail-send', the shared mail-send runner
+       caj-sit-pkg-mail-send, from the DEPLOY's flag SIT_PKG_MAILSEND (Deploy-SitCloudJobs, Get-SitMailSendDeployFlag):
+       '1' = deployed -> on, '0' = read back as not existing (GET 404) -> off, anything else (unset, '', a skipped or
+       unreadable runner) = unknown -> LEFT OUT, never guessed (Invardia: "unreadable ones are left out"). -> an array
+       (empty = send no optionalComponents).
+       1.2.37 (RIGHTS-HANDOVER-CONVERTER; both keys approved by Invardia 2026-12-09): 'customer-install' and 'vendor-install',
+       the per-install conditions of the rights list handed over (tools/ConvertTo-SitInvardiaRights.ps1): -InstallKind
+       'customer' -> customer-install on + vendor-install off; 'vendor' (the vendor's own install) -> the reverse; anything
+       else (no record yet, a record from before 1.2.37) = unknown -> both LEFT OUT. The kind is the updater's
+       (SIT_CHANNEL set = a customer install, the same test its daily rights check uses), recorded in
+       releases/live-rights-state.json (installKind), which the watcher reads. #>
+    param([AllowNull()][AllowEmptyString()][string]$MailSendFlag, [AllowNull()][AllowEmptyString()][string]$InstallKind = '')
+    $f = "$MailSendFlag".Trim(); $k = "$InstallKind".Trim()
+    @(if ($f -eq '1') { [ordered]@{ key = 'pkg-mail-send'; state = 'on' } } elseif ($f -eq '0') { [ordered]@{ key = 'pkg-mail-send'; state = 'off' } }
+      if ($k -ceq 'customer') { [ordered]@{ key = 'customer-install'; state = 'on' }; [ordered]@{ key = 'vendor-install'; state = 'off' } }
+      elseif ($k -ceq 'vendor') { [ordered]@{ key = 'customer-install'; state = 'off' }; [ordered]@{ key = 'vendor-install'; state = 'on' } })
+}
+function Get-SitLiveRightsInstallKind {
+    <# Pure (1.2.37). The install kind the updater recorded in releases/live-rights-state.json (-State, parsed): 'customer' |
+       'vendor', '' when there is no record or it names none (never guessed). #>
+    param($State)
+    if (-not $State) { return '' }
+    $p = $State.PSObject.Properties['installKind']; $v = if ($p) { "$($p.Value)" } else { '' }
+    if ($v -cin 'customer', 'vendor') { $v } else { '' }
+}
+
 function Get-SitMailRestriction {
     <# Pure. The heartbeat's Mail.restriction (verified | not-verified | failed) from the watcher's own check (-Watcher) and the
        mail-send runner's (-MailSend, Get-SitMailSendScopeView's State): failed when EITHER sending identity may send as

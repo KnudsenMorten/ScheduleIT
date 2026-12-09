@@ -16,8 +16,11 @@
   run that stopped in a way the record did not see still leaves nothing standing. At a customer the Support app never holds
   such a grant standing; its one standing right (the sender on sit-support) is another role and is never touched.
 
-  Works without the install's facts (a base deploy that stopped before writing them). The internal install: nothing to do.
-  Run at the end of every customer install run; the installer does it, also when a step stopped.
+  Works without the install's facts (a base deploy that stopped before writing them). The internal install too
+  (INTERNAL-VIA-SUPPORT, Invardia ruling 2026-12-08: the Support app holds at internal exactly what it holds at a customer -
+  its install-time grants are closed at the end of the run, never standing): its record is internal\internal.open-grants.json.
+  Run at the end of every install run; at a customer the installer does it, also when a step stopped; at the internal
+  install the person who ran the deploys runs it (-Install internal), also when a step stopped.
   pwsh -File deploy\Close-SitInstallGrants.ps1 -Install <name> [-Reason <why>]
 #>
 [CmdletBinding()]
@@ -29,8 +32,7 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Import-Module (Join-Path $repo 'src\ScheduleIT.Common\ScheduleIT.Common.psm1') -Force
 . (Join-Path $PSScriptRoot 'SitInstall.ps1')
-$inst = Get-SitInstallProfile -Install $Install
-if ($inst.Kind -eq 'internal') { Write-SitLog 'the internal install opens no install-time grants - nothing to close' OK; return }
+$inst = Get-SitInstallProfile -Install $Install   # internal and customer alike: one path (no internal early return)
 $rec = Read-SitOpenGrants $inst
 $ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId
 $auth = $ia.Auth

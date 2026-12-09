@@ -4,9 +4,11 @@
   needs (least privilege), and nothing else. Idempotent; reads every grant back. -Revoke removes roles NOT in the list
   (drift cleanup).
 
-  Granted by the existing MFN management SPN (certificate; holds AppRoleAssignment.ReadWrite.All) - owner 2026-11-19:
-  "Use existing identity". -Install <name> (deploy\SitInstall.ps1): a customer install, granted by the Invardia Support
-  app of its tenant, without the vendor-only identities.
+  Granted by the Invardia Support app of the install's Support environment - since 1.2.36 the internal install too
+  (INTERNAL-VIA-SUPPORT, owner decision c5ee0575: never the Tier-0 management identity; the Support app needs
+  AppRoleAssignment.ReadWrite.All in that tenant, else the grant is refused - never a fallback). -Install <name>
+  (deploy\SitInstall.ps1): a customer install, granted by the Invardia Support app of its tenant, without the vendor-only
+  identities.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param([switch]$Revoke, [ValidatePattern('^[a-z0-9-]{2,40}$')][string]$Install = 'internal', [string]$Reason = 'ScheduleIT install: grant the Graph roles')

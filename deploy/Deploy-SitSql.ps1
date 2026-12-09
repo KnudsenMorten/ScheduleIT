@@ -9,10 +9,11 @@
     schema       deploy/sql/001-schema.sql
     access       one contained user per runtime identity, created from its app id (no Graph lookup), each in ONE custom
                  role with object-level grants and no DELETE where it never deletes (P2/P3); nothing on the image-pull side
-  Entra admin: -AdminAppId / -AdminName / -AdminType (P5: the Invardia Support app). Without them the deploy SPN is the
-  admin for this run - framework "setup identities only for the length of an install" - and the script says so.
+  Entra admin: -AdminAppId / -AdminName / -AdminType name one explicitly (P5). Without them - ONE path for every install,
+  the internal one too (INTERNAL-VIA-SUPPORT, Invardia ruling 2026-12-08: "SQL: an admin group as at customers
+  (grp-sit-sql-admins with the Support app as member) - one way") - the admin is the install's security group, below.
   Writes sqlServer / sqlDatabase into the install's facts (-Install, deploy\SitInstall.ps1; default internal).
-  A customer install (SECAUDIT-1a 4a, never lose SQL access): the server's standing Entra admin is the customer's OWN
+  Every install (SECAUDIT-1a 4a, never lose SQL access): the server's standing Entra admin is the install tenant's OWN
   security group grp-sit-sql-admins (-SqlAdminGroupId names another; created when missing). A browser install adds the
   admin who runs it as a standing member. An install through the Invardia Support app makes the app a TEMPORARY member
   for this run only - recorded in the install's grant record (<name>.open-grants.json) and removed + read back by deploy\Close-SitInstallGrants.ps1 at
@@ -30,13 +31,16 @@ $repo = Split-Path -Parent $PSScriptRoot
 Import-Module (Join-Path $repo 'src\ScheduleIT.Common\ScheduleIT.Common.psm1') -Force
 . (Join-Path $PSScriptRoot 'SitInstall.ps1')
 $inst = Get-SitInstallProfile -Install $Install
+# the internal install: only inside a Support-app run opened for the deploy (it always closes the SQL admin membership
+# added below) - refused before any sign-in or write (1.2.36 review round 1 M1); a customer install is unchanged
+Assert-SitInternalDeployRun -Profile $inst -Script 'deploy\Deploy-SitSql.ps1'
 $base = Read-SitInstallFacts $inst
 $rights = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $PSScriptRoot 'sit-identity-rights.json') -Raw | ConvertFrom-Json)
 $arm = 'https://management.azure.com'
 $rgId = "/subscriptions/$($base.subscriptionId)/resourceGroups/$($base.resourceGroup)"
 $t = $base.storageAccount.Substring(5)            # the install suffix <t> (stsit<t>)
 $db = 'sqldb-sit'
-$ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId:($inst.Kind -ne 'internal')
+$ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId   # INTERNAL-VIA-SUPPORT: the internal install's deploy identity is its Support app too
 $deployAppId = $ia.AppId; $auth = $ia.Auth
 # read only, before any write: Azure SQL (and the rest) is offered in the install's region
 # the SQL region (Invardia 2026-12-04): a customer profile's sqlLocation (default its location); the internal install, as before, its facts' location
@@ -60,11 +64,13 @@ function Wait-Ok([string]$Id, [string]$Api) {
 }
 
 # ---- server + database ----------------------------------------------------------------------------------------
-# a customer install (SECAUDIT-1a 4a): the customer's own admin group is the standing Entra admin, never a person or the
-# Support app. The Support app is a member ONLY for this run (recorded, closed at the end and read back); a browser
-# install's admin stays a member (the customer's own break-glass).
+# every install (SECAUDIT-1a 4a; the internal install too since 1.2.36, INTERNAL-VIA-SUPPORT, Invardia ruling 2026-12-08:
+# "SQL: an admin group as at customers (grp-sit-sql-admins with the Support app as member) - one way"): the install
+# tenant's own admin group is the standing Entra admin, never a person or the Support app. The Support app is a member ONLY
+# for this run (recorded, closed at the end by deploy\Close-SitInstallGrants.ps1 and read back); a browser install's admin
+# stays a member (the customer's own break-glass). No internal special case.
 $adminGroup = $null; $supportApp = $null; $supportLevel = $null
-if (-not $AdminAppId -and $inst.Kind -ne 'internal') {
+if (-not $AdminAppId) {
     $keptGroup = if ($SqlAdminGroupId) { $SqlAdminGroupId } elseif ($base.PSObject.Properties['sqlAdminGroupId'] -and $base.sqlAdminGroupId) { "$($base.sqlAdminGroupId)" } else { '' }
     $adminGroup = Resolve-SitSqlAdminGroup -Auth $auth -GroupId $keptGroup
     $AdminAppId = $adminGroup.Id; $AdminName = $adminGroup.DisplayName; $AdminType = 'Group'
@@ -82,7 +88,6 @@ if (-not $AdminAppId -and $inst.Kind -ne 'internal') {
     }
     $base | Add-Member -NotePropertyName sqlAdminGroupId -NotePropertyValue $adminGroup.Id -Force
 }
-if (-not $AdminAppId) { $AdminAppId = $deployAppId; $AdminName = 'sit-deploy (setup only)'; $AdminType = 'Application'; Write-SitLog 'Entra admin = the deploy SPN for this run (P5 wants the Invardia Support app: pass -AdminAppId)' WARN }
 $srvId = "$rgId/providers/Microsoft.Sql/servers/$server"
 # a server name taken elsewhere in Azure is said in plain words with the way out (GLOBAL-NAME-TOKEN-1 point 3)
 try {
@@ -147,9 +152,10 @@ if (-not $SkipAccess) {
         sit_job     = @($rights.roles | Where-Object { $_.identity -like 'id-sit-*' -and $_.role -notin 'web', 'watcher', 'updater', 'commands', 'image-patch', 'pkgsync', 'support' -and $_.role -notlike 'pkg-*' } | ForEach-Object { @{ name = $_.identity; appId = $base.identities.($_.identity).clientId } })
     }
     $sb = [Text.StringBuilder]::new()
-    # the support roles exist in a customer database only (the internal install keeps its management SPN path)
-    $supportRoles = 'sit_support_read', 'sit_support'
-    foreach ($role in @($grants.Keys | Where-Object { $inst.Kind -ne 'internal' -or $_ -notin $supportRoles })) {
+    # the support roles exist in a customer database only (the internal install has no support grant job; its deploy signs in as its Support app, 1.2.36)
+    # (support ACCESS, not the SQL admin: the admin path above is one for every install)
+    $supportRoles = 'sit_support_read', 'sit_support'; $supportAccess = $inst.Kind -ne 'internal'
+    foreach ($role in @($grants.Keys | Where-Object { $supportAccess -or $_ -notin $supportRoles })) {
         [void]$sb.AppendLine("IF DATABASE_PRINCIPAL_ID('$role') IS NULL CREATE ROLE [$role];")
         foreach ($g in @($grants[$role] | Where-Object { "$_".Trim() })) { [void]$sb.AppendLine("GRANT $g TO [$role];") }
         foreach ($m in $members[$role]) {
@@ -209,7 +215,8 @@ SELECT OBJECT_DEFINITION(OBJECT_ID(N'sitstats.usp_DatabaseStats')) AS def,
     foreach ($row in $rb) { if ($row.role -notlike 'sit_*') { throw "$($row.member) is in '$($row.role)' - only sit_* roles are allowed (P3)" } }
     Write-SitLog "access: $(@($rb).Count) contained user(s) in sit_* roles: $((@($rb) | ForEach-Object { "$($_.member)->$($_.role)" }) -join ', ')" OK
     # the Support app's read-only user exists BEFORE its install-time admin is taken away at the end of the run (4a order)
-    if ($supportApp -and -not @($rb | Where-Object { $_.member -eq 'Invardia Support' -and $_.role -eq 'sit_support_read' }).Count) { throw 'the Invardia Support app''s read-only database user did not read back - its install-time admin is not removed without it (SECAUDIT-1a 4a)' }
+    # (an install with support access; the internal install has no support roles, so no read-only user)
+    if ($supportApp -and $supportAccess -and -not @($rb | Where-Object { $_.member -eq 'Invardia Support' -and $_.role -eq 'sit_support_read' }).Count) { throw 'the Invardia Support app''s read-only database user did not read back - its install-time admin is not removed without it (SECAUDIT-1a 4a)' }
 }
 # the host agents for the audit filter (SECURITY-BASELINE-1): every server identity in sit_host, the enrolled ones included
 $auditHosts = @(Invoke-SitSql -Auth $auth -Query "SELECT m.name AS name, LOWER(CONVERT(nvarchar(36), CAST(m.sid AS uniqueidentifier))) AS appId FROM sys.database_role_members x JOIN sys.database_principals r ON r.principal_id = x.role_principal_id JOIN sys.database_principals m ON m.principal_id = x.member_principal_id WHERE r.name = 'sit_host' AND m.type = 'E'")

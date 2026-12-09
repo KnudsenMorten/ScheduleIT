@@ -9,6 +9,24 @@ function Test-SitFullTree {
     param([Parameter(Mandatory)][string]$Root)
     (Test-Path -LiteralPath (Join-Path $Root 'docs/DESIGN.md')) -and (Test-Path -LiteralPath (Join-Path $Root 'docs/REQUIREMENTS.md'))
 }
+function Test-SitFeaturesVersion {
+    <# Does docs/FEATURES.md name VERSION as the live product version? (pure) A three-part version: its "Product version
+       live: <v>" line names exactly it. RELEASE-TOOL-CHECK-ANSWER (d), 1.2.37: an IMAGE UPDATE (four parts, <base>.N) never
+       touches FEATURES (its live line exceeds Invardia's 1000-character imageDiff line cap and is not an image-only file
+       kind), so VERSION may be AHEAD of the live line: the line names the same base (or an earlier image update of it) -
+       never another base, never a later version. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Version, [AllowEmptyString()][AllowNull()][string]$FeaturesText)
+    $v = "$Version".Trim()
+    if (-not $v) { return $false }
+    if ("$FeaturesText" -match "Product version live: $([regex]::Escape($v))(?![0-9.]*\d)") { return $true }
+    if ($v -notmatch '^(\d+\.\d+\.\d+)\.(\d+)$') { return $false }
+    $base = $Matches[1]; $n = [long]$Matches[2]
+    foreach ($m in [regex]::Matches("$FeaturesText", 'Product version live: (\d+\.\d+\.\d+)(?:\.(\d+))?')) {
+        if ($m.Groups[1].Value -ne $base) { continue }
+        if (-not $m.Groups[2].Success -or [long]$m.Groups[2].Value -le $n) { return $true }
+    }
+    $false
+}
 function Test-SitDocs {
     param([Parameter(Mandatory)][string]$Root)
     $gaps = [System.Collections.Generic.List[string]]::new()
@@ -68,7 +86,7 @@ function Test-SitDocs {
     }
     # 7. the product version the docs name is the real one
     $vf = Join-Path $Root 'VERSION'
-    if ((Test-Path $vf) -and (Test-Path $fe)) { $v = (Get-Content $vf -TotalCount 1).Trim(); if ((Get-Content $fe -Raw) -notmatch "Product version live: $([regex]::Escape($v))") { $gaps.Add("FEATURES.md: does not name the product version $v") } }
+    if ((Test-Path $vf) -and (Test-Path $fe)) { $v = (Get-Content $vf -TotalCount 1).Trim(); if (-not (Test-SitFeaturesVersion -Version $v -FeaturesText (Get-Content $fe -Raw))) { $gaps.Add("FEATURES.md: does not name the product version $v") } }
     # 8. REQUIREMENTS holds only what is NOT delivered
     $rq = Join-Path $Root 'docs/REQUIREMENTS.md'
     if (Test-Path $rq) { foreach ($m in [regex]::Matches((Get-Content $rq -Raw), '(?m)^- ✅.*$')) { $gaps.Add("REQUIREMENTS.md: a delivered item belongs in FEATURES: $($m.Value.Substring(0, [math]::Min(80, $m.Value.Length)))") } }

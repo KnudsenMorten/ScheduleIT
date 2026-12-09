@@ -29,17 +29,23 @@ function Get-SitRunningImageRefs {
     param([AllowEmptyCollection()][object[]]$Resources = @(), [Parameter(Mandatory)][string]$Registry)
     $refs = [ordered]@{}; $proof = [System.Collections.Generic.List[string]]::new(); $selfNow = ''; $selfStarted = ''
     $re = '^' + [regex]::Escape($Registry) + '/(?<repo>[a-z0-9._/-]+?)(?::(?<tag>[A-Za-z0-9._-]{1,128}))?(?:@(?<dig>sha256:[0-9a-f]{64}))?$'
+    # PRUNE-READBACK-COUNT (1.2.36): every field strict-safe - an ARM resource may have no tags / no initContainers, and one
+    # container comes as a single object, not a list (a caller under Set-StrictMode must never throw here)
+    $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
     foreach ($r in @($Resources | Where-Object { $_ })) {
-        $tags = $r.tags
-        $tv = { param($k) if ($tags -is [System.Collections.IDictionary]) { "$($tags[$k])" } elseif ($tags -and $tags.PSObject.Properties[$k]) { "$($tags.$k)" } else { '' } }
-        if ((& $tv 'sit-patch-state') -eq 'proof') { $proof.Add("$($r.name)") }
-        if ("$($r.name)" -eq 'caj-sit-updater' -and (& $tv 'sit-patch-self') -match '^\d{1,12};started;([0-9a-f]{7,40})$') { $selfStarted = $Matches[1] }
-        foreach ($c in @(@($r.properties.template.containers) + @($r.properties.template.initContainers) | Where-Object { $_ })) {
-            if ("$($c.image)" -notmatch $re) { continue }
-            $ref = if ($Matches.dig) { $Matches.dig } elseif ($Matches.tag) { $Matches.tag } else { 'latest' }
-            if (-not $refs.Contains($Matches.repo)) { $refs[$Matches.repo] = [System.Collections.Generic.List[string]]::new() }
-            if ($ref -notin $refs[$Matches.repo]) { $refs[$Matches.repo].Add($ref) }
-            if ("$($r.name)" -eq 'caj-sit-imagepatch') { $selfNow = $ref }
+        $tags = & $get $r 'tags'; $rName = "$(& $get $r 'name')"
+        $tv = { param($k) "$(& $get $tags $k)" }
+        if ((& $tv 'sit-patch-state') -eq 'proof') { $proof.Add($rName) }
+        if ($rName -eq 'caj-sit-updater' -and (& $tv 'sit-patch-self') -match '^\d{1,12};started;([0-9a-f]{7,40})$') { $selfStarted = $Matches[1] }
+        $tpl = & $get (& $get $r 'properties') 'template'
+        foreach ($c in @(@(& $get $tpl 'containers') + @(& $get $tpl 'initContainers') | Where-Object { $_ })) {
+            if ("$(& $get $c 'image')" -notmatch $re) { continue }
+            # $Matches['x'], never $Matches.x: a group that did not match is no key, and strict mode throws on a missing member
+            $repoN = "$($Matches['repo'])"
+            $ref = if ($Matches['dig']) { $Matches['dig'] } elseif ($Matches['tag']) { $Matches['tag'] } else { 'latest' }
+            if (-not $refs.Contains($repoN)) { $refs[$repoN] = [System.Collections.Generic.List[string]]::new() }
+            if ($ref -notin $refs[$repoN]) { $refs[$repoN].Add($ref) }
+            if ($rName -eq 'caj-sit-imagepatch') { $selfNow = $ref }
         }
     }
     [pscustomobject]@{ InProof = @($proof); Refs = $refs; PendingSelf = @(if ($selfStarted -and $selfStarted -ne $selfNow) { $selfStarted }) }
@@ -84,7 +90,10 @@ function Read-SitAcrManifest([string]$Registry, [string]$Repo, [string]$Ref, [ha
     $txt = ConvertFrom-SitAcrContent $r.Content
     $d = "$(@($r.Headers['Docker-Content-Digest'])[0])"
     if ($d -notmatch '^sha256:[0-9a-f]{64}$') { $d = 'sha256:' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($txt))).ToLowerInvariant() }
-    [pscustomobject]@{ digest = $d; children = @(($txt | ConvertFrom-Json).manifests | Where-Object { $_ } | ForEach-Object { "$($_.digest)" }) }
+    # an image manifest has no 'manifests' (only an index has): read strict-safe (PRUNE-READBACK-COUNT, 1.2.36)
+    $j = $txt | ConvertFrom-Json
+    $kids = if ($j -and $j.PSObject.Properties['manifests']) { @($j.manifests | Where-Object { $_ } | ForEach-Object { "$($_.digest)" }) } else { @() }
+    [pscustomobject]@{ digest = $d; children = @($kids) }
 }
 
 function Read-SitAcrRepoView([string]$Registry, [string]$Repo, [hashtable]$Headers, [string[]]$Seeds) {
@@ -100,7 +109,8 @@ function Read-SitAcrRepoView([string]$Registry, [string]$Repo, [hashtable]$Heade
     $tl = Invoke-WebRequest -Uri "https://$Registry/v2/$Repo/tags/list?n=1000" -Headers $Headers -TimeoutSec 30 -SkipHttpErrorCheck
     if ([int]$tl.StatusCode -eq 404) { return @() }
     if ([int]$tl.StatusCode -ne 200) { throw "$Repo tags -> HTTP $([int]$tl.StatusCode)" }
-    foreach ($t in @((ConvertFrom-SitAcrContent $tl.Content | ConvertFrom-Json).tags | Where-Object { $_ })) {
+    $tj = ConvertFrom-SitAcrContent $tl.Content | ConvertFrom-Json
+    foreach ($t in @($(if ($tj -and $tj.PSObject.Properties['tags']) { $tj.tags }) | Where-Object { $_ })) {
         if (++$reads -gt 200) { throw "$Repo has more than 200 tags and referrers to read" }
         $m = Read-SitAcrManifest $Registry $Repo "$t" $Headers
         if ($m) { & $add $m.digest "$t" '' $m.children }
@@ -118,7 +128,8 @@ function Read-SitAcrRepoView([string]$Registry, [string]$Repo, [hashtable]$Heade
         $rr = Invoke-WebRequest -Uri "https://$Registry/v2/$Repo/referrers/$d" -Headers ($Headers + @{ Accept = 'application/vnd.oci.image.index.v1+json' }) -TimeoutSec 30 -SkipHttpErrorCheck
         if ([int]$rr.StatusCode -eq 404) { continue }
         if ([int]$rr.StatusCode -ne 200) { throw "$Repo referrers of $d -> HTTP $([int]$rr.StatusCode)" }
-        foreach ($x in @((ConvertFrom-SitAcrContent $rr.Content | ConvertFrom-Json).manifests | Where-Object { $_ })) { & $add "$($x.digest)" '' $d @(); if ($seen.Add("$($x.digest)")) { $todo.Enqueue("$($x.digest)") } }
+        $rj = ConvertFrom-SitAcrContent $rr.Content | ConvertFrom-Json
+        foreach ($x in @($(if ($rj -and $rj.PSObject.Properties['manifests']) { $rj.manifests }) | Where-Object { $_ })) { & $add "$($x.digest)" '' $d @(); if ($seen.Add("$($x.digest)")) { $todo.Enqueue("$($x.digest)") } }
     }
     @($by.Values | ForEach-Object { [pscustomobject]@{ digest = $_.digest; tags = @($_.tags); subject = $_.subject; children = @($_.children) } })
 }
@@ -141,10 +152,11 @@ function Get-SitPruneReadBack {
     $young = { param($tg) $tg -and $TagTimes.Contains($tg) -and (Test-SitImageFresh -Created $TagTimes[$tg] -NowUtc $NowUtc) }
     $kept = @(if ($ok) { $planned | Where-Object { & $young $_ } }); $stale = @($planned | Where-Object { $_ -notin $kept })
     $lostL = @($Lost | Where-Object { $_ })
-    $gone = @($DeleteTags | Where-Object { $_ }).Count - $planned.Count
+    # PRUNE-READBACK-COUNT (1.2.36): every count through @() - one tag / one lost manifest must never be a scalar's .Count
+    $gone = @($DeleteTags | Where-Object { $_ }).Count - @($planned).Count
     [pscustomobject]@{
-        Ok = $ok -and -not $lostL.Count -and -not $stale.Count; KeptByAgo = $kept; Stale = $stale
-        Line = "$Repo`: ACR run $RunId $Status; $gone tag(s) deleted, $($left.Count) left ($($left -join ', '))$(if ($kept) { " - kept by --ago 1d (under a day old; the next prune takes them): $($kept -join ', ')" })$(if ($lostL) { " - WARNING: kept manifest(s) missing: $($lostL -join ', ')" })$(if ($stale) { " - still there: $($stale -join ', ')" })"
+        Ok = $ok -and -not @($lostL).Count -and -not @($stale).Count; KeptByAgo = @($kept); Stale = @($stale)
+        Line = "$Repo`: ACR run $RunId $Status; $gone tag(s) deleted, $(@($left).Count) left ($($left -join ', '))$(if ($kept) { " - kept by --ago 1d (under a day old; the next prune takes them): $($kept -join ', ')" })$(if ($lostL) { " - WARNING: kept manifest(s) missing: $($lostL -join ', ')" })$(if ($stale) { " - still there: $($stale -join ', ')" })"
     }
 }
 
@@ -161,26 +173,29 @@ function Invoke-SitDeployImagePrune {
     } catch { return (& $skip "what runs could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'WARN') }
     # 1.2.33 release review round 1 (m5 / IMAGE-PRUNE): never while the image patch job runs - its fresh images are not in a
     # job yet (they are kept for 24 h by the keep rule and acr purge --ago 1d too; this is the second guard)
-    if (@($all | Where-Object { "$($_.name)" -eq 'caj-sit-imagepatch' }).Count) {
+    if (@($all | Where-Object { $_ -and $_.PSObject.Properties['name'] -and "$($_.name)" -eq 'caj-sit-imagepatch' }).Count) {
         $ipRun = try { Test-SitImagePatchRunning -Executions @((Invoke-SitRest -Uri "$arm$RgId/providers/Microsoft.App/jobs/caj-sit-imagepatch/executions?api-version=2025-01-01" -Auth $Auth).value) } catch { $null }
         if ($null -eq $ipRun) { return (& $skip "the image patch job's executions could not be read" 'WARN') }
         if ($ipRun) { return (& $skip 'the image patch job is running (its new images are not in a job yet; the next deploy or its own clean-up prunes)' 'WARN') }
     }
     $run = Get-SitRunningImageRefs -Resources $all -Registry $Registry
-    if ($run.InProof.Count) { return (& $skip "a security patch is in proof on $($run.InProof -join ', ') (its way back stays; the image patch job cleans after its proof)" 'WARN') }
+    if (@($run.InProof).Count) { return (& $skip "a security patch is in proof on $(@($run.InProof) -join ', ') (its way back stays; the image patch job cleans after its proof)" 'WARN') }
     try { $rt = Get-SitAcrRefreshToken -Registry $Registry -Facts $Facts -Auth $Auth }
     catch { return (& $skip "the registry could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'WARN') }
     foreach ($x in $res) {
         $repo = $x.Repo
         try {
             $h = Get-SitAcrPullHeaders $Registry $rt $repo
-            $running = @($run.Refs[$repo] | Where-Object { $_ })
-            $pending = @(@($New[$repo]) + @(if ($repo -eq 'sit-imagepatch') { $run.PendingSelf }) | Where-Object { $_ } | Select-Object -Unique)
+            # PRUNE-READBACK-COUNT (1.2.36): every collection of the plan and the read-back is counted through @() - a repository
+            # with ONE running ref, ONE manifest or ONE tag to delete must never hit a scalar's .Count (strict mode throws)
+            $running = @(@($run.Refs[$repo]) | Where-Object { $_ })
+            $pending = @(@($New[$repo]) + @(if ($repo -eq 'sit-imagepatch') { @($run.PendingSelf) }) | Where-Object { $_ } | Select-Object -Unique)
             $ms = @(Read-SitAcrRepoView $Registry $repo $h @($running + $pending))
             $plan = Get-SitImageKeepPlan -Repo $repo -Manifests $ms -Running $running -Pending $pending -TaggedOnly
-            Write-SitLog "image prune: $($plan.Line)$(if (-not $plan.UntaggedSafe -and $plan.Delete.Count) { ' (a kept manifest is untagged - a referrer, a child or an image run by digest - so only the other TAGS go; the untagged manifests stay)' })" INFO   # said BEFORE any delete
+            $planDel = @($plan.Delete | Where-Object { $_ }); $planMissing = @($plan.Missing | Where-Object { $_ }); $planDelTags = @($plan.DeleteTags | Where-Object { $_ })
+            Write-SitLog "image prune: $($plan.Line)$(if (-not $plan.UntaggedSafe -and $planDel.Count) { ' (a kept manifest is untagged - a referrer, a child or an image run by digest - so only the other TAGS go; the untagged manifests stay)' })" INFO   # said BEFORE any delete
             $cmd = Get-SitImagePruneCommand -Plan $plan
-            if (-not $cmd) { $x.Ok = -not $plan.Missing.Count; $x.Skipped = $false; $x.Line = "$repo`: $(if ($plan.Missing.Count) { 'a running image is not in the registry - nothing deleted' } else { 'nothing to delete' })"; continue }
+            if (-not $cmd) { $x.Ok = -not $planMissing.Count; $x.Skipped = $false; $x.Line = "$repo`: $(if ($planMissing.Count) { 'a running image is not in the registry - nothing deleted' } else { 'nothing to delete' })"; continue }
             $yaml = "version: v1.1.0`nsteps:`n  - cmd: $cmd`n    disableWorkingDirectoryOverride: true`n    timeout: 600`n"
             $pr = Invoke-SitRest -Method POST -Uri "$arm$AcrId/scheduleRun?api-version=2019-06-01-preview" -Auth $Auth -Body @{
                 type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux' }; timeout = 900 }
@@ -190,8 +205,9 @@ function Invoke-SitDeployImagePrune {
             # is said as such, never as "not clean" - Get-SitPruneReadBack)
             $after = @(Read-SitAcrRepoView $Registry $repo $h @($running + $pending))
             $leftTags = @($after | ForEach-Object { @($_.tags) } | Where-Object { $_ })
-            $lost = @($plan.Keep | Where-Object { $_ -notin @($after.digest) -and -not (Read-SitAcrManifest $Registry $repo $_ $h) })
-            $tagTimes = if (@($plan.DeleteTags | Where-Object { $_ -in $leftTags }).Count) { Read-SitAcrTagTimes $Registry $rt $repo } else { @{} }
+            $afterDigests = @($after | ForEach-Object { "$($_.digest)" })   # never $after.digest: an empty read-back has no member to enumerate
+            $lost = @(@($plan.Keep) | Where-Object { $_ -and $_ -notin $afterDigests -and -not (Read-SitAcrManifest $Registry $repo $_ $h) })
+            $tagTimes = if (@($planDelTags | Where-Object { $_ -in $leftTags }).Count) { Read-SitAcrTagTimes $Registry $rt $repo } else { @{} }
             $rb = Get-SitPruneReadBack -Repo $repo -RunId "$($pr.properties.runId)" -Status $st -DeleteTags @($plan.DeleteTags) -LeftTags $leftTags -Lost $lost -TagTimes $tagTimes
             $x.Skipped = $false; $x.Ok = $rb.Ok; $x.Line = $rb.Line
         } catch { $x.Skipped = $false; $x.Ok = $false; $x.Line = "$repo`: $((("$($_.Exception.Message)") -split "`n")[0]) - what is not yet deleted is kept" }

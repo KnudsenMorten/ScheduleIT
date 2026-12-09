@@ -39,8 +39,12 @@ function New-SitPatchState {
     $ok = Test-SitImagePatchFrom -Ran $ran -From $Marker.FromVersion -Target $Marker.Version
     [ordered]@{ version = $Marker.Version; fromVersion = $Marker.FromVersion; sequence = $Sequence; ranBefore = $ran
         taskId = 'rel-' + ($Marker.Version -replace '\.', '-'); eligible = $ok; outcome = $(if ($ok) { 'pending' } else { 'skipped' })
-        why = $(if ($ok) { '' } else { "it patches $($Marker.FromVersion) (or an earlier patch of it, below $($Marker.Version)), this install ran $(if ($ran) { $ran } else { 'an unknown version' }) - its images move with the next deploy" })
-        wakes = 0; lastWakeUtc = ''; firstSeenUtc = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); audited = @(); imagePrune = $null }
+        # person-read (lines, audits): never the four-part number (SEC-LANGUAGE-1, owner 2026-12-08) - the versions stay in
+        # the machine fields above
+        why = $(if ($ok) { '' } else { "it is not for the release this install ran ($(if ($ran -match '^\d+\.\d+\.\d+$') { $ran } elseif ($ran) { 'an earlier image update' } else { 'unknown' })) - its images move with the next deploy" })
+        wakes = 0; lastWakeUtc = ''; firstSeenUtc = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); audited = @(); imagePrune = $null
+        # 1.2.37 (SEC-LANGUAGE-1 part 1): Microsoft's image + version + release time it moves to (image-only.json's imageDiff)
+        image = (Get-SitImageUpdateName -Digests @(Get-SitImageDiffDigests $Marker.ImageDiff)) }
 }
 function ConvertFrom-SitReleaseRecord {
     # caj-sit-updater's tags (the job's release record) -> { TaskId; State; Why; At; Prune } or $null (pure)
@@ -92,7 +96,8 @@ function Get-SitPatchWakeDecision {
        -> @{ Action; Audit (an action name to write once, or ''); Fail (bool); Line } #>
     param([AllowNull()]$State, $Record, [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxWakes = $script:SitPatchMaxWakes)
     if (-not $State -or "$($State.outcome)" -in 'skipped', 'superseded', 'released', 'rolledback', 'gaveup', 'not-installed', '') { return @{ Action = 'none'; Audit = ''; Fail = $false; Line = '' } }   # not-installed: the next deploy builds the images on the release's bases
-    $tid = "$($State.taskId)"; $v = "$($State.version)"; $aud = @($State.audited)
+    $tid = "$($State.taskId)"; $aud = @($State.audited)
+    $lbl = Get-SitImageUpdateLabel "$($State.image)"   # SEC-LANGUAGE-1: Microsoft's image, never the four-part number
     $mine = $Record -and "$($Record.TaskId)" -eq $tid
     if ($mine -and $Record.State -eq 'released') {
         # closed only on the clean-up totals of THIS release (product review round 2, F1): while they are pending, or the tag
@@ -101,23 +106,23 @@ function Get-SitPatchWakeDecision {
         $pr = $Record.Prune
         $ours = $pr -and -not $pr.pending -and "$($pr.for)" -eq $tid
         $relAt = try { [datetime]::Parse("$($Record.At)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') } catch { $null }
-        if (-not $ours -and $relAt -and ($NowUtc - $relAt).TotalMinutes -lt 65) { return @{ Action = 'wait'; Audit = ''; Fail = $false; Line = "image-only release $v`: released, its clean-up is still running" } }
-        return @{ Action = 'released'; Audit = $(if ('released' -notin $aud) { 'imagepatch.released' } else { '' }); Fail = $false; Line = "image-only release $v`: the images run on its bases (proven by caj-sit-imagepatch: $($Record.Why))" }
+        if (-not $ours -and $relAt -and ($NowUtc - $relAt).TotalMinutes -lt 65) { return @{ Action = 'wait'; Audit = ''; Fail = $false; Line = "$lbl`: released, its clean-up is still running" } }
+        return @{ Action = 'released'; Audit = $(if ('released' -notin $aud) { 'imagepatch.released' } else { '' }); Fail = $false; Line = "$lbl`: the images run on its bases (proven by caj-sit-imagepatch: $($Record.Why))" }
     }
     if ($mine -and $Record.State -eq 'rolledback') {
-        return @{ Action = 'rolledback'; Audit = $(if ('rolledback' -notin $aud) { 'imagepatch.rolledback' } else { '' }); Fail = 'rolledback' -notin $aud; Line = "image-only release $v ROLLED BACK by caj-sit-imagepatch: $($Record.Why) - the images run the previous ones; support looks at it" }
+        return @{ Action = 'rolledback'; Audit = $(if ('rolledback' -notin $aud) { 'imagepatch.rolledback' } else { '' }); Fail = 'rolledback' -notin $aud; Line = "$lbl ROLLED BACK by caj-sit-imagepatch: $($Record.Why) - the images run the previous ones; support looks at it" }
     }
     $wakes = [int]$State.wakes
     $last = if ("$($State.lastWakeUtc)") { [datetime]::Parse("$($State.lastWakeUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') } else { $null }
     $failedNow = $mine -and $Record.State -eq 'failed' -and ("failed@$($Record.At)" -notin $aud)
     $runAt = if ($mine -and $Record.State -eq 'running' -and "$($Record.At)") { try { [datetime]::Parse("$($Record.At)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') } catch { $null } } else { $null }
-    if ($runAt -and ($NowUtc - $runAt).TotalMinutes -lt 65) { return @{ Action = 'wait'; Audit = ''; Fail = $false; Line = "image-only release $v`: caj-sit-imagepatch is running it (since $($runAt.ToString('HH:mm'))Z)" } }
-    if ($last -and ($NowUtc - $last).TotalMinutes -lt 14 -and -not $failedNow) { return @{ Action = 'wait'; Audit = ''; Fail = $false; Line = "image-only release $v`: caj-sit-imagepatch was woken $([int]($NowUtc - $last).TotalMinutes) min ago" } }
+    if ($runAt -and ($NowUtc - $runAt).TotalMinutes -lt 65) { return @{ Action = 'wait'; Audit = ''; Fail = $false; Line = "$lbl`: caj-sit-imagepatch is running it (since $($runAt.ToString('HH:mm'))Z)" } }
+    if ($last -and ($NowUtc - $last).TotalMinutes -lt 14 -and -not $failedNow) { return @{ Action = 'wait'; Audit = ''; Fail = $false; Line = "$lbl`: caj-sit-imagepatch was woken $([int]($NowUtc - $last).TotalMinutes) min ago" } }
     if ($wakes -ge $MaxWakes) {
-        return @{ Action = 'gaveup'; Audit = 'imagepatch.gaveup'; Fail = $true; FailedAudit = $failedNow; Line = "image-only release $v`: caj-sit-imagepatch did not apply it after $wakes wakes$(if ($mine -and $Record.State -eq 'failed') { " (last: $($Record.Why))" }) - its images stay as they are; support looks at it" }
+        return @{ Action = 'gaveup'; Audit = 'imagepatch.gaveup'; Fail = $true; FailedAudit = $failedNow; Line = "$lbl`: caj-sit-imagepatch did not apply it after $wakes wakes$(if ($mine -and $Record.State -eq 'failed') { " (last: $($Record.Why))" }) - its images stay as they are; support looks at it" }
     }
     @{ Action = 'wake'; Audit = $(if ($failedNow) { 'imagepatch.failed' } else { '' }); Fail = $failedNow
-        Line = "image-only release $v`: $(if ($failedNow) { "caj-sit-imagepatch failed ($($Record.Why)) - woken again" } else { 'waking caj-sit-imagepatch' }) (wake $($wakes + 1) of $MaxWakes)" }
+        Line = "$lbl`: $(if ($failedNow) { "caj-sit-imagepatch failed ($($Record.Why)) - woken again" } else { 'waking caj-sit-imagepatch' }) (wake $($wakes + 1) of $MaxWakes)" }
 }
 
 $script:SitSelfStateBlob = 'imagepatch-self.json'
@@ -172,17 +177,17 @@ function Invoke-SitImagePatchStep {
             $st = New-SitPatchState -Marker $Pull.Marker -Sequence ([long]$Pull.Sequence) -RanBefore "$($Pull.RanBefore)" -NowUtc $NowUtc
             $changed = $true
             if ($st.outcome -eq 'skipped') {
-                $lines.Add(@{ Level = 'WARN'; Text = "image-only release $($st.version): not applied to the images - $($st.why)" })
-                & $Audit 'imagepatch.skip' "image-only release $($st.version) not applied to the images: $($st.why)" @{ Target = "release|$($st.version)"; Outcome = 'held'; After = @{ version = $st.version; fromVersion = $st.fromVersion; ranBefore = $st.ranBefore } }
-            } else { $lines.Add(@{ Level = 'OK'; Text = "image-only release $($st.version) applied (it patches $($st.fromVersion), the version this install ran): its images are rebuilt by caj-sit-imagepatch" }) }
+                $lines.Add(@{ Level = 'WARN'; Text = "$(Get-SitImageUpdateLabel "$($st.image)"): not applied to the images - $($st.why)" })
+                & $Audit 'imagepatch.skip' "$(Get-SitImageUpdateLabel "$($st.image)") not applied to the images: $($st.why)" @{ Target = "release|$($st.version)"; Outcome = 'held'; After = @{ version = $st.version; fromVersion = $st.fromVersion; ranBefore = $st.ranBefore } }
+            } else { $lines.Add(@{ Level = 'OK'; Text = "$(Get-SitImageUpdateLabel "$($st.image)") applied (it is for the release this install ran): its images are rebuilt by caj-sit-imagepatch" }) }
         } elseif ($st -and "$($st.outcome)" -in 'pending') {
-            $st.outcome = 'superseded'; $st.why = "release $($Pull.Version) replaced it before its images were patched"; $changed = $true
-            $lines.Add(@{ Level = 'WARN'; Text = "image-only release $($st.version): superseded by $($Pull.Version) before its images were patched" })
+            $st.outcome = 'superseded'; $st.why = 'a newer release replaced it before its images were patched'; $changed = $true
+            $lines.Add(@{ Level = 'WARN'; Text = "$(Get-SitImageUpdateLabel "$($st.image)"): superseded by a newer release before its images were patched" })
         }
     }
     # 2. what the job recorded, and what this run does
     $rec = $null
-    if ($st -and "$($st.outcome)" -eq 'pending') { try { $rec = ConvertFrom-SitReleaseRecord (& $ReadRecord) } catch { $lines.Add(@{ Level = 'WARN'; Text = "image-only release $($st.version): caj-sit-updater's release record could not be read ($(("$($_.Exception.Message)" -split "`n")[0]))" }) } }
+    if ($st -and "$($st.outcome)" -eq 'pending') { try { $rec = ConvertFrom-SitReleaseRecord (& $ReadRecord) } catch { $lines.Add(@{ Level = 'WARN'; Text = "$(Get-SitImageUpdateLabel "$($st.image)"): caj-sit-updater's release record could not be read ($(("$($_.Exception.Message)" -split "`n")[0]))" }) } }
     $d = Get-SitPatchWakeDecision -State $st -Record $rec -NowUtc $NowUtc
     if ($d.Line) { $lines.Add(@{ Level = $(switch ($d.Action) { 'released' { 'OK' } { $_ -in 'rolledback', 'gaveup' } { 'ERROR' } 'wake' { if ($d.Fail) { 'ERROR' } else { 'OK' } } default { 'INFO' } }); Text = $d.Line }) }
     if ($d.Fail) { $failed = $true }
@@ -192,15 +197,15 @@ function Invoke-SitImagePatchStep {
             $ownPrune = if ($rec.Prune -and -not $rec.Prune.pending -and "$($rec.Prune.for)" -eq "$($st.taskId)") { $rec.Prune } else { $null }
             $st.outcome = 'released'; $st.imagePrune = $ownPrune; $changed = $true
             if ($d.Audit) {
-                & $Audit $d.Audit "image-only release $($st.version): caj-sit-imagepatch rebuilt and swapped the images, proven ($($rec.Why))" @{ Target = "release|$($st.version)"; Outcome = 'ok'; After = @{ version = $st.version; fromVersion = $st.fromVersion; record = $rec.Why } }
+                & $Audit $d.Audit "$(Get-SitImageUpdateLabel "$($st.image)"): caj-sit-imagepatch rebuilt and swapped the images, proven ($($rec.Why))" @{ Target = "release|$($st.version)"; Outcome = 'ok'; After = @{ version = $st.version; fromVersion = $st.fromVersion; record = $rec.Why } }
                 $p = $ownPrune
-                $pruneLine = if ($p) { "image prune after $($st.version): $(if ($p.done) { 'done' } else { 'NOT done' }), $($p.deleted) deleted - $(@($p.repos | ForEach-Object { "$($_.repo) $($_.before) -> $($_.left)$(if ($_.failed) { ' (a kept image missing!)' })" }) -join ', ')" } else { "image prune after $($st.version): no totals recorded" }
+                $pruneLine = if ($p) { "image prune after $(Get-SitImageUpdateLabel "$($st.image)"): $(if ($p.done) { 'done' } else { 'NOT done' }), $($p.deleted) deleted - $(@($p.repos | ForEach-Object { "$($_.repo) $($_.before) -> $($_.left)$(if ($_.failed) { ' (a kept image missing!)' })" }) -join ', ')" } else { "image prune after $(Get-SitImageUpdateLabel "$($st.image)"): no totals recorded" }
                 & $Audit 'image.prune' $pruneLine @{ Target = "registry|$($st.version)"; Outcome = $(if ($p -and $p.done) { 'ok' } else { 'error' }); After = $p }
                 # closed WITHOUT this release's totals (65 min passed, 1.2.23 review LOW): a WARN line, never an OK one. A failed
                 # run ONLY when THIS release's own totals name a kept image missing ('!'; 1.2.24 review LOW, 1.2.26): totals the
                 # tag still carries from another release are not this release's result - they are named, never counted
                 $bang = if ($p) { @($p.repos | Where-Object { $_.failed }).Count } else { 0 }
-                if (-not $p) { $pruneLine += " for this release within 65 min$(if ($rec.Prune -and "$($rec.Prune.for)") { " (the totals on the job are release $($rec.Prune.for)'s - not counted)" })" }
+                if (-not $p) { $pruneLine += " for this release within 65 min$(if ($rec.Prune -and "$($rec.Prune.for)") { " (the totals on the job are another release's - not counted)" })" }
                 $lines.Add(@{ Level = $(if ($bang) { 'ERROR' } elseif (-not $p) { 'WARN' } else { 'OK' }); Text = $pruneLine })
                 if ($bang) { $failed = $true }
                 $aud.Add('released')
@@ -208,31 +213,31 @@ function Invoke-SitImagePatchStep {
         }
         'rolledback' {
             $st.outcome = 'rolledback'; $st.why = "$($rec.Why)"; $changed = $true
-            if ($d.Audit) { & $Audit $d.Audit "image-only release $($st.version) rolled back: $($rec.Why)" @{ Target = "release|$($st.version)"; Outcome = 'error'; ErrorText = "$($rec.Why)" }; $aud.Add('rolledback') }
+            if ($d.Audit) { & $Audit $d.Audit "$(Get-SitImageUpdateLabel "$($st.image)") rolled back: $($rec.Why)" @{ Target = "release|$($st.version)"; Outcome = 'error'; ErrorText = "$($rec.Why)" }; $aud.Add('rolledback') }
         }
         'gaveup' {
             $st.outcome = 'gaveup'; $changed = $true
             # the final failure is its own row, apart from the give-up (product review of 75e54db)
-            if ($d.FailedAudit) { & $Audit 'imagepatch.failed' "image-only release $($st.version): caj-sit-imagepatch failed - $($rec.Why)" @{ Target = "release|$($st.version)"; Outcome = 'error'; ErrorText = "$($rec.Why)" } }
+            if ($d.FailedAudit) { & $Audit 'imagepatch.failed' "$(Get-SitImageUpdateLabel "$($st.image)"): caj-sit-imagepatch failed - $($rec.Why)" @{ Target = "release|$($st.version)"; Outcome = 'error'; ErrorText = "$($rec.Why)" } }
             & $Audit $d.Audit $d.Line @{ Target = "release|$($st.version)"; Outcome = 'error'; ErrorText = $(if ($rec) { "$($rec.Why)" } else { 'the job took no wake' }) }
         }
         'wake' {
-            if ($d.Audit) { & $Audit $d.Audit "image-only release $($st.version): caj-sit-imagepatch failed - $($rec.Why)" @{ Target = "release|$($st.version)"; Outcome = 'error'; ErrorText = "$($rec.Why)" }; $aud.Add("failed@$($rec.At)"); $changed = $true }
+            if ($d.Audit) { & $Audit $d.Audit "$(Get-SitImageUpdateLabel "$($st.image)"): caj-sit-imagepatch failed - $($rec.Why)" @{ Target = "release|$($st.version)"; Outcome = 'error'; ErrorText = "$($rec.Why)" }; $aud.Add("failed@$($rec.At)"); $changed = $true }
             # the wake needs the signed answer of THIS release with a fresh link: Invardia answers every pull with the ring's release
             if (-not $Pull -or -not $Pull.Answer -or "$($Pull.Version)" -ne "$($st.version)") {
-                $lines.Add(@{ Level = 'WARN'; Text = "image-only release $($st.version): this run's pull did not bring its signed answer (ring answer $(if ($Pull) { "'$($Pull.Version)'" } else { 'none' })) - woken next run" })
+                $lines.Add(@{ Level = 'WARN'; Text = "$(Get-SitImageUpdateLabel "$($st.image)"): this run's pull did not bring its signed answer ($(if ($Pull) { 'the ring answered another release' } else { 'no answer' })) - woken next run" })
             } else {
                 try {
                     & $SendWake (New-SitPatchWakeMessage -Answer $Pull.Answer -Version $st.version -Prune $Prune -BaseUrl $BaseUrl -NowUtc $NowUtc)
                     $st.wakes = [int]$st.wakes + 1; $st.lastWakeUtc = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); $changed = $true
-                    & $Audit 'imagepatch.request' "caj-sit-imagepatch woken for the signed image-only release $($st.version) (wake $($st.wakes); image prune $(if ("$Prune".Trim().ToLowerInvariant() -in 'off', 'false', '0', 'no') { 'off' } else { 'on' }))" @{ Target = "release|$($st.version)"; Outcome = 'ok'; After = @{ version = $st.version; fromVersion = $st.fromVersion; wake = $st.wakes } }
+                    & $Audit 'imagepatch.request' "caj-sit-imagepatch woken for $(Get-SitImageUpdateLabel "$($st.image)") signed by Invardia (wake $($st.wakes); image prune $(if ("$Prune".Trim().ToLowerInvariant() -in 'off', 'false', '0', 'no') { 'off' } else { 'on' }))" @{ Target = "release|$($st.version)"; Outcome = 'ok'; After = @{ version = $st.version; fromVersion = $st.fromVersion; wake = $st.wakes } }
                 } catch {
                     $m = ("$($_.Exception.Message)" -split "`n")[0]
                     # the updater's Sender on sit-imagepatch is part of every customer install (Invardia ruling 2026-12-05):
                     # missing = a failed run with the way out, never a silent wait; the wake is not counted
                     $failed = $true
-                    if ($m -match 'HTTP 403|AuthorizationPermissionMismatch|AuthorizationFailure') { $lines.Add(@{ Level = 'ERROR'; Text = "image-only release $($st.version): this install's updater may not send to sit-imagepatch (its right is missing) - run the installer again; the next run wakes the image patch job" }) }
-                    else { $lines.Add(@{ Level = 'ERROR'; Text = "image-only release $($st.version): the wake could not be sent ($m) - the next run tries again" }) }
+                    if ($m -match 'HTTP 403|AuthorizationPermissionMismatch|AuthorizationFailure') { $lines.Add(@{ Level = 'ERROR'; Text = "$(Get-SitImageUpdateLabel "$($st.image)"): this install's updater may not send to sit-imagepatch (its right is missing) - run the installer again; the next run wakes the image patch job" }) }
+                    else { $lines.Add(@{ Level = 'ERROR'; Text = "$(Get-SitImageUpdateLabel "$($st.image)"): the wake could not be sent ($m) - the next run tries again" }) }
                 }
             }
         }

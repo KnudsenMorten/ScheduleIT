@@ -156,7 +156,39 @@ function New-SitSupportState {
         until = $(if ($open -and $Consent.Session.Until) { ([datetime]$Consent.Session.Until).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { $null })
         checkedUtc = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
 }
-function Get-SitLastSupportState { $script:SitLastSupportState }   # the state the last Invoke-SitSupportConsent applied ($null = none yet)
+function Get-SitLastSupportState { $script:SitLastSupportState }
+
+# ---- SUPPORT-SETTABLE-1 (framework 2026-12-08; owner decision 371072cf "A) Approve the lists, WITHOUT items 1-3") --------
+# The CLOSED list of settings the Invardia Support app may change, the twin of the VALUES row in
+# sitsupport.usp_SupportSetSetting (deploy/sql/004-support.sql), which is the gate itself; a test keeps both equal.
+#   alert-level-group   the alert level of ONE job group (critical / standard / everything; there is no off)
+#   maintenance-window  add one one-off maintenance window (at most 14 days) or remove one
+#   holiday-calendar    set or remove one named holiday calendar (holidays dk / none, extra days MM-dd)
+#   number-format       the install's default number format
+# "Hold alerts for one job for a while" (the owner's item 2) is NOT on it: ScheduleIT has no time-bounded hold of a job's
+# alerts, and no feature is built for this list.
+$script:SitSupportSettable = @('alert-level-group', 'maintenance-window', 'holiday-calendar', 'number-format')
+function Get-SitSupportSettable { $script:SitSupportSettable }
+
+function Get-SitSupportSettingCall {
+    <# Pure. The ONE call by which the Support app changes a setting, for Invardia's audited SQL call inside an open support
+       session: EXEC sitsupport.usp_SupportSetSetting with the setting, its value (one JSON object), the ticket, the reason and
+       who. Refuses here, before any call, what the procedure would refuse on its shape: a setting not on the closed list, no
+       ticket, no reason. The procedure checks everything again (the caller, the customer's level, the open session, the
+       value) and audits every call, a refusal too. #>
+    param([Parameter(Mandatory)][string]$Setting, [Parameter(Mandatory)][System.Collections.IDictionary]$Value,
+        [AllowEmptyString()][AllowNull()][string]$Ticket, [AllowEmptyString()][AllowNull()][string]$Reason, [string]$By = '')
+    if ($Setting -cnotin $script:SitSupportSettable) { throw "refused: '$Setting' is not on ScheduleIT's support-settable list ($($script:SitSupportSettable -join ', '))" }
+    if ("$Ticket" -cnotmatch '^[A-Za-z0-9-]{1,40}$') { throw 'refused: a support change names its ticket (letters, digits and -, up to 40 characters)' }
+    $r = "$Reason".Trim()
+    if ($r.Length -lt 3 -or $r.Length -gt 200) { throw 'refused: a support change needs a reason (3-200 characters)' }
+    $json = $Value | ConvertTo-Json -Depth 5 -Compress
+    if ($json.Length -gt 2000) { throw 'refused: the value is over 2000 characters' }
+    [pscustomobject]@{
+        Query = 'EXEC sitsupport.usp_SupportSetSetting @setting = @setting, @value = @value, @ticket = @ticket, @reason = @reason, @by = @by'
+        Parameters = @{ setting = $Setting; value = $json; ticket = $Ticket; reason = $r; by = $(if ("$By".Trim()) { "$By".Trim() } else { $null }) }
+    }
+}   # the state the last Invoke-SitSupportConsent applied ($null = none yet)
 
 function Invoke-SitSupportConsent {
     <# The updater (SUPPORT-ACCESS-1: the ONE writer of the level): reads Invardia's answer and applies it - the level and

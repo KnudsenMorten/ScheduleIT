@@ -63,10 +63,30 @@ function ConvertTo-SitShippedRights {
         # conditions) and [when: ...]
         foreach ($k in 'azure', 'graph', 'exchange') { $rr[$k] = @(@($r.rights.$k) | Where-Object { $_ } | ForEach-Object { ("$_" -replace '\s*\[(?!(?:condition|when):)[^\]]*\]', '').Trim() -replace $mail, '<mailbox>' }) }
         $o.rights = $rr
+        # RIGHTS-LIVE-1 (1.2.37): the optional component a right belongs to travels with the list handed over (machine fields)
+        if ($r.PSObject.Properties['featureKey'] -and "$($r.featureKey)" -match '^[a-zA-Z][a-zA-Z0-9._-]{0,39}$') { $o.featureKey = "$($r.featureKey)" }
+        if ($r.PSObject.Properties['featureKeys'] -and $r.featureKeys) {
+            $fk = [ordered]@{}; foreach ($p in @($r.featureKeys.PSObject.Properties)) { if ("$($p.Value)" -match '^[a-zA-Z][a-zA-Z0-9._-]{0,39}$') { $fk[$p.Name] = "$($p.Value)" } }
+            if ($fk.Count) { $o.featureKeys = $fk }
+        }
         if ($r.PSObject.Properties['sharedRunner'] -and $r.sharedRunner) { $o.sharedRunner = $r.sharedRunner }
         [pscustomobject]$o
     })
     [ordered]@{ version = $Rights.version; product = $Rights.product; code = $Rights.code; roles = $roles } | ConvertTo-Json -Depth 30
+}
+function Get-SitRightFeatureKey {
+    <# Pure (1.2.37, framework RIGHTS-1.7 / RIGHTS-LIVE-1 point 2). The optional component (featureKey) ONE right row of a
+       role in deploy/sit-identity-rights.json belongs to, '' = none (an 'always' row). A row named in the role's featureKeys
+       (by the row without its trailing [notes]) wins; else the role's own featureKey (every right of that identity). The
+       normalised hand-over shape (invardia-rights/1) writes such a row as when 'feature' + featureKey. #>
+    param([Parameter(Mandatory)]$Role, [Parameter(Mandatory)][AllowEmptyString()][string]$Row)
+    $bare = ("$Row" -replace '\s*\[[^\]]*\]', '').Trim()
+    if ($Role.PSObject.Properties['featureKeys'] -and $Role.featureKeys) {
+        $hit = @($Role.featureKeys.PSObject.Properties | Where-Object { $_.Name -eq $bare })
+        if ($hit) { return "$($hit[0].Value)" }
+    }
+    if ($Role.PSObject.Properties['featureKey'] -and "$($Role.featureKey)") { return "$($Role.featureKey)" }
+    ''
 }
 function Copy-SitShipFolder {
     # every file under -From (hidden ones too, as robocopy /E did), at the same relative paths under -To
@@ -180,4 +200,115 @@ function ConvertFrom-SitPublicTree {
     Set-Content -LiteralPath (Join-Path $OutDir 'VERSION') -Value $Version; Set-Content -LiteralPath (Join-Path $OutDir 'COMMIT') -Value $commit
     Set-Content -LiteralPath (Join-Path $OutDir 'whats-new.json') -Value ((Get-Content -LiteralPath $wn -Raw).TrimEnd("`r", "`n")) -Encoding utf8NoBOM
     [pscustomobject]@{ Version = $Version; Commit = $commit; Dir = (Resolve-Path -LiteralPath $OutDir).Path; Cloud = $cz; Agent = $az; LeftOut = @($left) }
+}
+
+# ---- the release archive's two layouts (ARCHIVE-READERS-BOTH, 1.2.37; framework SEC-LANE-1 / SEC-PATCH-PIPELINE-1) --------
+# Every reader of a release archive takes BOTH layouts, decided by what the VERIFIED archive holds - never a guess:
+#   nested - the zip of zips the release tool writes today: cloud-<v>.zip + agent-<v>.zip (+ VERSION, COMMIT, whats-new.json,
+#            image-only.json) at the root;
+#   flat   - the release tree at the root (or under one top folder): VERSION, COMMIT, src/, cloud/, deploy/ ... - the layout
+#            Invardia's file-by-file image-only check (IMAGEONLY-VERIFY-1) can compare; a Community release (the public
+#            source tree) is one. Its parts are built from its files by ConvertFrom-SitPublicTree (the same staging).
+# Both: the signature, SHA-256 and size checks first (unchanged), and every zip - the archive and each part - is unpacked only
+# through Expand-SitZipSafe: no entry with '..', a rooted path, a drive or stream colon, a control character, or a name twice.
+# The release tool keeps writing nested until 1.2.37's readers run on every install (DESIGN "The archive's two layouts").
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.ZipFile
+function Get-SitZipEntryRefusal {
+    <# Pure. One zip entry name -> $null, or why it is refused: no name, a control character, a colon (a drive or an NTFS
+       stream), rooted ('/' or '\' first), or a '..' segment (either slash is a separator). #>
+    param([AllowEmptyString()][AllowNull()][string]$Name)
+    if (-not $Name) { return 'an entry has no name' }
+    $show = ($Name -replace '[\x00-\x1f]', '?')
+    if ($Name -match '[\x00-\x1f]') { return "the entry '$show' has a control character" }
+    if ($Name.Contains(':')) { return "the entry '$show' has a colon (a drive or a stream)" }
+    if ($Name -match '^[\\/]') { return "the entry '$show' is an absolute path" }
+    if (@($Name -split '[\\/]') -contains '..') { return "the entry '$show' climbs out of its folder ('..')" }
+    $null
+}
+function Assert-SitZipEntries {
+    <# Every entry of the zip -Path is a plain relative path (Get-SitZipEntryRefusal) and no two entries name the same file
+       (case-insensitive, either slash). Throws in plain words otherwise - nothing is unpacked. -> the entry count #>
+    param([Parameter(Mandatory)][string]$Path)
+    $leaf = Split-Path -Leaf $Path
+    $z = try { [IO.Compression.ZipFile]::OpenRead($Path) } catch { throw "$leaf is not a zip ($($_.Exception.InnerException.Message ?? $_.Exception.Message))" }
+    try {
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($e in $z.Entries) {
+            $why = Get-SitZipEntryRefusal $e.FullName
+            if ($why) { throw "$leaf is refused: $why" }
+            if (-not $seen.Add(($e.FullName -replace '\\', '/').TrimEnd('/'))) { throw "$leaf is refused: it names '$($e.FullName)' twice" }
+        }
+        $z.Entries.Count
+    } finally { $z.Dispose() }
+}
+function Expand-SitZipSafe {
+    <# Unpacks the zip -Path into -DestinationPath (created; a file there is overwritten, as Expand-Archive -Force did) - after
+       Assert-SitZipEntries, and each entry's full path is checked again to lie under the destination before it is written.
+       A '\' in an entry name is a folder separator on every OS (a zip written on Windows reads the same on Linux). #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$DestinationPath)
+    $null = Assert-SitZipEntries -Path $Path
+    New-Item -ItemType Directory -Force -Path $DestinationPath | Out-Null
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $dest = [IO.Path]::GetFullPath($DestinationPath).TrimEnd('\', '/') + $sep
+    $cmp = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $z = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        foreach ($e in $z.Entries) {
+            $rel = $e.FullName -replace '\\', '/'
+            $full = [IO.Path]::GetFullPath([IO.Path]::Combine($dest, ($rel -replace '/', $sep)))
+            if (-not $full.StartsWith($dest, $cmp)) { throw "$(Split-Path -Leaf $Path) is refused: the entry '$($e.FullName)' lands outside $DestinationPath" }
+            if ($rel.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $full | Out-Null; continue }
+            New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($full)) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $full, $true)
+        }
+    } finally { $z.Dispose() }
+}
+function Get-SitReleaseLayout {
+    <# The layout of an expanded, VERIFIED release archive (-Dir) of -Version (reads names only). Never a guess:
+         nested - cloud-<v>.zip AND agent-<v>.zip at the root, no other part zip, and no release tree folder (src/, cloud/,
+                  deploy/) at the root;
+         flat   - a release tree: VERSION at the root (or in the one top folder) with src/, cloud/ or deploy/ beside it, and
+                  no part zip at the root (its completeness is ConvertFrom-SitPublicTree's check).
+       Throws in plain words otherwise: both at once (mixed), one part without the other or a part of another version
+       (broken), neither. -Name: the archive's name for the words. -> { Layout = 'nested' | 'flat'; Root = the folder that
+       holds the release's own files (VERSION, COMMIT, image-only.json) } #>
+    param([Parameter(Mandatory)][string]$Dir, [Parameter(Mandatory)][string]$Version, [string]$Name = 'the release archive')
+    $want = @("cloud-$Version.zip", "agent-$Version.zip")
+    $parts = @(Get-ChildItem -LiteralPath $Dir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloud|agent)-.+\.zip$' } | ForEach-Object Name)
+    $root = Get-SitPublicTreeRoot -Dir $Dir
+    $treeAt = { param($d) $d -and @('src', 'cloud', 'deploy' | Where-Object { Test-Path -LiteralPath (Join-Path $d $_) -PathType Container }).Count -gt 0 }
+    $tree = & $treeAt $root
+    if ($parts.Count -and ($tree -or (& $treeAt $Dir))) { throw "$Name holds BOTH layouts ($($parts -join ', ') and a release tree) - a mixed archive is refused" }
+    if ($tree) { return [pscustomobject]@{ Layout = 'flat'; Root = $root } }
+    if (-not $parts.Count) { throw "$Name is neither layout: it has no cloud-$Version.zip and agent-$Version.zip (the zip of zips) and no release tree (VERSION with src/, cloud/, deploy/) - refused" }
+    $other = @($parts | Where-Object { $_ -notin $want })
+    if ($other.Count) { throw "$Name is a broken zip of zips: $($other -join ', ') is not a part of $Version - refused" }
+    foreach ($w in $want) { if ($w -notin $parts) { throw "$Name is a broken zip of zips: it has no $w - refused" } }
+    [pscustomobject]@{ Layout = 'nested'; Root = $Dir }
+}
+function New-SitFlatReleaseStage {
+    <# The FLAT release tree (ARCHIVE-READERS-BOTH; the build's internal layout option, off by default): from -SourceDir (a
+       `git archive` of the commit) into -StageDir, every file the two parts are built from - the release allow-list
+       (Select-SitShippedPaths; the rights file as shipped) and the part folders (cloud/jobs, the modules, the runner, the
+       CLI, jobs/scripts) - plus LICENSE and COMMIT. ConvertFrom-SitPublicTree builds the SAME cloud-<v>.zip / agent-<v>.zip
+       from it as the nested build. The caller adds whats-new.json / image-only.json. -> the staged relative paths #>
+    param([Parameter(Mandatory)][string]$SourceDir, [Parameter(Mandatory)][string]$StageDir,
+          [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(\.\d+)?$')][string]$Version, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$Commit)
+    $vf = Join-Path $SourceDir 'VERSION'
+    $sv = if (Test-Path -LiteralPath $vf -PathType Leaf) { "$(Get-Content -LiteralPath $vf -TotalCount 1)".Trim() } else { '' }
+    if ($sv -ne $Version) { throw "the source's VERSION is '$sv', not $Version - the flat tree's VERSION is the signed version" }
+    if ((Test-Path -LiteralPath $StageDir) -and @(Get-ChildItem -LiteralPath $StageDir -Force).Count) { throw "-StageDir $StageDir is not empty" }
+    $all = @(Get-ChildItem -LiteralPath $SourceDir -Recurse -File -Force | ForEach-Object { [IO.Path]::GetRelativePath($SourceDir, $_.FullName) -replace '\\', '/' })
+    $folders = @(foreach ($pt in 'cloud', 'agent') { foreach ($pair in $script:SitPartFolders[$pt]) { $pair[0] } }) | Select-Object -Unique
+    $take = @(@(Select-SitShippedPaths $all) + @($all | Where-Object { $p = $_; $p -eq 'LICENSE' -or @($folders | Where-Object { $p.StartsWith("$_/") }).Count }) | Sort-Object -Unique)
+    $rights = ConvertTo-SitShippedRights (Get-Content -LiteralPath (Join-Path $SourceDir 'deploy/sit-identity-rights.json') -Raw | ConvertFrom-Json)
+    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+    foreach ($p in $take) {
+        $to = Join-Path $StageDir $p
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
+        if ($p -eq 'deploy/sit-identity-rights.json') { Set-Content -LiteralPath $to -Value $rights -Encoding utf8NoBOM }
+        else { Copy-Item -LiteralPath (Join-Path $SourceDir $p) -Destination $to }
+    }
+    Set-Content -LiteralPath (Join-Path $StageDir 'COMMIT') -Value $Commit
+    @($take + 'COMMIT')
 }

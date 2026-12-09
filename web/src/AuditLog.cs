@@ -28,7 +28,7 @@ public static class AuditLog {
         "release.apply", "release.hold", "release.force.start", "release.force.end",
         "imagepatch.request", "imagepatch.released", "imagepatch.rolledback", "imagepatch.failed", "imagepatch.gaveup", "imagepatch.skip", "imagepatch.notinstalled", "image.prune", "imageprune.switch",
         "licence.request", "licence.reject", "licence.install", "installkey.claim",
-        "support.open", "support.close", "support.close.unrecorded", "support.close.sessions", "support.refused", "support.request.open", "support.request.close",
+        "support.open", "support.close", "support.close.unrecorded", "support.close.sessions", "support.refused", "support.request.open", "support.request.close", "support.setting",
         "run.interrupted",
         "legacy.event",
     ];

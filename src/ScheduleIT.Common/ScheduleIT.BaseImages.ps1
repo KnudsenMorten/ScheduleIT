@@ -31,8 +31,12 @@ $script:SitBaseImageParts = @(
 )
 # THE ONE TABLE digest -> Microsoft's versions of that image (linux/amd64 config: DOTNET_VERSION / DOTNET_SDK_VERSION), for
 # the heartbeat's Update.runningImages (1.2.31 (n): the .NET version of a recorded base). Every digest a shipped Dockerfile pins MUST be here (a test holds it):
-# an image patch that bumps a FROM digest adds its line in the same commit. Read from mcr.microsoft.com 2026-12-07.
+# an image patch that bumps a FROM digest adds its line in the same commit. Read from mcr.microsoft.com 2026-12-07; the
+# 10.0.16 lines (image patch 1.2.36.1, merged forward to 1.2.37) read 2026-12-08. Older lines stay: installs on an older
+# base still report their version from here.
 $script:SitBaseImageVersions = @{
+    'sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd' = @{ image = 'dotnet/sdk:10.0-noble'; dotnet = '10.0.16'; sdk = '10.0.405'; published = '2026-12-08' }
+    'sha256:ec3eec864c197dc642d95cb0c5439cf4c8b8b2d12a1de3d93438580f3dace63e' = @{ image = 'dotnet/aspnet:10.0-noble-chiseled-extra'; dotnet = '10.0.16'; sdk = ''; published = '2026-12-08' }
     'sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff' = @{ image = 'dotnet/sdk:10.0-noble'; dotnet = '10.0.15'; sdk = '10.0.404'; published = '2026-12-03' }
     'sha256:34effe1dcde0312696c4d45bcb8782f8b3f8dbc7b05510e4c80b3d7ba23252b6' = @{ image = 'dotnet/aspnet:10.0-noble-chiseled-extra'; dotnet = '10.0.15'; sdk = ''; published = '2026-12-02' }
 }
@@ -52,6 +56,56 @@ foreach ($sitHist in @(
     if (-not $script:SitBaseImageVersions.ContainsKey($sitHist.d)) { $script:SitBaseImageVersions[$sitHist.d] = @{ image = $sitHist.image; dotnet = $sitHist.dotnet; sdk = $sitHist.sdk; published = $sitHist.published } }
 }
 Remove-Variable sitHist
+
+# ---- how a person reads an IMAGE update (1.2.37, SEC-LANGUAGE-1 part 1; owner 2026-12-08: "img sec img must never be
+# referenced to an int solution number") - Microsoft's image + version + Microsoft's release time, NEVER the four-part
+# <base>.N, which stays a machine field (version keys, tags, task ids) -----------------------------------------------------
+$script:SitFourPartRx = '(?<![\d.])\d+\.\d+\.\d+\.\d+(?!\.?\d)'   # a sentence's full stop may follow it
+function Find-SitFourPartNumber {
+    <# Pure. The four-part numbers (like 1.2.36.1) in -Text: what a person-read text about an image update must never carry. #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    @([regex]::Matches("$Text", $script:SitFourPartRx) | ForEach-Object { $_.Value })
+}
+function Get-SitImageDiffDigests {
+    <# Pure. The base digests an image-only release moves TO: the FROM lines its imageDiff adds (image-only.json, New-SitImageDiff:
+       { files: [{ path, removed, added }] }), in order, unique. #>
+    param($ImageDiff)
+    $seen = [System.Collections.Generic.List[string]]::new()
+    $get = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { if ($o.Contains($k)) { $o[$k] } } elseif ($o -and $o.PSObject.Properties[$k]) { $o.$k } }   # strict-mode safe
+    foreach ($f in @(& $get $ImageDiff 'files')) {
+        if (-not $f) { continue }
+        foreach ($l in @(& $get $f 'added')) { if ("$l" -match '^\s*FROM\s+\S+@(sha256:[0-9a-f]{64})' -and -not $seen.Contains($Matches[1])) { $seen.Add($Matches[1]) } }
+    }
+    @($seen)
+}
+function Get-SitImageUpdateName {
+    <# Pure. The name of an image update as a person reads it, from the Microsoft base digests it moves to (-Digests) and the
+       one digest table (-Versions): "Microsoft's .NET 10.0.16 images dotnet/sdk:10.0-noble and
+       dotnet/aspnet:10.0-noble-chiseled-extra (released by Microsoft 2026-12-08)". A digest not in the table is named by its
+       image (-Names: digest -> 'repo:tag', when known) and the first 12 hex of the digest - never a guessed version. '' when
+       no digest is given. Never a ScheduleIT version. #>
+    param([AllowEmptyCollection()][string[]]$Digests = @(), [hashtable]$Names = @{}, [hashtable]$Versions = $script:SitBaseImageVersions)
+    $ds = @($Digests | Where-Object { "$_" -match '^sha256:[0-9a-f]{64}$' } | Select-Object -Unique)
+    if (-not $ds) { return '' }
+    $known = @($ds | Where-Object { $Versions.ContainsKey($_) } | ForEach-Object { $Versions[$_] })
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($g in @($known | Group-Object { "$($_.dotnet)" })) {
+        $imgs = @($g.Group | ForEach-Object { "$($_.image)" } | Select-Object -Unique)
+        $when = @($g.Group | ForEach-Object { "$($_.published)" } | Where-Object { $_ } | Sort-Object -Unique)
+        $parts.Add("Microsoft's .NET $($g.Name) image$(if ($imgs.Count -gt 1) { 's' }) $($imgs -join ' and ')$(if ($when) { " (released by Microsoft $($when -join ' and '))" })")
+    }
+    foreach ($d in @($ds | Where-Object { -not $Versions.ContainsKey($_) })) {
+        $n = if ($Names.ContainsKey($d)) { "$($Names[$d])" -replace '^mcr\.microsoft\.com/', '' } else { 'base image' }
+        $parts.Add("Microsoft's $n ($($d.Substring(7, 12)))")
+    }
+    $parts -join '; '
+}
+function Get-SitImageUpdateLabel {
+    <# Pure. "the image update to <Get-SitImageUpdateName>" - or "the image update" when the name is not known (an older
+       record). For the lines, audits and records a person reads about an image-only release. #>
+    param([AllowEmptyString()][AllowNull()][string]$Name)
+    if ("$Name".Trim()) { "the image update to $("$Name".Trim())" } else { 'the image update' }
+}
 
 function Get-SitBaseImagePins {
     <# Pure. The base image each part is BUILT on by these Dockerfiles (-Dockerfiles @{ 'cloud/Dockerfile' =

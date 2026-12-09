@@ -1,7 +1,7 @@
 # The image of caj-sit-imagepatch (sit-imagepatch). Framework IMAGE-PATCH-1: FROM dotnet/sdk:10.0-noble BY DIGEST (the
 # same digest as cloud/Dockerfile; pwsh 7.6, tar). Built by deploy/Deploy-SitImagePatchJob.ps1 in ACR, never on a workstation;
 # the context holds only ScheduleIT.Common, the entry and VERSION, never the repository.
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd
 # OS security updates at build (Invardia rule 2026-12-08, all products): every build takes Ubuntu's pending updates
 # (apt-get upgrade only, no package is added), so the image carries noble-security's fixes before Microsoft's base does.
 # 1.2.32.1: Defender High on the util-linux family (bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux),

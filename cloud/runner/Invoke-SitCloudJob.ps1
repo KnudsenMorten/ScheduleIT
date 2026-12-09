@@ -78,7 +78,7 @@ try {
         $part = Get-SitSignedPart -Pointer $rel -Part cloud -Account $acct -OutDir (Join-Path ([IO.Path]::GetTempPath()) "sit-rel-$($rel.version)") -Auth $auth
         $zip = $part.Zip; $how = "Invardia signature + SHA-256 checked, sequence $($part.Sequence)"
         $dir = Join-Path ([IO.Path]::GetTempPath()) "sit-code-$($rel.version)"
-        Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+        Expand-SitZipSafe -Path $zip -DestinationPath $dir   # no entry outside its folder (ARCHIVE-READERS-BOTH, 1.2.37)
         $root = $dir
         Out ('[{0}] [INFO] [scheduleit] job code {1} ({2})' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $rel.version, $how)
     }

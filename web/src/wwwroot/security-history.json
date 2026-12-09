@@ -1,8 +1,8 @@
 {
-  "note": "Security image patches from before the release timeline was recorded (2026-11-29), recorded afterwards from the release history. Newest first.",
+  "note": "Security image patches from before the release timeline was recorded (2026-11-29), recorded afterwards from the release history. Newest first. 'version' is a machine key only: the page names each patch by Microsoft's image, its .NET version and Microsoft's release date.",
   "patches": [
-    { "task": "56C4CB72", "version": "1.1.0.3", "liveUtc": "2026-11-26", "parts": "Portal (runtime)", "image": "dotnet/aspnet:10.0-noble-chiseled-extra", "digest": "sha256:c8dd08a50d8f" },
-    { "task": "7545BF3B", "version": "1.1.0.2", "liveUtc": "2026-11-23T17:35:00Z", "parts": "Cloud jobs and portal (build)", "image": "dotnet/sdk:10.0-noble", "digest": "sha256:8c6edfb26c85" },
-    { "task": "AA1A2845", "version": "1.1.0.1", "liveUtc": "2026-11-23T13:38:00Z", "parts": "Cloud jobs and portal (build)", "image": "dotnet/sdk:10.0-noble", "digest": "sha256:2b1e13a22e46" }
+    { "task": "56C4CB72", "version": "1.1.0.3", "liveUtc": "2026-11-26", "parts": "Portal (runtime)", "image": "dotnet/aspnet:10.0-noble-chiseled-extra", "dotnet": "10.0.15", "published": "2026-11-24", "digest": "sha256:c8dd08a50d8f" },
+    { "task": "7545BF3B", "version": "1.1.0.2", "liveUtc": "2026-11-23T17:35:00Z", "parts": "Cloud jobs and portal (build)", "image": "dotnet/sdk:10.0-noble", "dotnet": "10.0.15", "published": "2026-11-23", "digest": "sha256:8c6edfb26c85" },
+    { "task": "AA1A2845", "version": "1.1.0.1", "liveUtc": "2026-11-23T13:38:00Z", "parts": "Cloud jobs and portal (build)", "image": "dotnet/sdk:10.0-noble", "dotnet": "10.0.15", "published": "2026-11-23", "digest": "sha256:2b1e13a22e46" }
   ]
 }

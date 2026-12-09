@@ -44,6 +44,11 @@ $acrName = $base.registry.Split('.')[0]; $acrId = "$rgId/providers/Microsoft.Con
 # the wake: the vendor's install on Invardia's queue (its values in deploy\internal\SitInternalInstall.ps1), a customer's on its own
 $iv = if ($customer) { $null } else { Get-SitInternalValues }
 if (-not $EnvironmentId) { $EnvironmentId = if ($customer) { "$($base.environmentId)" } else { "/subscriptions/$($base.subscriptionId)/resourceGroups/$($iv.EventsEnvironmentRg)/providers/Microsoft.App/managedEnvironments/$($iv.EventsEnvironmentName)" } }
+# INTERNAL-VIA-SUPPORT (Invardia ruling 2026-12-08): the deploy identity holds what the Support app holds at a customer install
+# - rights in the install's resource group - plus, at the internal install only, the ONE join right on Invardia's environment
+# cae-invardia (owner decision cf06e931, granted by Invardia 2026-12-08; lane l36d): the internal default runs there. Any other
+# environment outside rg-sit is refused before any write
+if (-not (Test-SitJobEnvironmentAllowed -Profile $inst -EnvironmentId "$EnvironmentId" -ResourceGroupId $rgId)) { throw (Get-SitJobEnvironmentRefusal -What 'caj-sit-imagepatch' -EnvironmentId "$EnvironmentId") }
 $id = $base.identities.'id-sit-imagepatch'
 if (-not $id.clientId) { throw "id-sit-imagepatch is not in $($inst.FactsLabel) - run deploy\Deploy-ScheduleITBase.ps1 -Install $($inst.Name) first (it creates the identity and its rights)" }
 $role = $rights.roles | Where-Object role -eq 'image-patch'

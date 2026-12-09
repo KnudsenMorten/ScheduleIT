@@ -168,7 +168,9 @@ function Update-Agent {
     $myRing = "$(Get-Content (Join-Path $here 'RING') -TotalCount 1 -ErrorAction SilentlyContinue)".Trim()
     if ($myRing -eq "$($part.Ring)" -and $part.Sequence -lt $mySeq) { Log "update $($rel.version) REFUSED: signed sequence $($part.Sequence) is lower than the installed $mySeq (ring $myRing)" 'ERROR'; return }
     $zip = $part.Zip; $h = $part.Sha256
-    Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'x') -Force
+    # no entry outside its folder (ARCHIVE-READERS-BOTH, 1.2.37): a refused part is never copied over the agent
+    try { Expand-SitZipSafe -Path $zip -DestinationPath (Join-Path $tmp 'x') }
+    catch { Log "update $($rel.version) REFUSED: $($_.Exception.Message)" 'ERROR'; return }
     # a Community agent part has no jobs\ folder (the public tree holds no server job scripts, l31): the install's own jobs\
     # folder - an allowed script root - is then kept, never mirrored away
     $xd = if (Test-Path -LiteralPath (Join-Path (Join-Path $tmp 'x') 'jobs') -PathType Container) { @() } else { @('/XD', (Join-Path $here 'jobs')) }

@@ -102,7 +102,7 @@ function Invoke-SitProPull {
     }
     $m = Test-SitSignedManifest -ManifestB64 "$($ans.manifestB64)" -Signature "$($ans.signature)" -KeyId "$($ans.keyId)" @kp
     $ver = "$($m.version)"; $seq = [long]$m.sequence
-    $script:SitLastPull = [pscustomobject]@{ Result = ''; Version = $ver; Sequence = $seq; Answer = $ans; Marker = $null; RanBefore = '' }
+    $script:SitLastPull = [pscustomobject]@{ Result = ''; Version = $ver; Sequence = $seq; Answer = $ans; Marker = $null; RanBefore = ''; Why = '' }
     # an answer's own (unsigned) fields must say what the signed manifest says (as SI): never a mixed answer
     foreach ($k in 'version', 'sha256', 'size', 'sequence') {
         $top = $ans.PSObject.Properties[$k]; $sig = $m.PSObject.Properties[$k]
@@ -131,7 +131,7 @@ function Invoke-SitProPull {
         try {
             $pm = Test-SitSignedManifest -ManifestB64 "$($p.signed.manifestB64)" -Signature "$($p.signed.signature)" -KeyId "$($p.signed.keyId)" @kpAny
             $pr = "$($pm.PSObject.Properties['ring'] ? $pm.ring : '')"; $pk = "$($pm.kind)"
-            $r = @{ seq = 0L; ver = "$($p.version)"; signedVer = "$($pm.version)"; kind = $pk }
+            $r = @{ seq = 0L; ver = "$($p.version)"; signedVer = "$($pm.version)"; kind = $pk; ring = $pr }
             if ($pk -ne $kp['Kind']) { Write-SitLog "$chan`: $name is a '$pk' release of the other channel - its sequence does not count here" WARN; return $r }
             if ($pr -ne $mRing) { Write-SitLog "$chan`: $name is a ring '$pr' release, this install pulls ring $Ring - written again" WARN; return $r }
             $r.seq = [long]$pm.sequence; $r
@@ -143,26 +143,73 @@ function Invoke-SitProPull {
     if ($seq -lt $curSeq) { throw "REFUSED $ver ring $Ring sequence $seq - lower than the applied $curSeq of the same ring" }
     # a release of the OTHER channel is applied: its sequence says nothing here, so its signed VERSION decides - an offered
     # version lower than it is refused (a rollback across channels). Within one channel a signed rollback stays possible:
-    # a NEW, higher sequence naming an older version (framework UPDATE-1.2).
+    # a NEW, higher sequence naming an older version (framework UPDATE-1.2) - since 1.2.36 only with `rollback: true` in the
+    # signed manifest (ROLLBACK-MARK-1, below).
     $cmpVer = { param($x) $y = "$x" -replace '-dirty$', ''; if ($y -match '^\d+(\.\d+){2,3}$') { [version]$y } else { $null } }
+    # ROLLBACK-OUTCOME-AHEAD (framework §12.11e ROLLBACK-MARK-1 (c), 1.2.37): a LOWER version without the signed mark, or a
+    # version that cannot be compared, is NOT installed and NOT a failure: the install stays put and the pull ENDS with the
+    # outcome 'ahead' (the install runs a newer version than the one offered) or 'unparseable' (a version that cannot be
+    # compared) - the updater run succeeds. Reported: audited as release.hold (outcome refused) ONCE per offered version +
+    # reason (releases/pull-state.json, Save-SitPullOutcome - never the same row every 15 minutes), a WARN line every run,
+    # and the heartbeat's Update block (New-SitUplinkHeartbeat: lastUpdaterResult nothing-to-do, available = the offer).
+    $stayPut = {
+        param([string]$Outcome, [string]$Why)
+        $new = Save-SitPullOutcome -Account $Account -Auth $Auth -Outcome $Outcome -Version $ver -Sequence $seq -Why $Why
+        if ($new) { & $Audit 'release.hold' "REFUSED $ver sequence $seq - $Why (ROLLBACK-MARK-1)" @{ Target = "release|$ver"; Outcome = 'refused' } }
+        Write-SitLog "$chan`: REFUSED $ver ring $Ring sequence $seq - $Why (ROLLBACK-MARK-1) - this install stays on the release it runs ($Outcome$(if (-not $new) { '; audited when first offered' }))" WARN
+        $script:SitLastPull.Result = $Outcome; $script:SitLastPull.Why = $Why
+        $Outcome
+    }
+    $ended = { param([string]$Outcome) $null = Save-SitPullOutcome -Account $Account -Auth $Auth -Outcome $Outcome -Version $ver -Sequence $seq; $script:SitLastPull.Result = $Outcome; $Outcome }
     foreach ($now in @($cloudNow, $canaryNow)) {
         if ($now.kind -and $now.kind -ne $kp['Kind'] -and (& $cmpVer $now.signedVer) -and (& $cmpVer $ver) -and (& $cmpVer $ver) -lt (& $cmpVer $now.signedVer)) {
-            throw "REFUSED $ver from the $chan - lower than the applied signed $($now.signedVer) of the other channel"
+            return (& $stayPut 'ahead' "lower than the applied signed $($now.signedVer) of the other channel")
         }
     }
-    if ($seq -eq $curSeq -and $canaryNow.seq -ge $seq) { Write-SitLog "$chan`: $ver (sequence $seq) is applied"; $script:SitLastPull.Result = 'applied'; return 'applied' }
+    if ($seq -eq $curSeq -and $canaryNow.seq -ge $seq) { Write-SitLog "$chan`: $ver (sequence $seq) is applied"; return (& $ended 'applied') }
+    # ROLLBACK-MARK-1 (framework §12.11e, 1.2.36): within one channel a signed version LOWER than the applied signed one is
+    # taken only when the signed manifest says `rollback: true`. Without it: REFUSED - the install stays put with the
+    # outcome 'ahead' (ROLLBACK-OUTCOME-AHEAD above; until 1.2.37 the run failed every 15 minutes); with it: applied, and
+    # said and audited as a rollback. Only a pointer's OWN verified signature counts - an unsigned pointer can never block a
+    # release.
+    # Item 2 (Invardia, framework §12.11e): (a) an offered version, or an applied signed version, that does not parse as
+    # x.y.z or x.y.z.w (a '-dirty' suffix stripped) is REFUSED the same way, outcome 'unparseable' - what cannot be compared
+    # is never installed; (b) a ring change to a ring serving a LOWER version follows the same rule: the applied signed
+    # version of the same channel counts whatever its ring. The applied version is the HIGHER of the verified signed
+    # versions of cloud-latest.json and latest-canary.json (review round 1 L-A1: an unsigned cloud pointer cannot switch the
+    # check off).
+    if (-not (& $cmpVer $ver)) { return (& $stayPut 'unparseable' "the offered version '$ver' is not x.y.z or x.y.z.w, so it cannot be compared with the applied one") }
+    $applied = $null
+    foreach ($pn in @(@{ name = 'cloud-latest.json'; now = $cloudNow }, @{ name = 'latest-canary.json'; now = $canaryNow })) {
+        $n = $pn.now
+        if (-not $n.signedVer) { continue }   # no verified signature: never counts
+        $nv = & $cmpVer $n.signedVer
+        if (-not $nv) { return (& $stayPut 'unparseable' "the applied signed version '$($n.signedVer)' ($($pn.name)) is not x.y.z or x.y.z.w, so the offer cannot be compared with it") }
+        if ($n.kind -ne $kp['Kind']) { continue }   # the other channel: the cross-channel rule above
+        if (-not $applied -or $nv -gt $applied.v) { $applied = @{ v = $nv; ver = $n.signedVer; name = $pn.name; ring = "$($n['ring'])" } }
+    }
+    $isRollback = $false
+    if ($applied -and (& $cmpVer $ver) -lt $applied.v) {
+        $rbp = $m.PSObject.Properties['rollback']
+        $from = if ($applied.ring -and $applied.ring -ne $mRing) { " ($($applied.name), ring $($applied.ring): a ring change to ring $Ring)" } else { '' }
+        if (-not ($rbp -and "$($rbp.Value)" -eq 'true')) {
+            return (& $stayPut 'ahead' "lower than the applied signed $($applied.ver)$from of the same channel, and the signed manifest does not carry rollback: true")
+        }
+        $isRollback = $true
+        Write-SitLog "$chan`: $ver is a signed ROLLBACK from $($applied.ver)$from (sequence $seq, rollback: true)" WARN
+    }
     $ms = $m.PSObject.Properties['manualStep']
     if ($ms -and "$($ms.Value)".Trim()) {
         Write-SitLog "$chan`: $ver HELD - it needs a manual step first: $("$($ms.Value)".Trim())" WARN
         & $Audit 'release.hold' "$ver sequence $seq needs a manual step: $("$($ms.Value)".Trim())" @{ Target = "release|$ver"; Outcome = 'held' }
-        $script:SitLastPull.Result = 'held'; return 'held'
+        return (& $ended 'held')
     }
     # minFromVersion (signed): an install older than it cannot take this release directly - held, said
     $mf = $m.PSObject.Properties['minFromVersion']; $cv = $curVer -replace '-dirty$', ''
     if ($mf -and "$($mf.Value)" -match '^\d+(\.\d+){2,3}$' -and $cv -match '^\d+(\.\d+){2,3}$' -and [version]$cv -lt [version]"$($mf.Value)") {
         Write-SitLog "$chan`: $ver HELD - it needs at least $($mf.Value) installed first (this install runs $curVer)" WARN
         & $Audit 'release.hold' "$ver sequence $seq needs at least $($mf.Value) first; installed $curVer" @{ Target = "release|$ver"; Outcome = 'held' }
-        $script:SitLastPull.Result = 'held'; return 'held'
+        return (& $ended 'held')
     }
 
     Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $WorkDir | Out-Null
@@ -173,23 +220,28 @@ function Invoke-SitProPull {
         $d = Invoke-WebRequest -Uri $url -OutFile $a -SkipHttpErrorCheck -PassThru -TimeoutSec 300
         if ([int]$d.StatusCode -ne 200) { throw "archive download HTTP $([int]$d.StatusCode)" }
         Assert-SitArchive -Path $a -Manifest $m
-        $x = Join-Path $WorkDir 'x'; Expand-Archive -LiteralPath $a -DestinationPath $x -Force
-        # the folder holding the parts: a Pro package carries them; a Community release IS the public source tree (framework
-        # PUB-6) - its parts are built from the files of the archive just checked (ConvertFrom-SitPublicTree, l31)
+        # ARCHIVE-READERS-BOTH (1.2.37): unpacked with no entry outside its folder, then the layout decided - never guessed
+        $x = Join-Path $WorkDir 'x'; Expand-SitZipSafe -Path $a -DestinationPath $x
+        $lay = Get-SitReleaseLayout -Dir $x -Version $ver -Name $archive
+        # the folder holding the parts: the zip of zips carries them; a FLAT release (a Community release IS the public source
+        # tree, framework PUB-6; a Pro release from the release after 1.2.37) has its parts built from the files of the
+        # archive just checked (ConvertFrom-SitPublicTree, l31)
         $px = $x
-        if ($Source -eq 'community' -and -not (Test-Path -LiteralPath (Join-Path $x "cloud-$ver.zip") -PathType Leaf) -and (Get-SitPublicTreeRoot -Dir $x)) {
+        if ($lay.Layout -eq 'flat') {
             $px = Join-Path $WorkDir 'parts'
             $null = ConvertFrom-SitPublicTree -TreeDir $x -OutDir $px -Version $ver
-            Write-SitLog "$chan`: $archive is the public source tree - its cloud and agent parts were built from it"
+            Write-SitLog "$chan`: $archive is a flat release tree - its cloud and agent parts were built from it"
         }
         $parts = @{}
         foreach ($p in 'cloud', 'agent') {
             $f = Join-Path $px "$p-$ver.zip"
             if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "$archive has no $p-$ver.zip" }
+            $null = Assert-SitZipEntries -Path $f   # no entry outside its folder, before anything is written (both layouts)
             $parts[$p] = @{ path = $f; name = "$p-$ver-s$seq.zip"; sha256 = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash }
         }
-        # an IMAGE-ONLY release (1.2.23): image-only.json inside the verified archive (the release tool writes it)
-        $io = Join-Path $x 'image-only.json'; if (Test-Path -LiteralPath $io -PathType Leaf) { $script:SitLastPull.Marker = Get-SitImageOnlyMarker -Text (Get-Content -LiteralPath $io -Raw) -Version $ver }
+        # an IMAGE-ONLY release (1.2.23): image-only.json inside the verified archive (the release tool writes it), at the
+        # root of either layout
+        $io = Join-Path $lay.Root 'image-only.json'; if (Test-Path -LiteralPath $io -PathType Leaf) { $script:SitLastPull.Marker = Get-SitImageOnlyMarker -Text (Get-Content -LiteralPath $io -Raw) -Version $ver }
         $commit = if (Test-Path (Join-Path $px 'COMMIT')) { "$(Get-Content (Join-Path $px 'COMMIT') -TotalCount 1)".Trim() } else { '' }
         if ($commit -notmatch '^[0-9a-f]{7,40}$') { $commit = '' }
 
@@ -203,12 +255,48 @@ function Invoke-SitProPull {
         Set-SitBlob -Account $Account -Container releases -Name 'cloud-latest.json' -Content (& $ptr 'cloud') -Auth $Auth | Out-Null
     } finally { Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue }
     $what = if ($curVer) { "$curVer -> $ver" } else { $ver }
-    & $Audit 'release.apply' "Invardia $chan`: $what (sequence $seq, ring $($m.ring)$(if ($commit) { ", commit $commit" })): cloud job code now, the agent to the canary" @{ Target = "release|$ver"; Before = @{ version = "$curVer" }; After = @{ version = $ver; sequence = $seq; commit = $commit; channel = $chan } }
-    Write-SitLog "$chan`: release $what applied (sequence $seq, signature + SHA-256 checked) - cloud job code from the next run; the agent on the canary pointer" OK
-    $script:SitLastPull.Result = 'applied-new'; $script:SitLastPull.RanBefore = "$curVer"
-    'applied-new'
+    $rbWord = if ($isRollback) { 'ROLLBACK ' } else { '' }
+    $after = [ordered]@{ version = $ver; sequence = $seq; commit = $commit; channel = $chan }; if ($isRollback) { $after.rollback = $true }
+    & $Audit 'release.apply' "Invardia $chan`: $rbWord$what (sequence $seq, ring $($m.ring)$(if ($commit) { ", commit $commit" })$(if ($isRollback) { ', signed rollback: true' })): cloud job code now, the agent to the canary" @{ Target = "release|$ver"; Before = @{ version = "$curVer" }; After = $after }
+    Write-SitLog "$chan`: $($rbWord.ToLowerInvariant())release $what applied (sequence $seq, signature + SHA-256 checked) - cloud job code from the next run; the agent on the canary pointer" OK
+    $script:SitLastPull.RanBefore = "$curVer"
+    & $ended 'applied-new'
 }
 function Get-SitLastPull { $script:SitLastPull }   # what the last Invoke-SitProPull of this process saw (the image-only step, 1.2.23)
+
+# ---- ROLLBACK-OUTCOME-AHEAD (1.2.37): the updater's last stay-put outcome, releases/pull-state.json ----------------------
+# { outcome 'ahead' | 'unparseable' | <the outcome that ended it>, version, sequence, why, sinceUtc }. Written by
+# Invoke-SitProPull after a VERIFIED manifest only (a 204 or no channel leaves it as it is); read by the watcher for the
+# heartbeat's Update block (New-SitUplinkHeartbeat -PullState).
+$script:SitPullStateBlob = 'pull-state.json'
+$script:SitStayPutOutcomes = @('ahead', 'unparseable')
+function Read-SitPullState {
+    # the recorded pull state, or $null (none, unreadable, or not this file's shape - never a guess)
+    param([Parameter(Mandatory)][string]$Account, [hashtable]$Auth = @{ Kind = 'Auto' })
+    try {
+        $b = Get-SitBlob -Account $Account -Container releases -Name $script:SitPullStateBlob -Auth $Auth
+        if (-not $b -or -not "$($b.Content)".Trim()) { return $null }
+        $j = $b.Content | ConvertFrom-Json
+        if ($j -and $j.PSObject.Properties['outcome'] -and $j.PSObject.Properties['version']) { return $j }
+    } catch { }
+    $null
+}
+function Save-SitPullOutcome {
+    <# Records what a verified pull decided. A stay-put outcome (ahead / unparseable) is written ONCE per offered version +
+       reason and returns $true when it is new - the caller audits it then; $false when it was recorded before (no second
+       audit row every 15 minutes). Any other outcome writes only to END a recorded stay-put (so the same refusal later is
+       new again) and returns $false. A failed read counts as new; a failed write is said and never fails the pull. #>
+    param([Parameter(Mandatory)][string]$Account, [hashtable]$Auth = @{ Kind = 'Auto' }, [Parameter(Mandatory)][string]$Outcome,
+          [string]$Version = '', [long]$Sequence = 0, [string]$Why = '')
+    $was = Read-SitPullState -Account $Account -Auth $Auth
+    $stay = $Outcome -in $script:SitStayPutOutcomes
+    if ($stay -and $was -and "$($was.outcome)" -eq $Outcome -and "$($was.version)" -eq $Version -and "$($was.why)" -eq $Why) { return $false }
+    if (-not $stay -and -not ($was -and "$($was.outcome)" -in $script:SitStayPutOutcomes)) { return $false }
+    $rec = [ordered]@{ outcome = $Outcome; version = $Version; sequence = $Sequence; why = $Why; sinceUtc = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+    try { Set-SitBlob -Account $Account -Container releases -Name $script:SitPullStateBlob -Content ($rec | ConvertTo-Json -Compress) -Auth $Auth | Out-Null }
+    catch { Write-SitLog "the pull outcome '$Outcome' could not be recorded in releases/$($script:SitPullStateBlob) ($(("$($_.Exception.Message)" -split "`n")[0]))$(if ($stay) { ' - it is audited again on the next run' })" WARN }
+    $stay
+}
 
 # ---- the ring this install updates from (framework RING-AUTHORITY-1, owner 2026-11-30 "Invardia's record (Recommended)") --
 # Invardia's RECORD of the install is the ring authority for a Pro install; the install's own ring (SIT_RING) is the

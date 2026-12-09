@@ -545,7 +545,7 @@ BEGIN
         N'release.apply', N'release.hold', N'release.force.start', N'release.force.end',
         N'imagepatch.request', N'imagepatch.released', N'imagepatch.rolledback', N'imagepatch.failed', N'imagepatch.gaveup', N'imagepatch.skip', N'imagepatch.notinstalled', N'image.prune', N'imageprune.switch',
         N'licence.request', N'licence.reject', N'licence.install', N'installkey.claim',
-        N'support.open', N'support.close', N'support.close.unrecorded', N'support.close.sessions', N'support.refused', N'support.request.open', N'support.request.close',
+        N'support.open', N'support.close', N'support.close.unrecorded', N'support.close.sessions', N'support.refused', N'support.request.open', N'support.request.close', N'support.setting',
         N'run.interrupted',
         N'legacy.event'))
         THROW 50182, N'the audit action is not in ScheduleIT''s closed action list', 1;

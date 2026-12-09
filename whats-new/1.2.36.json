@@ -1,0 +1,30 @@
+{
+  "version": "1.2.36",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "Invardia's support may change four settings for you, an older version is installed only when the release is marked as a rollback, and the image clean-up and error masking are sturdier.",
+  "new": [
+    {
+      "title": "Support can change four settings for you",
+      "text": "In a support session you allow, Invardia's support may change only a job group's alert level, maintenance windows, holiday calendars and number format, with a ticket and reason in your audit trail. It arrives with your next ScheduleIT installer run."
+    },
+    {
+      "title": "A rollback only when the release says so",
+      "text": "Your installation installs an older version only when Invardia's signed release is marked as a rollback. Without that mark the older version is refused and recorded in the audit trail - never a quiet step back."
+    },
+    {
+      "title": "One setup path for every installation",
+      "text": "Invardia's own installations are now set up and updated like yours: through the Support app, with one database admin group, and every temporary right closed after the run."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Safer clean-up of old images",
+      "text": "The clean-up of old images after a build now handles every case of a single image, tag or reference without stopping, so your registry is cleaned as intended."
+    },
+    {
+      "title": "Steadier masking and held-run notices",
+      "text": "Masking secrets in error text now has fixed bounds, so a very long value cannot slow it down. A notice about held runs goes out at once when different jobs are held, even at the same number."
+    }
+  ]
+}

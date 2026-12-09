@@ -1,0 +1,30 @@
+{
+  "version": "1.2.37",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "A lower version offered to your installation no longer fails its updates, image updates are named by Microsoft's image, and the image update job keeps itself and your run limits current.",
+  "new": [
+    {
+      "title": "A lower version never stops your updates",
+      "text": "When an offered version is lower than the one you run and is not marked as a rollback, your installation stays where it is and reports it. The update run no longer fails every 15 minutes."
+    },
+    {
+      "title": "Image updates named by Microsoft's image",
+      "text": "Every security image update is now named by Microsoft's image, its .NET version and Microsoft's release date - in What's new, release notes, the Security page and the audit trail. Never a ScheduleIT version number."
+    },
+    {
+      "title": "Status report shows each version's newest run",
+      "text": "The hourly status report to Invardia now carries the newest finished run of each version, and the error code of a failed step, so a new version is judged on its own runs sooner."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The image update job updates itself again",
+      "text": "The security image update job now updates itself with the same small change it makes to your other jobs, and no longer fails for a missing right. It also restores your jobs' 7-day run limit."
+    },
+    {
+      "title": "Sturdier update packages and rights checks",
+      "text": "Your installation reads Invardia's release packages in both the current and the coming layout and unpacks them more strictly. The installer now reports any Azure right of ScheduleIT's identities that its rights list does not name."
+    }
+  ]
+}

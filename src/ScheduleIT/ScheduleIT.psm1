@@ -913,6 +913,23 @@ function Get-SitUplinkRunCode([string]$Status) {
     # (-0005 findings, -0006 could not start, -0007 secret not readable: set in ConvertTo-SitUplinkRun)
     switch ($Status) { 'Failed' { 'sit-run-0001' } 'Refused' { 'sit-run-0002' } 'TimedOut' { 'sit-run-0003' } 'Stopped' { 'sit-run-0004' } default { $null } }
 }
+function Get-SitRunCodeClass {
+    <# Pure (1.2.37, HEARTBEAT-FIELDS LASTRUN-STEP-CODE-1). The ONE place a finished run that did not succeed gets its error
+       code and cause class - the run record's Reports[0] (ConvertTo-SitUplinkRun) and the heartbeat's failed LastRun step
+       (New-SitUplinkHeartbeat) both take it, so the two never disagree. -> { Code; Class } or $null (Succeeded / Running /
+       anything without a code). The runner's FailKind (1.2.12) refines a Failed run: platform = sit-run-0006 (ScheduleIT
+       could not start it), secret = sit-run-0007 (a job secret the identity cannot read - the customer's configuration).
+       Classes match Invardia's cause-class pattern ^[a-z0-9-]{1,40}$. #>
+    param([Parameter(Mandatory)]$Run)
+    $status = "$($Run.Status)"
+    $code = Get-SitUplinkRunCode $status
+    $failKind = if ($Run.PSObject.Properties['FailKind']) { "$($Run.FailKind)" } else { '' }
+    if ($status -eq 'Failed' -and $failKind -eq 'platform') { $code = 'sit-run-0006' }
+    elseif ($status -eq 'Failed' -and $failKind -eq 'secret') { $code = 'sit-run-0007' }
+    if (-not $code) { return $null }
+    $cls = switch ($code) { 'sit-run-0002' { 'job-refused' } 'sit-run-0003' { 'platform-timeout' } 'sit-run-0004' { 'job-stopped' } 'sit-run-0006' { 'platform-start' } 'sit-run-0007' { 'customer-config' } default { 'job-failed' } }
+    [pscustomobject]@{ Code = $code; Class = $cls }
+}
 $script:SitRedactKeyWords = 'client[_-]?secret|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|account[_-]?key|shared[_-]?access[_-]?key|sharedaccesssignature|subscription[_-]?key|install[_-]?key|uplink[_-]?code|connection[_-]?string|token|key'
 function Invoke-SitRedactRules([string]$t) {
     # the rules of ConvertTo-SitRedactedText, once over a text (pure)
@@ -924,8 +941,9 @@ function Invoke-SitRedactRules([string]$t) {
     $t = [regex]::Replace($t, '(?i)(?<=[?&])code=[^&\s;,"''<)]+', 'code=<redacted>')
     # a secret's NAME, also with a prefix (DB_PASSWORD, AZURE_CLIENT_SECRET, adminPassword, StorageAccountKey, refreshToken,
     # Ocp-Apim-Subscription-Key), bound to what follows it: = or : (after an optional closing quote) - a plain word ("monkey",
-    # "tokens were refused") is never touched
-    $t = [regex]::Replace($t, "(?i)(?<![A-Za-z0-9])([A-Za-z0-9_-]*?(?:$($script:SitRedactKeyWords)))([""']?\s*[=:]\s*)(?!<redacted)(""[^""]*""|'[^']*'|[^\s;&,""'}<)]+)", '$1$2<redacted>')
+    # "tokens were refused") is never touched. The prefix is at most 64 characters (1.2.35 review N1, 1.2.36): an unbounded
+    # lazy prefix tried every start in one long token - quadratic on a long run of letters
+    $t = [regex]::Replace($t, "(?i)(?<![A-Za-z0-9])([A-Za-z0-9_-]{0,64}?(?:$($script:SitRedactKeyWords)))([""']?\s*[=:]\s*)(?!<redacted)(""[^""]*""|'[^']*'|[^\s;&,""'}<)]+)", '$1$2<redacted>')
     # Invardia install / enrollment keys and licence pull tokens (inv-, ek-, lr-), never inside a longer name (caj-inv-...)
     $t = [regex]::Replace($t, '(?<![A-Za-z0-9_-])(?:inv|ek|lr)-[^\s"'',;<>)]{4,}', '<redacted-key>')
     $t
@@ -941,6 +959,9 @@ function ConvertTo-SitRedactedText {
        words around it stay, so the text still says what failed. $null / '' stay as they are. #>
     param([AllowNull()][AllowEmptyString()][string]$Text)
     if (-not $Text) { return $Text }
+    # 1.2.35 review N1 (1.2.36): at most 4096 characters are redacted (the callers keep far less: a run's ErrorText and a step's detail 200) - a long text never
+    # costs the rules more than that; a PEM block cut here is still redacted to its end (the PEM rule's `|$`)
+    if ($Text.Length -gt 4096) { $Text = $Text.Substring(0, 4096) }
     $t = Invoke-SitRedactRules $Text
     $d = $null; try { $d = [uri]::UnescapeDataString($t) } catch { $d = $null }
     if ($d -and $d -cne $t) { $rd = Invoke-SitRedactRules $d; if ($rd -cne $d) { return $rd } }
@@ -968,12 +989,11 @@ function ConvertTo-SitUplinkRun {
     if ($Run.PSObject.Properties['EndUtc'] -and $Run.EndUtc) { $r.EndedUtc = Format-SitUplinkTime $Run.EndUtc }
     # Reports: Code + CauseClass (an open id; Invardia 2026-11-20): failed -> job-failed, refused -> job-refused,
     # timed out -> platform-timeout, stopped -> job-stopped
-    $code = Get-SitUplinkRunCode $Run.Status
-    # a run that ScheduleIT itself could not start (the runner's FailKind, 1.2.12): platform = the released job code or the
-    # date gate (OURS: stays a fix request), secret = a job secret the identity cannot read (the customer's configuration)
-    $failKind = if ($Run.PSObject.Properties['FailKind']) { "$($Run.FailKind)" } else { '' }
-    if ($Run.Status -eq 'Failed' -and $failKind -eq 'platform') { $code = 'sit-run-0006' }
-    elseif ($Run.Status -eq 'Failed' -and $failKind -eq 'secret') { $code = 'sit-run-0007' }
+    # code + class from the ONE helper the heartbeat's failed LastRun step uses too (Get-SitRunCodeClass, 1.2.37): a run that
+    # ScheduleIT itself could not start (the runner's FailKind, 1.2.12): platform = the released job code or the date gate
+    # (OURS: stays a fix request), secret = a job secret the identity cannot read (the customer's configuration)
+    $cc = Get-SitRunCodeClass -Run $Run
+    $code = if ($cc) { $cc.Code } else { $null }
     # Action 'customer' = the job's own result, never a fix request for ScheduleIT (Invardia isFixRequestItem; error catalogue
     # 2026-11-30). A failure (0001), a refusal (0002) and a start failure (0006) carry none: each can be ScheduleIT's own
     # defect (a cloud package job, a job script ScheduleIT ships, its package bootstrap - review 2026-11-30).
@@ -994,8 +1014,7 @@ function ConvertTo-SitUplinkRun {
         if ($msg) { $r.ErrorText = $msg.Substring(0, [math]::Min(200, $msg.Length)) }
     }
     if ($code) {
-        $cls = switch ($code) { 'sit-run-0002' { 'job-refused' } 'sit-run-0003' { 'platform-timeout' } 'sit-run-0004' { 'job-stopped' } 'sit-run-0006' { 'platform-start' } 'sit-run-0007' { 'customer-config' } default { 'job-failed' } }
-        $item = [ordered]@{ Code = $code; CauseClass = $cls }
+        $item = [ordered]@{ Code = $code; CauseClass = $cc.Class }
         if ($code -in 'sit-run-0003', 'sit-run-0004', 'sit-run-0007') { $item.Action = 'customer' }
         $r.Reports = @($item)
     }
@@ -1420,6 +1439,10 @@ SELECT (SELECT CAST(is_auto_update_stats_async_on AS int) FROM sys.databases WHE
 # cannot be judged stale) left out of the denominator - is OFF: $false = the share is of every statistic. Turn it on only
 # together with sending statsExcluded, once Invardia says its validator accepts it.
 $script:SitStatsExcludeUnbuilt = $false
+# LASTRUN-BY-VERSION (built 1.2.36, switched ON 1.2.37): the heartbeat's LastRunByVersion. Invardia 2026-12-08: live in
+# their back office 1.0.1685, read by the KPI gate and the ring 0 proof; items WITHOUT steps (framework HEARTBEAT-FIELDS).
+# $false = the field is absent from every heartbeat.
+$script:SitHeartbeatLastRunByVersion = $true
 function ConvertTo-SitStatsStalePct {
     <# Pure. statsStalePct = stale / counted (-Readable: every statistic, or the built ones when the exclusion is on) * 100 as a WHOLE number 0..100, a half rounded UP (12.5 -> 13), in decimal
        arithmetic - the same contract as PIM and EPS. $null (left out) when nothing is readable or the numbers do not add up:
@@ -1543,7 +1566,9 @@ function New-SitUplinkHeartbeat {
     param([Parameter(Mandatory)][hashtable]$List, [object[]]$Runs = @(), [object[]]$Alerts = @(), [Parameter(Mandatory)][hashtable]$Install,
         [datetime]$NowUtc = [datetime]::UtcNow, [string]$TimeZone = 'Europe/Copenhagen', $LastMailFailedUtc, [ValidateSet('verified', 'not-verified', 'failed')][string]$MailRestriction = 'not-verified',
         [AllowEmptyString()][ValidateSet('', 'community', 'pro', 'trial')][string]$Edition = '', $AlertBlock = $null,
-        [System.Collections.IDictionary]$Licence = $null, [System.Collections.IDictionary]$UserRuns = $null, [object[]]$RunningImages = @())
+        [System.Collections.IDictionary]$Licence = $null, [System.Collections.IDictionary]$UserRuns = $null, [object[]]$RunningImages = @(),
+        # ROLLBACK-OUTCOME-AHEAD (1.2.37): the updater's recorded pull state (Read-SitPullState; $null = none)
+        $PullState = $null)
     $tz = try { [TimeZoneInfo]::FindSystemTimeZoneById($TimeZone) } catch { [TimeZoneInfo]::FindSystemTimeZoneById('Romance Standard Time') }
     $nowLocal = [TimeZoneInfo]::ConvertTimeFromUtc($NowUtc, $tz)
     $toUtc = { param($l) [TimeZoneInfo]::ConvertTimeToUtc([datetime]::SpecifyKind($l, 'Unspecified'), $tz) }
@@ -1596,6 +1621,15 @@ function New-SitUplinkHeartbeat {
     $hb.Pipeline = $pipe
     $hb.Jobs = @($jobs)
     $hb.Update = [ordered]@{ installed = $(if ($Install.Version) { [string]$Install.Version }); lastUpdaterRunUtc = Format-SitUplinkTime $(if ($upd) { $upd[-1].StartUtc }); lastUpdaterResult = $(if ($upd) { if ($upd[-1].Status -eq 'Succeeded') { 'succeeded' } else { 'failed' } }) }
+    # ROLLBACK-OUTCOME-AHEAD (framework ROLLBACK-MARK-1 (c), 1.2.37): the updater stayed put on a LOWER (unmarked) or an
+    # unparseable offer - outcome 'ahead' / 'unparseable' - and its run succeeded. lastUpdaterResult takes only Invardia's
+    # closed list (succeeded / failed / nothing-to-do / waiting-for-grant; another value drops the whole Update), so it says
+    # nothing-to-do (as PIM reports its 'ahead'), and `available` names the version the ring offers (an 'ahead' install:
+    # installed > available). Never over a failed run.
+    if ($PullState -and "$($PullState.outcome)" -in 'ahead', 'unparseable' -and $hb.Update.lastUpdaterResult -eq 'succeeded') {
+        $hb.Update.lastUpdaterResult = 'nothing-to-do'
+        if ("$($PullState.outcome)" -eq 'ahead' -and "$($PullState.version)" -match '^\d+(\.\d+){2,3}$') { $hb.Update.Insert(1, 'available', "$($PullState.version)") }
+    }
     # RING-AUTHORITY-1 point 4(d): where the envelope's Ring came from - 'record' (Invardia's) or 'own' (the fallback)
     if ("$($Install.RingSource)" -in 'record', 'own') { $hb.Update.ringSource = "$($Install.RingSource)" }
     # 1.2.31 (n), framework SEC-LANE-1: what each job / app runs on (the release's base image pins; New-SitRunningImages)
@@ -1607,22 +1641,49 @@ lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z
     # LastRun (LAST-RUN-1 / TELEMETRY-SAME-1, owner yes 2026-11-26; Invardia contract live f4b054bc): the last FINISHED user-job
     # run, one step = the job. Closed lists (Invardia 2026-11-26): stopped -> cancelled; failed / refused / timed out ->
     # failed; ran with findings -> complete / ok (the run finished; the finding goes in its run record).
-    if ($ended) {
-        # 1.2.25 (RING0-PROOF-1): the newest finished run that names the version that ran it; none has one = the newest
-        # (a cloud run recorded before 1.2.25 has no SitVersion, and a null version never counts a release)
-        $versioned = @($ended | Where-Object { $_.PSObject.Properties['SitVersion'] -and "$($_.SitVersion)".Trim() })
-        $l = if ($versioned) { $versioned[-1] } else { $ended[-1] }; $st = [string]$l.Status
+    $toLastRun = {
+        param($l)
+        $st = [string]$l.Status
         $res, $stepRes = switch ($st) { 'Succeeded' { 'complete', 'ok' } 'Stopped' { 'cancelled', 'cancelled' } default { 'failed', 'failed' } }
         $kind = if ("$($l.Trigger)" -in 'manual', 'rerun', 'remote') { 'manual' } else { 'scheduled' }
         $rid = ([string]$l.RowKey -replace '[^A-Za-z0-9._:-]', '-'); if ($rid.Length -gt 80) { $rid = $rid.Substring(0, 80) }
         $lr = [ordered]@{ kind = $kind; startedUtc = Format-SitUplinkTime $l.StartUtc; endedUtc = Format-SitUplinkTime $l.EndUtc
             totalSec = [long][math]::Round([double]$l.DurationSec); result = $res
             steps = @([ordered]@{ step = (Get-SitUplinkSlug $l.JobId); startedUtc = Format-SitUplinkTime $l.StartUtc; sec = [long][math]::Round([double]$l.DurationSec); result = $stepRes }) }
+        # LASTRUN-STEP-CODE-1 (framework HEARTBEAT-FIELDS 2026-12-06, soft): a step that did not end ok carries its own error
+        # code (sit-run-*) and cause class - the SAME pair as the run record's Reports[0] (Get-SitRunCodeClass); a stopped
+        # (cancelled) step says sit-run-0004 / job-stopped. An ok step carries neither.
+        if ($stepRes -ne 'ok') { $cc = Get-SitRunCodeClass -Run $l; if ($cc) { $lr.steps[0].code = $cc.Code; $lr.steps[0].class = $cc.Class } }
         if ($rid) { $lr.Insert(0, 'runId', $rid) }
         foreach ($k in @($lr.Keys)) { if ($null -eq $lr[$k]) { $lr.Remove($k) } }
         # PERF-REGRESS-1 point 1: the version that RAN this run (REQUIRED; none recorded = null, never the installed version)
         $lr.version = if ($l.PSObject.Properties['SitVersion'] -and "$($l.SitVersion)".Trim()) { "$($l.SitVersion)".Trim() } else { $null }
-        $hb.LastRun = $lr
+        $lr
+    }
+    if ($ended) {
+        # 1.2.25 (RING0-PROOF-1): the newest finished run that names the version that ran it; none has one = the newest
+        # (a cloud run recorded before 1.2.25 has no SitVersion, and a null version never counts a release)
+        $versioned = @($ended | Where-Object { $_.PSObject.Properties['SitVersion'] -and "$($_.SitVersion)".Trim() })
+        $l = if ($versioned) { $versioned[-1] } else { $ended[-1] }
+        $hb.LastRun = & $toLastRun $l
+    }
+    # LASTRUN-BY-VERSION is ON since 1.2.37 ($script:SitHeartbeatLastRunByVersion; Invardia live 1.0.1685): off = the field
+    # is absent from every heartbeat.
+    if ($ended -and $script:SitHeartbeatLastRunByVersion) {
+        # LASTRUN-BY-VERSION (1.2.36; RELEASE-KPI-GATE-1 complete-run / RING0-PROOF-1): the newest finished user run PER
+        # version that ran in the last 24 h, the same fields as LastRun WITHOUT steps (Invardia 2026-12-08, HEARTBEAT-FIELDS),
+        # the newest version first, at most 5. LastRun alone is
+        # the LAST run - on an install whose agent jobs run every few minutes on the previous version, the ring 0 proof run of
+        # a new version is rarely the one LastRun carries. A run without a recorded version is not counted (never a release).
+        $versioned = @($ended | Where-Object { $_.PSObject.Properties['SitVersion'] -and "$($_.SitVersion)".Trim() })
+        $since24 = $NowUtc.ToUniversalTime().AddHours(-24)
+        $vNum = { param($v) $y = "$v" -replace '-dirty$', ''; if ($y -match '^\d+(\.\d+){1,3}$') { [version]$y } else { [version]'0.0' } }
+        $byVer = @($versioned | Where-Object { $e = ConvertTo-SitUtc $_.EndUtc; $e -and $e -ge $since24 } |
+            Group-Object { "$($_.SitVersion)".Trim() } |
+            ForEach-Object { @($_.Group | Sort-Object { ConvertTo-SitUtc $_.EndUtc })[-1] } |
+            Sort-Object @{ Expression = { & $vNum "$($_.SitVersion)".Trim() }; Descending = $true }, @{ Expression = { ConvertTo-SitUtc $_.EndUtc }; Descending = $true } |
+            Select-Object -First 5)
+        if ($byVer.Count) { $hb.LastRunByVersion = @(foreach ($r in $byVer) { $bv = & $toLastRun $r; $bv.Remove('steps'); $bv }) }
     }
     # ALERT-MAIL-1 point 4 / HEARTBEAT-FIELDS (soft): the open alerts, mailed or still below their threshold (ALERT-QUIET-1)
     if ($AlertBlock) { $hb.Alerts = $AlertBlock }
@@ -1633,7 +1694,9 @@ lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z
 
 # the optional heartbeat fields the ONE resend after a 4xx leaves out (§8.17). LastRun is NOT one of them (1.2.25): it carries
 # the ring 0 proof of a release (RING0-PROOF-1), so a refused heartbeat must never lose it.
-$script:SitHeartbeatResendDrop = @('Pipeline', 'Jobs', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'Alerts', 'SignIn', 'WebApp', 'LicenceId')
+# LastRunByVersion (1.2.36, sent since 1.2.37) IS one: LastRun stays the proof the resend keeps; the per-version list is an
+# addition, so a refusal of it never costs the heartbeat. optionalComponents (1.2.37, RIGHTS-LIVE-1) is soft and optional too.
+$script:SitHeartbeatResendDrop = @('Pipeline', 'Jobs', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'Alerts', 'SignIn', 'WebApp', 'LastRunByVersion', 'optionalComponents', 'LicenceId')
 $script:SitEdgeQuietMinutes = 15   # HB-EDGE-1 (Invardia 2026-12-08): at most ONE edge heartbeat per 15 min per install
 function Get-SitHeartbeatEdge {
     <# Pure. HB-EDGE-1 (framework HEARTBEAT-FIELDS, Invardia 2026-11-22; refined 2026-12-08): besides the hourly heartbeat,
@@ -1707,7 +1770,7 @@ Export-ModuleMember -Function Test-SitPackage, Test-SitPackageManifest, Get-SitM
     Get-SitCphZone, ConvertTo-SitCphWall, ConvertFrom-SitCphWall, Get-SitPatchTuesday, Get-SitWindowStart, Get-SitWindowEnd, Get-SitMaintenanceMode, Test-SitWindowScope, Get-SitMaintenanceAt,
     Test-SitMaintenanceWindow, New-SitRepeatingWindow, Format-SitWindow, New-SitCatchUpRequest, Test-SitCatchUpMissed, Get-SitMaintenancePreview, Resolve-SitCalendar, Test-SitCalendarOff,
     Get-SitAfterState, Get-SitWaitDecision, Get-SitLateRuns, Get-SitAlertRecipients, Test-SitSchedulePolicy, Test-SitScheduleRules, Invoke-SitScheduleRulesEdit,
-    Get-SitUplinkSlug, ConvertTo-SitUplinkRun, Select-SitHeartbeatJobs, New-SitUplinkHeartbeat, Get-SitHeartbeatResend, New-SitSizingBlock, ConvertTo-SitGi, Get-SitSetupSteps, Get-SitSqlHealth, Get-SitSqlStatsQuery, ConvertTo-SitStatsStalePct, ConvertTo-SitSqlStatsFields, Get-SitDatabaseStatsCall, ConvertFrom-SitDatabaseStatsRow, Get-SitSqlStatsFields, Test-SitSetupReportOn, Test-SitSetupReportDue, Test-SitSetupBaseDue, Get-SitSetupReportSetting, Get-SitMailControls, New-SitSetupReport, Update-SitSchema,
+    Get-SitUplinkSlug, ConvertTo-SitUplinkRun, Get-SitRunCodeClass, Select-SitHeartbeatJobs, New-SitUplinkHeartbeat, Get-SitHeartbeatResend, New-SitSizingBlock, ConvertTo-SitGi, Get-SitSetupSteps, Get-SitSqlHealth, Get-SitSqlStatsQuery, ConvertTo-SitStatsStalePct, ConvertTo-SitSqlStatsFields, Get-SitDatabaseStatsCall, ConvertFrom-SitDatabaseStatsRow, Get-SitSqlStatsFields, Test-SitSetupReportOn, Test-SitSetupReportDue, Test-SitSetupBaseDue, Get-SitSetupReportSetting, Get-SitMailControls, New-SitSetupReport, Update-SitSchema,
     Get-SitAuthDenial, Get-SitRightsProbeRuns, Get-SitIdentityRightsState, Invoke-SitProPull, Get-SitUpdateSignal, Get-SitLiveRuns, Get-SitSignedInstalled, Invoke-SitForcedUpdate, Get-SitEventAction, Get-SitFixClaims, Get-SitTaskClaimVerdict
 # ADMIN-UX-1 phase 3 (ScheduleIT.Cloud.ps1): a second Export-ModuleMember adds to the list above
 Export-ModuleMember -Function Get-SitRightsProfileNames, Test-SitSharedRunnerJob, Get-SitRightsProfiles, ConvertTo-SitRightsProfilesSetting, Test-SitSharedRunnerShape,
@@ -1723,17 +1786,17 @@ Export-ModuleMember -Function Get-SitFeatureTable, ConvertTo-SitCanonicalJson, C
     Get-SitServerUse, Read-SitEditionSummary, Get-SitEditionNow, Publish-SitEdition, Get-SitHeartbeatLicenceId, Get-SitHeartbeatLicence, Test-SitEditionRepublish, Get-SitUpdateSource, Select-SitCommunityOffer,
     Test-SitEditionGates, Test-SitAlertPolicyApplies, Get-SitLicenceCheck, New-SitEditionUnreadable, Test-SitWaitingForLicence, Get-SitCommunityChannel
 # SIT-CUSTOMER-INSTALL-1 (ScheduleIT.Release.ps1): the Pro install package and the licence knock + install-key claim (UPLINK)
-Export-ModuleMember -Function Test-SitFullTree, Get-SitInstallPackage, ConvertTo-SitInstallPackageError, Hide-SitInstallKey, Read-SitLicenceText, ConvertTo-SitUplinkError, Invoke-SitLicenceKnock, Resolve-SitUplinkKey, Get-SitBackOfficeVersion
+Export-ModuleMember -Function Test-SitFullTree, Test-SitFeaturesVersion,Get-SitInstallPackage, ConvertTo-SitInstallPackageError, Hide-SitInstallKey, Read-SitLicenceText, ConvertTo-SitUplinkError, Invoke-SitLicenceKnock, Resolve-SitUplinkKey, Get-SitBackOfficeVersion
 # 1.2.31 (p) (ScheduleIT.Release.ps1): the licence's renewal and re-issue once the install key is held
 Export-ModuleMember -Function Invoke-SitLicenceRenewal, Get-SitLicenceRenewalDue, ConvertFrom-SitUplinkSupersededBy, Get-SitLicenceFileSha256, ConvertTo-SitKnockEdition, Read-SitSupersededHint, Save-SitSupersededHint
 # RING-AUTHORITY-1 (ScheduleIT.Release.ps1): the ring from Invardia's record, the own ring as the fallback; the heartbeat's ring
-Export-ModuleMember -Function Resolve-SitUpdateRing, Save-SitRingState, Read-SitRingState
+Export-ModuleMember -Function Resolve-SitUpdateRing, Save-SitRingState, Read-SitRingState, Read-SitPullState, Save-SitPullOutcome
 # 1.2.23 (ScheduleIT.ImagePatch.ps1 + Release.ps1): the image-only release step of the updater
 Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
 # SIT-CUSTOMER-INSTALL-1 part D (ScheduleIT.Support.ps1): the support grant path (SECAUDIT-1a 4b, SUPPORT-ACCESS-1)
 # SIT-CUSTOMER-INSTALL-1 part F (ScheduleIT.Environment.ps1): the environment's name from Invardia, one mail format
 Export-ModuleMember -Function ConvertFrom-SitEnvironmentAnswer, Get-SitInvardiaEnvironment, Update-SitEnvironmentCache, Read-SitEnvironmentCache, Resolve-SitEnvironment, Format-SitMail
-Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, ConvertFrom-SitSupportRequest, Get-SitSupportVerdict, Get-SitSupportSessionKey, Get-SitSupportCall, ConvertFrom-SitSupportConsent, Get-SitSupportConsent, Invoke-SitSupportConsent
+Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, ConvertFrom-SitSupportRequest, Get-SitSupportVerdict, Get-SitSupportSessionKey, Get-SitSupportCall, ConvertFrom-SitSupportConsent, Get-SitSupportConsent, Invoke-SitSupportConsent, Get-SitSupportSettable, Get-SitSupportSettingCall
 # WEBAPP-ALWAYSON-APPLY-1 (ScheduleIT.WebApp.ps1): the updater applies the portal's 24x7 / on-demand choice
 Export-ModuleMember -Function Get-SitAppTag, Resolve-SitWebAppAlwaysOnApply, New-SitWebAppAlwaysOnPatch, Test-SitWebAppAlwaysOnApplied, Invoke-SitWebAppAlwaysOn,
     Test-SitWebAppNotGranted, Get-SitSettingCorrelation, Resolve-SitLiveSizing, New-SitWebAppApplyAudit, New-SitWebAppState, Get-SitWebAppLiveFact,
@@ -1745,8 +1808,8 @@ Export-ModuleMember -Function Get-SitDirectoryLookupKinds, Get-SitDirectoryUserS
 # every job's run limit; the mail-send runner's one-mailbox scope is checked daily by its own identity
 Export-ModuleMember -Function Get-SitSqlAuditPrincipal, Get-SitSqlAuditPredicate, ConvertFrom-SitIdentityNames, Get-SitSqlAuditLeftOut, Get-SitSqlAuditForeignTarget, Get-SitAuditHosts, ConvertFrom-SitKeepAudited, Test-SitKeptAuditedId, New-SitSqlAuditSetting, Test-SitSqlAuditSetting,
     Get-SitSqlAuditSummary, Invoke-SitSqlAuditConverge, Set-SitSqlAuditRetention, New-SitSqlAuditState,
-    Get-SitUpdaterJobs, Get-SitRunLimitJobs, Select-SitInstallJobs, New-SitRunLimitPatch, Test-SitRunLimitApplied, Invoke-SitJobRunLimit, New-SitRunLimitState,
-    Test-SitMailSendDeployed, Test-SitMailSendProbeDue, New-SitMailSendProbeMessage, Test-SitMailSendProbeMessage, Invoke-SitGraphProbeSend, Invoke-SitMailSendScopeProbe, Get-SitMailSendScopeView, Get-SitMailRestriction, Resolve-SitMailSendViewDeployed
+    Get-SitUpdaterJobs, Get-SitRunLimitJobs, Select-SitInstallJobs, Invoke-SitJobRunLimit, New-SitRunLimitState,
+    Test-SitMailSendDeployed, Test-SitMailSendProbeDue, New-SitMailSendProbeMessage, Test-SitMailSendProbeMessage, Invoke-SitGraphProbeSend, Invoke-SitMailSendScopeProbe, Get-SitMailSendScopeView, Get-SitMailRestriction, Resolve-SitMailSendViewDeployed, Get-SitHeartbeatOptionalComponents, Get-SitLiveRightsInstallKind
 # ALERT-MAIL-1 (ScheduleIT.Alerts.ps1, 1.2.22): alert mails that help, one per problem, at the customer's level; the agent's result delivery
 Export-ModuleMember -Function Get-SitAlertLevels, Get-SitAlertClass, ConvertFrom-SitAlertLevelSetting, ConvertTo-SitAlertLevelSetting, Get-SitAlertLevelFor, Test-SitAlertMailable,
     ConvertTo-SitProblemKey, Step-SitOpenAlerts, Resolve-SitAlertSend, Get-SitLogTimeGap, Get-SitRunAnalysis, Get-SitMissedAnalysis, Get-SitJobLink, Get-SitViewLink, New-SitAlertMail, New-SitDocsMail,
@@ -1755,7 +1818,7 @@ Export-ModuleMember -Function Get-SitAlertLevels, Get-SitAlertClass, ConvertFrom
 Export-ModuleMember -Function Test-SitDailyOrRarer, Get-SitAlertMailAfter, Get-SitAlertQuietHold, Get-SitMissedStarts, New-SitUserRuns24h, ConvertTo-SitUserRunsCounts, New-SitHeartbeatAlerts, Get-SitBootUtc, Get-SitInterruptedRuns, New-SitInterruptedRun,
     Test-SitTrialSpan, Get-SitHeartbeatEdition
 # 1.2.33 (ScheduleIT.LiveRights.ps1): the updater's daily rights check (owner decisions ebf4ff4a + eaf4ff4a)
-Export-ModuleMember -Function Test-SitNeverRight, Test-SitGraphWrite, ConvertFrom-SitRightRow, Get-SitExpectedRights, Resolve-SitRightScope, Test-SitRoleNameMatch, Format-SitScopeShort, Get-SitRightsFilePath, Test-SitFullRights, ConvertTo-SitPermissionId,
+Export-ModuleMember -Function Test-SitNeverRight, Test-SitGraphWrite, ConvertFrom-SitRightRow, Get-SitExpectedRights, Resolve-SitRightScope, Test-SitRoleNameMatch, Format-SitScopeShort, Get-SitRightsFilePath, Test-SitFullRights, Merge-SitReleaseRights, ConvertTo-SitPermissionId,
     Compare-SitIdentityRights, Get-SitReadOutcome, Get-SitPlainSecretCount, Get-SitKeyVaultSteps, Get-SitSqlAdminGroupResult, Get-SitRightsHash, Get-SitLiveRightsCheckedUtc, Test-SitLiveRightsDue,
     Get-SitLiveRightsSteps, Test-SitLiveRightsFresh, Get-SitLiveRightsFindings, Get-SitLiveRightsPermissions, Test-SitSetupFindingsOn, New-SitLiveRightsState, Invoke-SitLiveRightsRead, Get-SitSetupCatalogSteps
 # 1.2.34 (lane l34a): health telemetry - the redaction (HEARTBEAT-SCHEMA-1), the identity-permissions window (UPLINK-SETUP),

@@ -8,7 +8,8 @@
     3. container app ca-sit-web (one container, 8080, scale 0..1, the FIC secret NAME holds only the identity's client id)
     4. authConfigs/current: Microsoft's sign-in on every path, token store in our storage through the web identity
     5. ScheduleIT's own role store: -SuperAdmins get SuperAdmin
-  Idempotent. ARM + Graph REST through ScheduleIT.Common as the MFN management SPN (certificate). -Install <name>
+  Idempotent. ARM + Graph REST through ScheduleIT.Common as the install's Invardia Support app (the internal install
+  too since 1.2.36, INTERNAL-VIA-SUPPORT - never the Tier-0 management identity). -Install <name>
   (deploy\SitInstall.ps1): a customer install, in its own tenant, through the Invardia Support app; it names its own
   -Users and -SuperAdmins.
   The app registration's owner at a customer install (SECAUDIT-1a 2, Invardia ruling 2026-11-07): the install's own
@@ -44,7 +45,7 @@ $arm = 'https://management.azure.com'
 $rgId = "/subscriptions/$($base.subscriptionId)/resourceGroups/$($base.resourceGroup)"
 $acrName = $base.registry.Split('.')[0]; $acrId = "$rgId/providers/Microsoft.ContainerRegistry/registries/$acrName"
 $tid = $base.tenantId
-$ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId:($inst.Kind -ne 'internal'); $auth = $ia.Auth
+$ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId; $auth = $ia.Auth   # INTERNAL-VIA-SUPPORT: the internal install's deploy identity is its Support app too
 $web = $base.identities.'id-sit-web'
 if (-not $web) { throw "id-sit-web missing in $($inst.FactsLabel) - run Deploy-ScheduleITBase.ps1 first" }
 $ficSecret = 'override-use-mi-fic-assertion-client-id'   # lowercase: the App Service name fails on Container Apps

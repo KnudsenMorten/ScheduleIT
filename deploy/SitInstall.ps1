@@ -5,8 +5,10 @@
 
   Two kinds of install:
     internal   the vendor's own install (-Install internal, the default): the MFN tenant / subscription, rg-sit, edition
-               internal, ring 0, facts in internal\azure-base.json, signed in as the MFN management SPN (certificate,
-               resolved from the Invardia vault through the bootstrap SPN). Exactly what the deploys did before.
+               internal, ring 0, facts in internal\azure-base.json. Since 1.2.36 (INTERNAL-VIA-SUPPORT, owner decision
+               c5ee0575) signed in through the Invardia Support app of its Support environment (SupportHandle / SupportAppId
+               in deploy\internal\SitInternalInstall.ps1), like a customer - never the Tier-0 management identity, never a
+               fallback to it: no Support environment = refused.
     customer   any other name: internal\installs\<name>.json (gitignored: it holds the tenant and subscription ids) says
                { name, supportHandle, tenantId, subscriptionId, resourceGroup, location (compute), sqlLocation (default location),
                edition, ring, company, production,
@@ -15,11 +17,11 @@
                Every call is made through the Invardia Support app (Connect-InvardiaSupport -Environment <handle>), so the
                customer's audit log records each change. Never the MFN SPN.
 
-  The guards: a customer profile never gets the MFN sign-in and the internal profile never the Support app; a facts file is
+  The guards: no profile ever gets the Tier-0 (MFN management SPN) sign-in; a facts file is
   written only to its own profile's path and only with that profile's tenant / subscription / resource group; a customer
   never gets edition internal, the vendor-only roles, or the vendor-only jobs.
 
-  Test seam: $script:SitInstallSeam.Mfn / .Session / .Connect (scriptblocks) replace the sign-ins in tests.
+  Test seam: $script:SitInstallSeam.Session / .Connect (scriptblocks) replace the sign-ins in tests (.Mfn is never called).
 #>
 
 $script:SitRepo = Split-Path -Parent $PSScriptRoot
@@ -46,8 +48,10 @@ function Get-SitInternalValues {
 $script:SitInternalOnlyRoles = @('watch-apis', 'dismiss-riskyuser', 'intune-check', 'pkgsync', 'events', 'invardia-security-scan')
 # ... and the container jobs of those roles (1.2.31, REQUIREMENTS (h) tail): a customer's rights file is the SHIPPED one, which
 # no longer has the vendor-only roles, so their job names are not in it - a right on one of these jobs is dropped by name
-# (a test keeps this list equal to the jobs of the roles above in the full file)
-$script:SitInternalOnlyJobs = @('caj-sit-watch-apis', 'caj-sit-dismiss-riskyuser', 'caj-sit-intune-check', 'caj-sit-events')
+# (a test keeps this list equal to the jobs of the roles above in the full file, + caj-sit-pkg-proof). caj-sit-pkg-proof
+# (1.2.37, RIGHTS-HANDOVER-CONVERTER): the vendor's own package proof job - no role of its own (it runs as id-sit-pkg-none)
+# and never deployed at a customer (ScheduleIT.RunLimit.ps1 $SitVendorOnlyJobs), so no customer identity holds a right on it
+$script:SitInternalOnlyJobs = @('caj-sit-watch-apis', 'caj-sit-dismiss-riskyuser', 'caj-sit-intune-check', 'caj-sit-events', 'caj-sit-pkg-proof')
 # the container jobs a CUSTOMER's image patch never holds a right on (Invardia ruling 2026-12-05): the support grant job -
 # a start with an override would run as id-sit-support, which may open the Support app's just-in-time admin
 $script:SitPatchExcludedJobs = @('caj-sit-support')
@@ -57,8 +61,11 @@ $script:SitPatchRolesAllowed = @('AcrPull', 'Container Registry Tasks Contributo
 # rights a CUSTOMER install only gets (their rights-file text says "customer installs"): the UPLINK secrets the updater
 # writes - the internal install's key and licence are Invardia's, never written by its updater (install review L1)
 $script:SitCustomerOnlyRightRx = '\bcustomer installs\b'
+# ... and the counterpart (1.2.37): a right only the VENDOR's install holds says "vendor install only" (the image patch's
+# Invardia app role in rights.appRoles) - a customer install drops it
+$script:SitVendorOnlyRightRx = '\bvendor install only\b'
 # roles a CUSTOMER install only has (customerOnly in the rights file): the support grant job and the Support app's own
-# standing rights (SECAUDIT-1a 4b, SUPPORT-ACCESS-1) - the internal install keeps its management SPN path
+# standing rights (SECAUDIT-1a 4b, SUPPORT-ACCESS-1) - the internal install has neither (its deploy role is its Support app, 1.2.36)
 $script:SitGuidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 $script:SitNameRx = '^[a-z0-9-]{2,40}$'
 
@@ -268,7 +275,12 @@ function Get-SitInstallProfile {
         $v = [ordered]@{ TenantId = $iv.TenantId; SubscriptionId = $iv.SubscriptionId; ResourceGroup = $iv.ResourceGroup; Location = $iv.Location }
         foreach ($k in $keys) { if ($Override.Contains($k) -and "$($Override[$k])") { $v[$k] = "$($Override[$k])" } }
         return [pscustomobject]@{
-            Name = 'internal'; Kind = 'internal'; Auth = 'mfn'; SupportHandle = $null; Production = $false
+            # INTERNAL-VIA-SUPPORT (owner decision c5ee0575): through the Invardia Support app like a customer, never Tier 0;
+            # its Support environment is in deploy\internal\SitInternalInstall.ps1 (none = every sign-in refused)
+            Name = 'internal'; Kind = 'internal'; Auth = 'support'
+            SupportHandle = $(if ("$($iv['SupportHandle'])".Trim()) { "$($iv['SupportHandle'])".Trim() } else { $null })
+            Production = $(if ($null -ne $iv['SupportProduction']) { [bool]$iv['SupportProduction'] } else { $true })   # environment internal is Production
+            SupportAppId = $(if ("$($iv['SupportAppId'])".Trim()) { "$($iv['SupportAppId'])".Trim().ToLowerInvariant() } else { $null })
             TenantId = $v.TenantId; SubscriptionId = $v.SubscriptionId; ResourceGroup = $v.ResourceGroup; Location = $v.Location; SqlLocation = $v.Location   # one region, as before
             Edition = 'internal'; Ring = 0; Company = "$($iv.Company)"; Channel = $null   # its key and licence are Invardia's
             # pinned: the internal install keeps its 6-hex legacy token (GLOBAL-NAME-TOKEN-1 point 2)
@@ -358,7 +370,7 @@ function Assert-SitInstallProfile {
     $n = "$($Profile.Name)"
     $want = Get-SitInstallFactsPath -Name $n -Repo $Profile.Repo
     if ($n -eq 'internal') {
-        if ($Profile.Kind -ne 'internal' -or $Profile.Auth -ne 'mfn' -or $Profile.Edition -ne 'internal') { throw "the internal install signs in as the MFN management SPN only, with edition internal - refused" }
+        if ($Profile.Kind -ne 'internal' -or $Profile.Auth -ne 'support' -or $Profile.Edition -ne 'internal') { throw "the internal install signs in through the Invardia Support app only (never the Tier-0 management identity, owner decision c5ee0575), with edition internal - refused" }
     } else {
         if ($Profile.Kind -ne 'customer' -or $Profile.Auth -notin 'support', 'browser') { throw "install '$n' is a customer install: it signs in through the Invardia Support app only, never the MFN management SPN - refused" }
         if ($Profile.Edition -eq 'internal') { throw "install '$n' is a customer install: never edition internal - refused" }
@@ -385,6 +397,48 @@ function Get-SitInstallTags {
     @{ product = 'scheduleit'; ring = "r$($Profile.Ring)"; edition = "$($Profile.Edition)"; hosting = 'ca'; tenant = "$($Profile.Company)"; owner = 'invardia'; purpose = 'job scheduling'; installId = $InstallId }
 }
 
+function Get-SitListedAzureRows {
+    <# Pure (1.2.37, RIGHTS-HANDOVER-CONVERTER (e)). The Azure rights the install's rights copy (-Rights, Get-SitInstallRights)
+       lists for its id-sit-* identities, as { Identity; Role; Scope } with the scope still a placeholder (<st>/..., <caj>/...):
+       the rows the deploy grants. A '[when: ...]' row (never granted) and every bracketed note are left out. #>
+    param([Parameter(Mandatory)]$Rights)
+    @(foreach ($r in @($Rights.roles | Where-Object { "$($_.identity)" -like 'id-sit-*' })) {
+        foreach ($a in @($r.rights.azure)) {
+            if (-not $a -or "$a" -match '\[when:') { continue }
+            $name, $scope = ("$a" -replace '\s*\[[^\]]*\]', '').Trim() -split '@', 2
+            [pscustomobject]@{ Identity = "$($r.identity)"; Role = "$name".Trim(); Scope = "$scope".Trim() }
+        }
+    })
+}
+function Find-SitUnlistedRoleAssignments {
+    <# Pure (1.2.37, RIGHTS-HANDOVER-CONVERTER (e)). The live Azure role assignments (-Live: ARM roleAssignments items, at,
+       above and below the install's resource group) of ScheduleIT's identities (-Principals: principalId -> id-sit-<role>)
+       that the rights list does not name (-Expected: { Scope; PrincipalId; RoleDefinitionId } = every listed row resolved).
+       Compared on principal + role definition (its GUID) + scope, case-insensitive. Any other principal is not ours and
+       is never reported. -> { Identity; PrincipalId; RoleDefinitionId; Scope; Id } sorted by identity, scope. The deploy
+       REPORTS them and removes nothing (a leftover like the updater's Jobs Operator of 2026-11-19 went unnoticed 3 weeks). #>
+    param([AllowEmptyCollection()][object[]]$Expected = @(), [AllowEmptyCollection()][object[]]$Live = @(), [Parameter(Mandatory)][System.Collections.IDictionary]$Principals)
+    $norm = { param($s) "$s".Trim().TrimEnd('/').ToLowerInvariant() }
+    $rid = { param($s) ("$s".Trim().TrimEnd('/') -split '/')[-1].ToLowerInvariant() }
+    $byPid = @{}; foreach ($k in @($Principals.Keys)) { $byPid["$k".ToLowerInvariant()] = "$($Principals[$k])" }
+    $want = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($e in @($Expected)) { if ($e) { $null = $want.Add("$("$($e.PrincipalId)".ToLowerInvariant())|$(& $rid $e.RoleDefinitionId)|$(& $norm $e.Scope)") } }
+    @(foreach ($x in @($Live)) {
+        if (-not $x) { continue }
+        $p = if ($x.PSObject.Properties['properties']) { $x.properties } else { $x }
+        $prn = "$($p.principalId)".ToLowerInvariant()
+        if (-not $byPid.ContainsKey($prn)) { continue }
+        if ($want.Contains("$prn|$(& $rid $p.roleDefinitionId)|$(& $norm $p.scope)")) { continue }
+        [pscustomobject]@{ Identity = $byPid[$prn]; PrincipalId = $prn; RoleDefinitionId = (& $rid $p.roleDefinitionId); Scope = "$($p.scope)"; Id = "$($x.id)" }
+    }) | Sort-Object Identity, Scope
+}
+function Get-SitUnlistedRightLine {
+    <# Pure (1.2.37). The deploy's WARN line for one unlisted assignment (Find-SitUnlistedRoleAssignments; -RoleName: the
+       role definition's name, '' when it could not be read). #>
+    param([Parameter(Mandatory)]$Unlisted, [AllowEmptyString()][string]$RoleName = '')
+    $rn = if ($RoleName) { $RoleName } else { "role definition $($Unlisted.RoleDefinitionId)" }
+    "rights read-back: $($Unlisted.Identity) holds '$rn' on $($Unlisted.Scope) - NOT in sit-identity-rights.json; left in place (the deploy never removes a right): remove it if it is a leftover, or add it to the list"
+}
 function Test-SitPatchRightAllowed {
     # one image-patch rights row at a CUSTOMER install (pure): a conditional row (never granted) passes; a granted row only
     # when it is one of the four ruled built-in roles on <acr>, <caj>/caj-sit-* (never an excluded job) or <ca>/ca-sit-web
@@ -413,6 +467,15 @@ function Get-SitInstallRights {
         # the internal install: the file, without the roles and the rights only a customer install gets
         $copy.roles = @($copy.roles | Where-Object { -not ($_.PSObject.Properties['customerOnly'] -and $_.customerOnly) })
         foreach ($r in @($copy.roles)) { if ($r.PSObject.Properties['rights'] -and $r.rights -and $r.rights.PSObject.Properties['azure']) { $r.rights.azure = @(@($r.rights.azure) | Where-Object { $_ -notmatch $script:SitCustomerOnlyRightRx }) } }
+        # INTERNAL-VIA-SUPPORT (owner decision c5ee0575): the deploy role is the identity that runs the deploy - the Invardia
+        # Support app (-DeployPrincipalId), as at a customer. The file's principal (the Tier-0 management identity) is never
+        # granted to again: no -DeployPrincipalId = no principal, and Deploy-ScheduleITBase refuses the role. Its rights are
+        # the customer's: opened for the install run and closed at its end (Close-SitInstallGrants; Invardia ruling 2026-12-08)
+        foreach ($r in @($copy.roles | Where-Object role -eq 'deploy')) {
+            $dp = $(if ($DeployPrincipalId) { $DeployPrincipalId } else { $null })
+            if ($r.PSObject.Properties['principalId']) { $r.principalId = $dp } else { $r | Add-Member -NotePropertyName principalId -NotePropertyValue $dp }
+            $r.identity = 'the Invardia Support app of the internal install''s Support environment (for the install run only)'
+        }
         return $copy
     }
     $drop = @($copy.roles | Where-Object { $_.role -in $script:SitInternalOnlyRoles })
@@ -420,6 +483,9 @@ function Get-SitInstallRights {
     $keep = @(foreach ($r in @($copy.roles | Where-Object { $_.role -notin $script:SitInternalOnlyRoles })) {
         if ($r.PSObject.Properties['rights'] -and $r.rights -and $r.rights.PSObject.Properties['azure']) {
             $r.rights.azure = @(@($r.rights.azure) | Where-Object { -not ($_ -match '@<caj>/(caj-sit-[a-z0-9-]+)' -and $Matches[1] -in $dropJobs) })
+        }
+        if ($r.PSObject.Properties['rights'] -and $r.rights) {
+            foreach ($k in 'azure', 'graph', 'appRoles') { if ($r.rights.PSObject.Properties[$k]) { $r.rights.$k = @(@($r.rights.$k) | Where-Object { "$_" -notmatch $script:SitVendorOnlyRightRx }) } }
         }
         if ($r.role -eq 'host') {
             foreach ($k in 'principalId', 'appId') { if ($r.PSObject.Properties[$k]) { $r.$k = $null } }
@@ -429,7 +495,7 @@ function Get-SitInstallRights {
             # caj-sit-* that run our images (never caj-sit-support) and ITS ca-sit-web - nothing else is granted. A row
             # still waiting for a ruling ('[when: ...]') stays listed and is never granted (Deploy-ScheduleITBase skips it).
             $r.rights.azure = @(@($r.rights.azure) | Where-Object { Test-SitPatchRightAllowed "$_" })
-            foreach ($k in 'sql', 'keyVault', 'graph', 'exchange', 'groups') { if ($r.rights.PSObject.Properties[$k]) { $r.rights.$k = @() } }
+            foreach ($k in 'sql', 'keyVault', 'graph', 'exchange', 'groups', 'appRoles') { if ($r.rights.PSObject.Properties[$k]) { $r.rights.$k = @() } }
         }
         if ($r.role -eq 'deploy') {
             if ($r.PSObject.Properties['principalId']) { $r.principalId = $(if ($DeployPrincipalId) { $DeployPrincipalId } else { $null }) }
@@ -664,8 +730,9 @@ function Close-SitOpenGrants {
 # (install review HIGH, 2026-12-04): a run that stops anywhere - also before the base deploy writes its facts - leaves
 # every grant it made on record for the close. <name>.open-grants.json = { open: [entries], closed: [{ what, closedUtc }] }.
 function Get-SitOpenGrantsPath {
+    # every install, the internal one too (INTERNAL-VIA-SUPPORT, Invardia ruling 2026-12-08: its install-time grants are
+    # opened for the run and closed at its end, as at a customer): internal = internal\internal.open-grants.json
     param([Parameter(Mandatory)]$Profile)
-    if ($Profile.Kind -eq 'internal') { throw 'the internal install opens no install-time grants' }
     Join-Path (Split-Path -Parent $Profile.FactsPath) "$($Profile.Name).open-grants.json"
 }
 function Read-SitOpenGrants {
@@ -1401,23 +1468,32 @@ function Get-SitProductionMismatch {
     $null
 }
 function Get-SitInstallAuth {
-    <# Signs in for the install. internal -> the MFN management SPN (certificate, the bootstrap path). A customer -> the
-       Invardia Support app (New-SitSupportProxy: every call recorded in the customer's audit log, SQL and Key Vault through
-       their own recorded calls), or - auth 'browser' - the customer admin's own browser sign-in (the installer).
+    <# Signs in for the install, ALWAYS through the Invardia Support app of the install's Support environment
+       (New-SitSupportProxy: every call recorded in the environment's audit log, SQL and Key Vault through their own recorded
+       calls) - the internal install too since 1.2.36 (INTERNAL-VIA-SUPPORT, owner decision c5ee0575: "Yes - Support app,
+       never Tier 0"); or - a customer's auth 'browser' - the customer admin's own browser sign-in (the installer).
+       The Tier-0 management identity is never used and never a fallback: a profile that asks for it ('mfn') is refused, and
+       an internal install whose Support environment is not registered is refused with the name of what is missing.
        Returns { Kind; Auth (for -Auth); AppId; TenantId; ObjectId; PrincipalType; UserName }. -ResolveObjectId: the
-       Support app's object id in the customer tenant (one Graph read), for the deploy role's grants. #>
+       Support app's object id in the install's tenant (one Graph read), for the deploy role's grants. #>
     param([Parameter(Mandatory)]$Profile, [string]$Reason = 'ScheduleIT deploy', [switch]$ResolveObjectId)
+    if ($Profile.Auth -eq 'mfn') {
+        if ($Profile.Kind -ne 'internal') { throw 'a customer install signs in through the Invardia Support app only, never the MFN management SPN - refused' }
+        throw 'the internal install never signs in as the Tier-0 management identity (owner decision c5ee0575, INTERNAL-VIA-SUPPORT): it signs in through the Invardia Support app - refused'
+    }
     Assert-SitInstallProfile $Profile
     if (-not (Get-Command New-SitAuth -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $script:SitRepo 'src\ScheduleIT.Common\ScheduleIT.Common.psm1') -Force -Global }
-    if ($Profile.Auth -eq 'mfn') {
-        if ($Profile.Kind -ne 'internal') { throw 'a customer install never signs in as the MFN management SPN - refused' }
-        if ($script:SitInstallSeam.Mfn) { return (& $script:SitInstallSeam.Mfn $Profile) }
-        $null = Get-SitInternalValues   # the vendor's tree only
-        return (New-SitInternalAuth -Repo $script:SitRepo)
+    if ($Profile.Kind -eq 'internal') {
+        # no automatic fallback to Tier 0 (owner decision c5ee0575): a missing Support environment refuses, naming it. A
+        # security patch that truly needs the management identity is told to Invardia first and run by hand - never here.
+        if ("$($Profile.SupportHandle)" -cnotmatch $script:SitNameRx) { throw "the internal install names no Invardia Support environment (SupportHandle in deploy\internal\SitInternalInstall.ps1) - refused: Invardia must register the internal install's Support environment (handle 'internal', tenant $($Profile.TenantId), subscription $($Profile.SubscriptionId)); the Tier-0 management identity is never a fallback (owner decision c5ee0575)" }
+        if ("$($Profile.SupportAppId)" -notmatch $script:SitGuidRx) { throw "the internal install records no supportAppId for Support environment '$($Profile.SupportHandle)' (SupportAppId in deploy\internal\SitInternalInstall.ps1) - refused: Invardia names the Support app of that environment; the Tier-0 management identity is never a fallback (owner decision c5ee0575)" }
     }
-    if ($Profile.Kind -ne 'customer') { throw 'the internal install never signs in through the Invardia Support app - refused' }
-    if ($Profile.Auth -eq 'browser') { return (New-SitBrowserInstallAuth -Profile $Profile -ResolveObjectId:$ResolveObjectId) }
-    if ("$Reason".Trim().Length -lt 3) { throw 'a customer deploy needs -Reason (shown to the customer in their audit log)' }
+    if ($Profile.Auth -eq 'browser') {
+        if ($Profile.Kind -ne 'customer') { throw 'the internal install never signs in with a browser - refused' }
+        return (New-SitBrowserInstallAuth -Profile $Profile -ResolveObjectId:$ResolveObjectId)
+    }
+    if ("$Reason".Trim().Length -lt 3) { throw 'a deploy through the Invardia Support app needs -Reason (shown in the environment''s audit log)' }
     $s = Get-SitSupportSession
     if (-not ($s -is [System.Collections.IDictionary]) -or "$($s['Environment'])" -ne $Profile.SupportHandle) {
         # 1.2.31 (e): a profile whose production flag is not the Support environment's kind is said in plain words - which
@@ -1454,6 +1530,337 @@ function Get-SitInstallAuth {
         if ($oid -notmatch $script:SitGuidRx) { throw "the Support app's service principal in tenant $($Profile.TenantId) could not be read" }
     }
     [pscustomobject]@{ Kind = 'support'; Auth = $auth; AppId = "$($s['AppId'])"; TenantId = $Profile.TenantId; ObjectId = $oid; PrincipalType = 'ServicePrincipal'; UserName = $null }
+}
+
+# INTERNAL-VIA-SUPPORT rights (Invardia ruling 2026-12-08 on owner decision c5ee0575): the decision covers EXACTLY the rights
+# the Invardia Support app holds at a CUSTOMER ScheduleIT install for the installer - the same roles, the same scopes, rg-sit
+# only. ONE list for both kinds: Kinds = the installs the row applies to; Held = setup (the Support app's Setup level, given
+# outside these scripts), run (opened by the install run and closed at its end, deploy\Close-SitInstallGrants.ps1) or
+# standing. The internal install uses a SUBSET of the customer rows (tests/ScheduleIT.InternalViaSupport.Tests.ps1).
+$script:SitSupportAppRights = @(
+    [pscustomobject]@{ Right = 'Contributor'; Scope = '<rg>'; Held = 'setup'; Kinds = @('customer', 'internal'); Use = 'the deploys create and change the resources in the install''s resource group; the release run reads and starts caj-sit-updater (at a customer Invardia''s Invoke-InvardiaInstallJob does the same)' }
+    [pscustomobject]@{ Right = 'User Access Administrator'; Scope = '<rg>'; Held = 'setup'; Kinds = @('customer', 'internal'); Use = 'the deploys grant the identities their rights from sit-identity-rights.json, create the SQL audit writer role and open the run''s own grants' }
+    [pscustomobject]@{ Right = 'Storage Blob Data Contributor'; Scope = '<st>/containers/releases'; Held = 'run'; Kinds = @('customer', 'internal'); Use = 'the deploy role: opened by Deploy-ScheduleITBase for the run (at internal also by a Support-app run, Invoke-SitInternalRun), closed by Close-SitInstallGrants' }
+    [pscustomobject]@{ Right = 'Key Vault Secrets Officer'; Scope = '<kv>'; Held = 'run'; Kinds = @('customer', 'internal'); Use = 'the deploy role: the install key placeholders; opened for the run (at internal also by a Support-app run, Invoke-SitInternalRun), closed by Close-SitInstallGrants' }
+    [pscustomobject]@{ Right = 'member of grp-sit-sql-admins (the SQL server''s Entra admin)'; Scope = '<sql>'; Held = 'run'; Kinds = @('customer', 'internal'); Use = 'Deploy-SitSql: the schema and the access (at internal also a Support-app run, Invoke-SitInternalRun: the storage-to-SQL copy); recorded before it is added, removed by Close-SitInstallGrants' }
+    [pscustomobject]@{ Right = 'Microsoft Graph AppRoleAssignment.ReadWrite.All'; Scope = 'tenant'; Held = 'setup'; Kinds = @('customer', 'internal'); Use = 'Grant-SitGraphRoles: the job identities'' Graph roles from sit-identity-rights.json (the Support app''s Graph set, framework G6)' }
+    [pscustomobject]@{ Right = 'Microsoft Graph: find or create grp-sit-sql-admins and change its members'; Scope = 'tenant'; Held = 'setup'; Kinds = @('customer', 'internal'); Use = 'Deploy-SitSql: the SQL admin group (the Support app''s Graph set, framework G6)' }
+    [pscustomobject]@{ Right = 'Microsoft Graph: the portal''s app registration'; Scope = 'tenant'; Held = 'setup'; Kinds = @('customer', 'internal'); Use = 'Deploy-SitWeb: the sign-in app registration (the Support app''s Graph set, framework G6)' }
+    [pscustomobject]@{ Right = 'Storage Queue Data Message Sender'; Scope = '<st>/queues/sit-support'; Held = 'standing'; Kinds = @('customer'); Use = 'the one support request, with the customer''s consent (the internal install has no support queue)' }
+    [pscustomobject]@{ Right = 'SQL sit_support_read (the read-only user [Invardia Support])'; Scope = '<sql>'; Held = 'standing'; Kinds = @('customer'); Use = 'support access, with the customer''s level (the internal install has no support roles)' }
+)
+# what the internal install's vendor scripts would need BEYOND the customer rows and is NOT decided: never granted, never
+# used - a path that needs one is refused (Get-SitNewRightRefusal) until the owner decides. EMPTY since lane l36d:
+#  - (a)-(d) the agent rollout, the unsigned cloud code publish, the break-glass pull and the storage-to-SQL copy run INSIDE a
+#    Support-app run of the internal install (Invardia ruling 2026-12-08, AUTO-DECIDE-1, no new right; $script:SitInternalRunOps);
+#  - (e) the environment join is decided and granted: $script:SitInternalExtraRights below.
+$script:SitInternalNewRights = [ordered]@{}
+# the ONE right the internal install's Support app holds BEYOND the customer set (REQUIREMENTS INTERNAL-NEW-RIGHTS (e)): owner
+# decision cf06e931 ("A) Grant the one right"), granted by Invardia 2026-12-08 - a custom role holding ONLY
+# Microsoft.App/managedEnvironments/join/action, assignable only at Invardia's environment cae-invardia, assigned to the
+# internal Support app there. Used by Deploy-SitCloudJobs (caj-sit-events) and Deploy-SitImagePatchJob (internal
+# caj-sit-imagepatch): those jobs run in Invardia's environment because its queue account's firewall admits that subnet.
+# Nothing in these scripts grants it (Invardia does); a job in ANY other environment outside rg-sit is refused.
+$script:SitInternalExtraRights = @(
+    [pscustomobject]@{ Right = 'Microsoft.App/managedEnvironments/join/action (custom role "Invardia Container Apps environment join", that action only)'; Scope = 'cae-invardia (Invardia''s Container Apps environment: EventsEnvironmentRg / EventsEnvironmentName in the vendor-only install file)'; Held = 'setup (granted by Invardia)'; Decision = 'cf06e931'; Use = 'deploy\Deploy-SitCloudJobs.ps1 (caj-sit-events), deploy\Deploy-SitImagePatchJob.ps1 (internal caj-sit-imagepatch)' }
+)
+function Get-SitInternalExtraRights {
+    # Pure. The rights the internal install's Support app holds beyond the customer set - exactly the one environment join
+    @($script:SitInternalExtraRights | ForEach-Object { [pscustomobject]@{ Right = $_.Right; Scope = $_.Scope; Held = $_.Held; Decision = $_.Decision; Use = $_.Use } })
+}
+function Get-SitInternalJoinEnvironmentId {
+    # the ONE environment outside rg-sit the internal install may join (cae-invardia), from the vendor-only install file
+    param([Parameter(Mandatory)]$Profile)
+    if ($Profile.Kind -ne 'internal') { return $null }
+    $iv = Get-SitInternalValues
+    if (-not "$($iv.EventsEnvironmentRg)" -or -not "$($iv.EventsEnvironmentName)") { return $null }
+    "/subscriptions/$($Profile.SubscriptionId)/resourceGroups/$($iv.EventsEnvironmentRg)/providers/Microsoft.App/managedEnvironments/$($iv.EventsEnvironmentName)"
+}
+function Test-SitJobEnvironmentAllowed {
+    <# True when a container job of this install may run in -EnvironmentId: an environment in the install's resource group
+       (every install), or - the internal install only - Invardia's environment cae-invardia (owner decision cf06e931, the one
+       join right). Anything else outside rg-sit is refused (case-insensitive ARM ids). #>
+    param([Parameter(Mandatory)]$Profile, [Parameter(Mandatory)][AllowEmptyString()][string]$EnvironmentId, [Parameter(Mandatory)][string]$ResourceGroupId)
+    if (Test-SitScopeInResourceGroup -Scope $EnvironmentId -ResourceGroupId $ResourceGroupId) { return $true }
+    $join = Get-SitInternalJoinEnvironmentId -Profile $Profile
+    [bool]($join -and "$EnvironmentId".TrimEnd('/').ToLowerInvariant() -eq $join.ToLowerInvariant())
+}
+function Get-SitJobEnvironmentRefusal {
+    # Pure. The refusal of a job in an environment outside the install's resource group that is not the one granted join
+    param([Parameter(Mandatory)][string]$What, [string]$EnvironmentId)
+    "$What`: refused - the environment $("$EnvironmentId".Split('/')[-1]) is outside the install's resource group and is not the one environment the internal install's Invardia Support app may join (cae-invardia: owner decision cf06e931, the custom role 'Invardia Container Apps environment join', granted by Invardia). A customer install's jobs run in its own environment in its resource group; any other environment is a new right for the owner to decide. Never a fallback to another identity."
+}
+function Get-SitSupportAppRights {
+    <# Pure. The rights the Invardia Support app holds for a ScheduleIT install of this kind (customer / internal): one row
+       per right { Right; Scope; Held; Use }. The internal rows are a subset of the customer rows (one list). #>
+    param([Parameter(Mandatory)][ValidateSet('customer', 'internal')][string]$Kind)
+    @($script:SitSupportAppRights | Where-Object { $Kind -in $_.Kinds } | ForEach-Object { [pscustomobject]@{ Right = $_.Right; Scope = $_.Scope; Held = $_.Held; Use = $_.Use } })
+}
+function Get-SitInternalNewRights {
+    # Pure. What the internal install would need beyond the customer rows - never granted; each path refuses
+    @(foreach ($k in $script:SitInternalNewRights.Keys) { $n = $script:SitInternalNewRights[$k]; [pscustomobject]@{ Use = $k; Right = $n.Right; Scope = $n.Scope; Held = $n.Held; Script = $n.Script; Why = $n.Why } })
+}
+function Get-SitNewRightRefusal {
+    <# Pure. The refusal of a path that needs a right the Support app does not hold at a customer install ($script:SitInternalNewRights). #>
+    param([Parameter(Mandatory)][string]$Use, [string]$What)
+    $n = $script:SitInternalNewRights[$Use]
+    if (-not $n) { throw "'$Use' is not a known new right" }
+    "$(if ($What) { "$What`: " })refused - needs owner decision (new right): $($n.Right) on $($n.Scope), held $($n.Held) - $($n.Why). The Invardia Support app holds at the internal install exactly the rights it holds at a customer ScheduleIT install (owner decision c5ee0575, Invardia ruling 2026-12-08); anything beyond is the owner's to decide (REQUIREMENTS INTERNAL-VIA-SUPPORT). Never a fallback to another identity."
+}
+function Test-SitScopeInResourceGroup {
+    # Pure. True when an ARM id is the resource group itself or inside it (case-insensitive, as ARM answers ids)
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Scope, [Parameter(Mandatory)][string]$ResourceGroupId)
+    $s = "$Scope".TrimEnd('/').ToLowerInvariant(); $rg = "$ResourceGroupId".TrimEnd('/').ToLowerInvariant()
+    [bool]($s -and ($s -eq $rg -or $s.StartsWith("$rg/")))
+}
+
+# ---- INTERNAL-RUN-1 (lane l36d, 1.2.36; Invardia ruling 2026-12-08, AUTO-DECIDE-1 - no new right) -------------------------
+# The agent rollout, the unsigned cloud code publish, the break-glass pull and the storage-to-SQL copy run INSIDE a
+# Support-app run of the internal install, like a customer install run: the run-time rights the customer installer opens
+# (the customer rows of $script:SitSupportAppRights held 'run') are opened at the run's start, recorded BEFORE each is made
+# (internal\internal.open-grants.json), and ALWAYS closed and read back at its end (deploy\Close-SitInstallGrants.ps1
+# -Install internal), also when a step fails. One way, as at a customer. Outside such a run each path refuses, naming the
+# wrapper (deploy\Invoke-SitInternalRun.ps1). The run is marked by internal\internal.run.json (its run id) and the
+# process variable SIT_INTERNAL_RUN (the same id; a child pwsh inherits it, so the rollout's Publish-SitAgentPackage child
+# is inside the run too). (e) the join on cae-invardia is a granted setup right (owner decision cf06e931,
+# $script:SitInternalExtraRights), never opened or closed by a run.
+$script:SitInternalRunOps = [ordered]@{
+    AgentRollout     = [pscustomobject]@{ Use = 'agent-rollout'; Script = 'tools\Invoke-SitAgentRollout.ps1'; SignsIn = 'deploy\Publish-SitAgentPackage.ps1'; Grants = @('releases'); What = 'the agent rollout (agent-<version>.zip, latest.json, latest-canary.json in releases/)' }
+    CloudCode        = [pscustomobject]@{ Use = 'cloud-code-publish'; Script = 'deploy\Publish-SitCloudCode.ps1'; SignsIn = 'deploy\Publish-SitCloudCode.ps1'; Grants = @('releases'); What = 'the unsigned cloud code publish (cloud-<version>.zip, cloud-latest.json in releases/)' }
+    PullNow          = [pscustomobject]@{ Use = 'break-glass-pull'; Script = 'deploy\Invoke-SitProPullNow.ps1'; SignsIn = 'deploy\Invoke-SitProPullNow.ps1'; Grants = @('releases', 'vault'); What = 'the break-glass pull (the install key and the licence from the vault, the release into releases/)' }
+    CopyStorageToSql = [pscustomobject]@{ Use = 'storage-to-sql-copy'; Script = 'tools\Copy-SitStorageToSql.ps1'; SignsIn = 'tools\Copy-SitStorageToSql.ps1'; Grants = @('sql-admin'); What = 'the storage-to-SQL copy (every table, as the SQL admin)' }
+    # the internal deploy (1.2.36 review round 1 M1): the base deploy and the SQL deploy open their own run-time grants (the
+    # deploy role, the SQL admin membership: recorded before each is made) - the run opens nothing before them, but ALWAYS
+    # closes and reads back what they opened. Outside a run both refuse at -Install internal (Assert-SitInternalDeployRun).
+    Deploy           = [pscustomobject]@{ Use = 'internal-deploy'; Script = 'deploy\Deploy-ScheduleITBase.ps1, Deploy-SitSql.ps1, Grant-SitGraphRoles.ps1, Deploy-SitWeb.ps1, Deploy-SitCloudJobs.ps1, Deploy-SitImagePatchJob.ps1'; SignsIn = 'deploy\Deploy-ScheduleITBase.ps1'; Grants = @(); Opens = 'Storage Blob Data Contributor on <st>/containers/releases + Key Vault Secrets Officer on <kv> (opened by the base deploy) + member of grp-sit-sql-admins on <sql> (added by the SQL deploy)'; What = 'the internal deploy (the base deploy and the SQL deploy open the deploy role and the SQL admin membership for the run)' }
+}
+# the run-time grants by key: each one IS a customer row of $script:SitSupportAppRights (Held run) - looked up there, never a
+# right of its own (Get-SitInternalRunRights refuses a key that is not exactly one such row)
+$script:SitInternalRunGrantRows = [ordered]@{
+    'releases'  = @{ Right = 'Storage Blob Data Contributor'; Scope = '<st>/containers/releases' }
+    'vault'     = @{ Right = 'Key Vault Secrets Officer'; Scope = '<kv>' }
+    'sql-admin' = @{ Right = 'member of grp-sit-sql-admins (the SQL server''s Entra admin)'; Scope = '<sql>' }
+}
+$script:SitInternalRunOpNames = @('AgentRollout', 'CloudCode', 'PullNow', 'CopyStorageToSql', 'Deploy')
+function Get-SitInternalRunRights {
+    <# Pure. The rights a Support-app run of the internal install opens for -Operation: the customer run-time rows of
+       $script:SitSupportAppRights the operations need (one per grant key, never twice) - { Key; Right; Scope; Held; Use }.
+       Deploy opens none here: its own scripts open (and record) theirs. #>
+    param([Parameter(Mandatory)][ValidateSet('AgentRollout', 'CloudCode', 'PullNow', 'CopyStorageToSql', 'Deploy')][string[]]$Operation)
+    $keys = @($Operation | ForEach-Object { @($script:SitInternalRunOps[$_].Grants) } | Select-Object -Unique)
+    @(foreach ($k in $script:SitInternalRunGrantRows.Keys) {
+        if ($k -notin $keys) { continue }
+        $g = $script:SitInternalRunGrantRows[$k]
+        $row = @($script:SitSupportAppRights | Where-Object { $_.Right -eq $g.Right -and $_.Scope -eq $g.Scope -and $_.Held -eq 'run' -and 'customer' -in $_.Kinds -and 'internal' -in $_.Kinds })
+        if ($row.Count -ne 1) { throw "run grant '$k' ($($g.Right) on $($g.Scope)) is not one run-time right the Support app holds at a customer install - refused (no new right)" }
+        [pscustomobject]@{ Key = $k; Right = $row[0].Right; Scope = $row[0].Scope; Held = $row[0].Held; Use = $row[0].Use }
+    })
+}
+function Get-SitInternalRunPath {
+    # the run marker next to the install's grant record: internal\internal.run.json
+    param([Parameter(Mandatory)]$Profile)
+    Join-Path (Split-Path -Parent $Profile.FactsPath) "$($Profile.Name).run.json"
+}
+function Get-SitInternalRun {
+    <# The Support-app run of the internal install this process is inside, or $null: SIT_INTERNAL_RUN names a run id AND
+       internal\internal.run.json (written by that run, removed at its end) holds the same id. #>
+    param([string]$Repo = $script:SitRepo)
+    $id = "$env:SIT_INTERNAL_RUN".Trim()
+    if ($id -notmatch $script:SitGuidRx) { return $null }
+    $p = try { Get-SitInternalRunPath (Get-SitInstallProfile -Install 'internal' -Repo $Repo) } catch { return $null }
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    $r = try { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { return $null }
+    if (-not $r -or "$($r.runId)" -ne $id) { return $null }
+    $r
+}
+function Test-SitInternalRunUse {
+    # True when this process is inside a Support-app run of the internal install that was opened for -Use
+    param([Parameter(Mandatory)][string]$Use, [string]$Repo = $script:SitRepo)
+    $r = Get-SitInternalRun -Repo $Repo
+    [bool]($r -and $Use -in @($r.uses | ForEach-Object { "$_" }))
+}
+function Get-SitInternalRunRefusal {
+    <# Pure. The refusal of an internal run operation called OUTSIDE a Support-app run of the internal install: names the
+       script, the run-time rights it needs and the wrapper command that runs it inside one. #>
+    param([Parameter(Mandatory)][string]$Use, [string]$Script)
+    $op = @($script:SitInternalRunOps.Keys | Where-Object { $script:SitInternalRunOps[$_].Use -eq $Use })
+    if (-not $op.Count) { throw "'$Use' is not an internal run operation" }
+    $o = $script:SitInternalRunOps[$op[0]]
+    $need = if (@($o.Grants).Count) { @(Get-SitInternalRunRights -Operation $op[0] | ForEach-Object { "$($_.Right) on $($_.Scope)" }) -join ' + ' } else { "$($o.Opens)" }
+    "$(if ($Script) { $Script } else { $o.SignsIn }): refused outside a Support-app run of the internal install - $($o.What) needs $need, which the Invardia Support app holds only for an install / update run (opened at its start, closed at its end, as at a customer; Invardia ruling 2026-12-08, AUTO-DECIDE-1). Run it inside one: pwsh -NoProfile -File deploy\Invoke-SitInternalRun.ps1 -Operation $($op[0]) -Reason '<why>' (it opens the run's grants, runs it and always closes them). Never a fallback to another identity."
+}
+function Assert-SitInternalDeployRun {
+    <# 1.2.36 review round 1 M1: the deploy role and the SQL admin membership are never standing at the internal install
+       either. Deploy-ScheduleITBase and Deploy-SitSql open them for the run, so at -Install internal they run ONLY inside a
+       Support-app run of the internal install opened for the deploy (deploy\Invoke-SitInternalRun.ps1 -Operation Deploy:
+       its finally always closes and reads back); outside one they refuse BEFORE any sign-in or write, naming the wrapper.
+       A customer install is unchanged (its installer closes in its own finally). #>
+    param([Parameter(Mandatory)]$Profile, [Parameter(Mandatory)][string]$Script)
+    if ($Profile.Kind -ne 'internal') { return }
+    $repo = if ($Profile.PSObject.Properties['Repo'] -and $Profile.Repo) { "$($Profile.Repo)" } else { $script:SitRepo }
+    if (-not (Test-SitInternalRunUse -Use 'internal-deploy' -Repo $repo)) { throw (Get-SitInternalRunRefusal -Use 'internal-deploy' -Script $Script) }
+}
+
+function Get-SitInternalSupportAuth {
+    <# INTERNAL-VIA-SUPPORT (owner decision c5ee0575): the sign-in of the vendor's own release / publish scripts that work on
+       the internal install - the internal install's Invardia Support app, exactly as its deploy (Get-SitInstallAuth). Never
+       the Tier-0 management identity, never a fallback to it: a missing Support environment refuses with its name.
+       -Use names what the sign-in is for (Invardia ruling 2026-12-08: only the rights the Support app holds at a customer
+       install): updater-start (the release run's read and start of caj-sit-updater: Contributor on rg-sit) signs in at any
+       time; agent-rollout, cloud-code-publish, break-glass-pull and storage-to-sql-copy need a run-time right, so they sign
+       in only INSIDE a Support-app run of the internal install opened for them (Invoke-SitInternalRun, lane l36d;
+       Invardia ruling 2026-12-08, AUTO-DECIDE-1) - outside one they are refused BEFORE any sign-in, naming the wrapper.
+       Returns the -Auth value (a Proxy). #>
+    param([Parameter(Mandatory)][ValidateLength(3, 500)][string]$Reason,
+        [Parameter(Mandatory)][ValidateSet('updater-start', 'agent-rollout', 'cloud-code-publish', 'break-glass-pull', 'storage-to-sql-copy')][string]$Use, [string]$Repo = $script:SitRepo)
+    if ($script:SitInternalNewRights.Contains($Use)) { throw (Get-SitNewRightRefusal -Use $Use -What $script:SitInternalNewRights[$Use].Script) }
+    if ($Use -ne 'updater-start' -and -not (Test-SitInternalRunUse -Use $Use -Repo $Repo)) { throw (Get-SitInternalRunRefusal -Use $Use) }
+    (Get-SitInstallAuth -Profile (Get-SitInstallProfile -Install 'internal' -Repo $Repo) -Reason $Reason).Auth
+}
+
+function Open-SitRunRoleGrant {
+    <# One run-time role assignment of the identity that runs the install, exactly as the base deploy's Grant opens the deploy
+       role (deploy\Deploy-ScheduleITBase.ps1): the fixed assignment name (Get-SitRoleAssignmentName), RECORDED in the
+       install's grant record BEFORE it is made (Add-SitOpenGrantRecord), the same right under another name recorded too,
+       then read back (Confirm-SitRoleAssignment). Closed by deploy\Close-SitInstallGrants.ps1. #>
+    param([Parameter(Mandatory)]$Profile, [Parameter(Mandatory)][hashtable]$Auth, [Parameter(Mandatory)][string]$Scope,
+          [Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$Role, [string]$PrincipalType = 'ServicePrincipal')
+    $arm = 'https://management.azure.com'; $subId = "/subscriptions/$($Profile.SubscriptionId)"
+    $f = [uri]::EscapeDataString("roleName eq '$Role'")
+    $rd = @(Invoke-SitRest -Uri "$arm$subId/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01&`$filter=$f" -Auth $Auth -All)
+    if ($rd.Count -ne 1) { throw "built-in role '$Role' not found" }
+    $rdId = "$subId/providers/Microsoft.Authorization/roleDefinitions/$($rd[0].name)"
+    $name = Get-SitRoleAssignmentName -Scope $Scope -PrincipalId $PrincipalId -Role $Role
+    Add-SitOpenGrantRecord -Profile $Profile -Entry "$Scope/providers/Microsoft.Authorization/roleAssignments/$name|$Role"
+    $body = @{ properties = @{ roleDefinitionId = $rdId; principalId = $PrincipalId; principalType = $PrincipalType } }
+    try { $null = Invoke-SitRest -Method PUT -Uri "$arm$Scope/providers/Microsoft.Authorization/roleAssignments/$name`?api-version=2022-04-01" -Body $body -Auth $Auth; Write-SitLog "$Role opened for this run on $(($Scope -split '/')[-1])" WARN }
+    catch {
+        if ("$_" -notmatch 'RoleAssignmentExists') { throw }
+        # the same right under another assignment name: recorded too, so the close removes it
+        foreach ($x in @((Invoke-SitRest -Uri "$arm$Scope/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=atScope()" -Auth $Auth).value | Where-Object { "$($_.properties.principalId)" -eq $PrincipalId -and "$($_.properties.roleDefinitionId)" -eq $rdId -and "$($_.properties.scope)" -eq $Scope })) {
+            Add-SitOpenGrantRecord -Profile $Profile -Entry "$($x.id)|$Role"
+        }
+        Write-SitLog "$Role on $(($Scope -split '/')[-1]) exists - recorded, closed at the end of this run" WARN
+    }
+    $null = Confirm-SitRoleAssignment -Scope $Scope -PrincipalId $PrincipalId -RoleDefinitionId $rdId -RoleName $Role -Auth $Auth
+    $rdId
+}
+function Wait-SitKeyVaultRight {
+    # the base deploy's Key Vault wait: a 403 (the Secrets Officer right still spreading) is waited for, up to -Tries x
+    # -StepSeconds; the probe LISTS the secrets (no value is read)
+    param([Parameter(Mandatory)][hashtable]$Auth, [Parameter(Mandatory)][string]$VaultName, [int]$Tries = 12, [int]$StepSeconds = 15)
+    for ($i = 1; ; $i++) {
+        try { $null = Invoke-SitRest -Uri "https://$VaultName.vault.azure.net/secrets?maxresults=1&api-version=7.4" -Resource KeyVault -Auth $Auth -MaxRetries 1; return }
+        catch {
+            if ("$_" -notmatch 'HTTP 403') { throw }
+            if ($i -ge $Tries) { throw "$VaultName`: no data access after $([int]($Tries * $StepSeconds / 60)) min (the Secrets Officer right has not reached the vault yet) - run again" }
+            if ($i -eq 1) { Write-SitLog "$VaultName`: the Secrets Officer right is still spreading in Azure - waiting" WARN }
+            Start-Sleep -Seconds $StepSeconds
+        }
+    }
+}
+function Open-SitInternalRunGrants {
+    <# Opens the run-time grants of a Support-app run of the internal install (-Rights from Get-SitInternalRunRights), the
+       way the customer installer opens them, and waits until Azure gives them:
+         releases   Storage Blob Data Contributor on releases - the deploy role row of the rights file (as the base deploy),
+                    waited for with Invoke-SitStorageRightWait (a probe read of releases/)
+         vault      Key Vault Secrets Officer on the install's vault - the deploy role row, waited for as the base deploy does
+         sql-admin  the Support app a member of the SQL admin group (grp-sit-sql-admins, the facts' sqlAdminGroupId), recorded
+                    BEFORE it is added (as Deploy-SitSql), waited for with Invoke-SitSqlLoginWait + Assert-SitSqlAdminNow
+       Every grant is in internal\internal.open-grants.json before it is made: the caller ALWAYS closes them. #>
+    param([Parameter(Mandatory)]$Profile, [Parameter(Mandatory)]$InstallAuth, [Parameter(Mandatory)][object[]]$Rights, [string]$RightsFile)
+    if ($Profile.Kind -ne 'internal') { throw 'Open-SitInternalRunGrants is for the internal install only (a customer''s grants are opened by its installer)' }
+    $auth = $InstallAuth.Auth; $oid = "$($InstallAuth.ObjectId)"
+    if ($oid -notmatch $script:SitGuidRx) { throw 'the identity that runs the internal run has no object id - nothing is opened' }
+    $f = Read-SitInstallFacts $Profile
+    $rgId = "/subscriptions/$($Profile.SubscriptionId)/resourceGroups/$($Profile.ResourceGroup)"
+    if (-not $RightsFile) { $RightsFile = Join-Path (Join-Path $Profile.Repo 'deploy') 'sit-identity-rights.json' }
+    # the deploy role exactly as the base deploy grants it at this install (Get-SitInstallRights -DeployPrincipalId)
+    $ri = Get-SitInstallRights -Profile $Profile -Rights (Get-Content -LiteralPath $RightsFile -Raw | ConvertFrom-Json) -DeployPrincipalId $oid
+    $deployRows = @(@($ri.roles | Where-Object role -eq 'deploy')[0].rights.azure | ForEach-Object { ("$_" -replace '\s*\[[^\]]*\]\s*$', '').Trim() })
+    $keys = @($Rights | ForEach-Object { "$($_.Key)" })
+    foreach ($r in @($Rights | Where-Object { $_.Key -in 'releases', 'vault' })) {
+        if ("$($r.Right)@$($r.Scope)" -notin $deployRows) { throw "$($r.Right) on $($r.Scope) is not a deploy-role right of this install - refused (no new right)" }
+        $scope = if ($r.Key -eq 'releases') { "$rgId/providers/Microsoft.Storage/storageAccounts/$($f.storageAccount)/blobServices/default/containers/releases" } else { "$rgId/providers/Microsoft.KeyVault/vaults/$($f.keyVault)" }
+        $null = Open-SitRunRoleGrant -Profile $Profile -Auth $auth -Scope $scope -PrincipalId $oid -Role $r.Right
+    }
+    if ('sql-admin' -in $keys) {
+        $g = Resolve-SitSqlAdminGroup -Auth $auth -GroupId "$($f.PSObject.Properties['sqlAdminGroupId'] ? $f.sqlAdminGroupId : '')"
+        Add-SitOpenGrantRecord -Profile $Profile -Entry "group:$($g.Id):$oid|the Invardia Support app's membership of $($g.DisplayName) (SQL admin for this install run)"
+        $added = Add-SitGroupMember -Auth $auth -GroupId $g.Id -MemberId $oid
+        Write-SitLog "the Invardia Support app is a member of $($g.DisplayName) for this run only$(if (-not $added) { ' (it was a member already)' }) - removed at the end (deploy\Close-SitInstallGrants.ps1)" WARN
+    }
+    # a grant still spreading in Azure is waited for, as the installer does
+    if ('releases' -in $keys) { Invoke-SitStorageRightWait -What 'releases/ (this run''s Blob Data Contributor)' -Action { $null = Get-SitBlob -Account $f.storageAccount -Container releases -Name 'cloud-latest.json' -Auth $auth } }
+    if ('vault' -in $keys) { Wait-SitKeyVaultRight -Auth $auth -VaultName $f.keyVault }
+    if ('sql-admin' -in $keys) {
+        $prevSql = $env:SIT_SQL; $prevConn = $env:SIT_SQL_CONNECTION
+        try {
+            $env:SIT_SQL = "$($f.sqlServer)/$($f.sqlDatabase)"; $env:SIT_SQL_CONNECTION = $null
+            $null = Invoke-SitSqlLoginWait -Refresh $(if ($auth['RefreshSql']) { $auth['RefreshSql'] } else { {} }) -Probe { Assert-SitSqlAdminNow -Auth $auth }
+        } finally { $env:SIT_SQL = $prevSql; $env:SIT_SQL_CONNECTION = $prevConn }
+    }
+    Write-SitLog "the run's grants are open: $(@($Rights | ForEach-Object { "$($_.Right) on $($_.Scope)" }) -join '; ')" WARN
+}
+function Invoke-SitInternalRun {
+    <# A Support-app run of the internal install (INTERNAL-RUN-1, lane l36d): marks the run (internal\internal.run.json +
+       SIT_INTERNAL_RUN), opens the run-time grants -Operation needs (& $Open $profile $rights - only customer run-time rows,
+       checked here against Get-SitSupportAppRights), runs each operation (& $Run[<operation>]) and ALWAYS - in a finally,
+       also when the open or a step throws - closes the grants (& $Close $profile: deploy\Close-SitInstallGrants.ps1) and
+       reads the close back (the grant record holds nothing open). A close that does not read back throws (the operation's
+       own error said with it); otherwise an operation's error is thrown as it was. Returns { RunId; Operations; Done;
+       Results; Rights; Closed }. #>
+    param([Parameter(Mandatory)][ValidateSet('AgentRollout', 'CloudCode', 'PullNow', 'CopyStorageToSql', 'Deploy')][string[]]$Operation,
+          [Parameter(Mandatory)][ValidateLength(10, 500)][string]$Reason,
+          [Parameter(Mandatory)][scriptblock]$Open, [Parameter(Mandatory)][scriptblock]$Close,
+          [Parameter(Mandatory)][System.Collections.IDictionary]$Run,
+          [string]$Repo = $script:SitRepo, [datetime]$NowUtc = [datetime]::UtcNow, [int]$StaleHours = 6)
+    $ops = @($Operation | Select-Object -Unique)
+    foreach ($o in $ops) { if (-not ($Run[$o] -is [scriptblock])) { throw "no step given for operation $o" } }
+    $inst = Get-SitInstallProfile -Install 'internal' -Repo $Repo
+    $rights = @(Get-SitInternalRunRights -Operation $ops)
+    # the guard: this run opens only rights the Support app holds at a CUSTOMER install for its install run - never more
+    $cust = @(Get-SitSupportAppRights -Kind customer | Where-Object Held -eq 'run' | ForEach-Object { "$($_.Right)|$($_.Scope)" })
+    foreach ($r in $rights) { if ("$($r.Right)|$($r.Scope)" -notin $cust) { throw "$($r.Right) on $($r.Scope) is not a run-time right of the Support app at a customer install - refused (no new right)" } }
+    $marker = Get-SitInternalRunPath $inst
+    if (Test-Path -LiteralPath $marker) {
+        $old = try { Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json } catch { $null }
+        $at = if ($old -and $old.startedUtc -is [datetime]) { $old.startedUtc.ToUniversalTime() }   # ConvertFrom-Json reads an ISO time as a date
+            elseif ($old -and "$($old.startedUtc)") { try { ([datetime]::Parse("$($old.startedUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)) } catch { $null } } else { $null }
+        if ($at -and $at -gt $NowUtc.AddHours(-$StaleHours)) { throw "another Support-app run of the internal install is open (run $($old.runId): $(@($old.operations) -join ', '), since $($old.startedUtc)) - wait for it to end (its close would close this run's grants too). A run that stopped hard leaves $marker behind: run deploy\Close-SitInstallGrants.ps1 -Install internal, then delete it" }
+        Write-SitLog "a stale run marker ($marker, $(if ($old) { "run $($old.runId)" } else { 'unreadable' })) is replaced - its grants, if any, are closed at the end of this run" WARN
+    }
+    $runId = [guid]::NewGuid().ToString()
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $marker) | Out-Null
+    [ordered]@{ runId = $runId; operations = $ops; uses = @($ops | ForEach-Object { $script:SitInternalRunOps[$_].Use }); reason = $Reason.Trim(); startedUtc = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ'); rights = @($rights | ForEach-Object { "$($_.Right) on $($_.Scope)" }) } |
+        ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $marker -Encoding utf8
+    $prevEnv = $env:SIT_INTERNAL_RUN; $env:SIT_INTERNAL_RUN = $runId
+    $results = [ordered]@{}; $done = [System.Collections.Generic.List[string]]::new(); $failure = $null; $closeError = $null; $left = @()
+    Write-SitLog "Support-app run $runId of the internal install ($($ops -join ', ')): $Reason" WARN
+    try {
+        # Deploy alone opens nothing before its steps (its scripts open their own grants); the close below still runs
+        if ($rights.Count) { & $Open $inst $rights }
+        foreach ($o in $ops) {
+            Write-SitLog "run $runId`: $o ($($script:SitInternalRunOps[$o].Script))" INFO
+            $step = $Run[$o]; $results[$o] = & $step
+            $done.Add($o)
+        }
+    } catch { $failure = $_ }
+    finally {
+        # ALWAYS: the close, then its read-back - also when the open or a step threw
+        try { & $Close $inst } catch { $closeError = $_ }
+        $left = @(try { @((Read-SitOpenGrants $inst).open) } catch { "the grant record could not be read: $($_.Exception.Message)" })
+        $env:SIT_INTERNAL_RUN = $prevEnv
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+    }
+    if ($closeError -or $left.Count) {
+        $m = "run $runId`: the run's grants are NOT all closed$(if ($closeError) { " - the close stopped: $(("$($closeError.Exception.Message)" -split "`n")[0])" })$(if ($left.Count) { " - still open: $($left -join '; ')" }) - run deploy\Close-SitInstallGrants.ps1 -Install internal again"
+        if ($failure) { $m += " (the run itself stopped: $(("$($failure.Exception.Message)" -split "`n")[0]))" }
+        throw $m
+    }
+    Write-SitLog "run $runId`: the run's grants are closed and read back" OK
+    if ($failure) { throw $failure }
+    [pscustomobject]@{ RunId = $runId; Operations = $ops; Done = @($done); Results = $results; Rights = $rights; Closed = $true }
 }
 
 function ConvertTo-SitSqlBatch {
@@ -1518,7 +1925,16 @@ function New-SitSupportProxy {
     # RefreshSql (install review MEDIUM): the Support app's SQL token is fetched again (-ForceRefresh), so the next audited
     # SQL call signs in with a token that carries a new admin group membership; the token itself never leaves Invardia's code
     $refresh = { $null = Get-InvardiaSupportToken -Resource 'https://database.windows.net' -ForceRefresh -Reason "$why (a fresh SQL sign-in)" }.GetNewClosure()
-    @{ Kind = 'Proxy'; TenantId = $TenantId; ClientId = $AppId; Send = $send; Token = $token; Sql = $sql; KeyVault = $kv; RefreshSql = $refresh }
+    # Download (INTERNAL-VIA-SUPPORT, 1.2.36): a binary read (a release zip in releases/) through the same recorded wrapper,
+    # its bytes in ContentBytes (Invoke-InvardiaSupportRequest -AsBytes) - ScheduleIT.Common Save-SitBlobFile uses it
+    $download = {
+        param($Uri, $Headers, $TokenResource)
+        $a = @{ Method = 'GET'; Uri = $Uri; Reason = $why; AsBytes = $true }
+        if ($Headers -and $Headers.Count) { $a.Headers = $Headers }
+        if ($TokenResource) { $a.TokenResource = $TokenResource }
+        Invoke-InvardiaSupportRequest @a
+    }.GetNewClosure()
+    @{ Kind = 'Proxy'; TenantId = $TenantId; ClientId = $AppId; Send = $send; Token = $token; Sql = $sql; KeyVault = $kv; RefreshSql = $refresh; Download = $download }
 }
 
 function New-SitBrowserInstallAuth {
@@ -1560,7 +1976,8 @@ function New-SitBrowserInstallAuth {
 }
 
 function Set-SitInstallSeam {
-    # tests only: fakes for the sign-ins (-Mfn { param($Profile) }, -Session { }, -Connect { param($Profile, $Reason) }); -Reset clears them
+    # tests only: fakes for the sign-ins (-Session { }, -Connect { param($Profile, $Reason) }); -Reset clears them. -Mfn is kept
+    # so older tests still load, but since 1.2.36 (INTERNAL-VIA-SUPPORT) nothing calls it: no install signs in as Tier 0
     param([scriptblock]$Mfn, [scriptblock]$Session, [scriptblock]$Connect, [switch]$Reset)
     if ($Reset) { $script:SitInstallSeam.Mfn = $null; $script:SitInstallSeam.Session = $null; $script:SitInstallSeam.Connect = $null }
     if ($Mfn) { $script:SitInstallSeam.Mfn = $Mfn }

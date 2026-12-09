@@ -329,9 +329,24 @@ try {
     $liveRightsFile = Get-SitRightsFilePath -ReleaseRoot (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Vendor:(-not $lrCustomer)
     $rightsText = Get-Content -LiteralPath $liveRightsFile -Raw
     $liveRights = $rightsText | ConvertFrom-Json
+    # 1.2.37 (LIVE-RIGHTS-VENDOR-FILE m6): the vendor's full file from /app can be OLDER than the release (a code-only update, a
+    # failed image build) - every right the RELEASE's own copy lists that it lacks is added (Merge-SitReleaseRights), and the
+    # check says which file it used. The release's text joins the hash, so a new release re-checks at once.
+    $lrRelFile = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'sit-identity-rights.json'
+    $lrUsed = "rights check: judged against $liveRightsFile"; $lrUsedLevel = 'INFO'
+    if (-not $lrCustomer -and $liveRightsFile -ne $lrRelFile -and (Test-Path -LiteralPath $lrRelFile -PathType Leaf)) {
+        $lrRelText = Get-Content -LiteralPath $lrRelFile -Raw
+        $lrMerge = Merge-SitReleaseRights -Full $liveRights -Release ($lrRelText | ConvertFrom-Json)
+        if ($lrMerge.Same) { $lrUsed += " (the full file; it lists every right of the release's copy $lrRelFile)" }
+        else {
+            $liveRights = $lrMerge.Rights; $rightsText += "`n" + $lrRelText; $lrUsedLevel = 'WARN'
+            $lrUsed += " + $($lrMerge.Added.Count) right(s) from the release's copy $lrRelFile that the full file lacks (it is older than the release): $(@($lrMerge.Added | Select-Object -First 5) -join '; ')$(if ($lrMerge.Added.Count -gt 5) { '; ...' })"
+        }
+    }
     $rightsHash = Get-SitRightsHash $rightsText
     $lrPrev = $null; try { $lb = Get-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Auth $auth; if ($lb) { $lrPrev = $lb.Content | ConvertFrom-Json } } catch { }
     if (Test-SitLiveRightsDue -State $lrPrev -RightsHash $rightsHash) {
+        Write-SitLog $lrUsed $lrUsedLevel
         if (-not $lrCustomer -and -not (Test-SitFullRights $liveRights)) { Write-SitLog 'rights check: the full rights file was not found (no vendor-only roles in the release or the image) - judged against the shipped copy; its customer-only rows may show as missing' WARN }
         $lr = Invoke-SitLiveRightsRead -ResourceGroupId $rgId -Rights $liveRights -RightsHash $rightsHash -Customer:$lrCustomer -VaultName "$kv" `
             -SqlServerName $(if ("$env:SIT_SQL" -match '^([a-z0-9-]+)\.database\.windows\.net/') { $Matches[1] } else { '' }) -NoSql:(-not (Test-SitSqlStore)) `
@@ -494,10 +509,10 @@ if (-not "$env:SIT_IMAGEPATCH_QUEUE" -and "$env:SIT_CHANNEL") {
             $was = if ($ob) { try { ($ob.Content | ConvertFrom-Json) } catch { $null } }
             Set-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Content ([ordered]@{ version = $lp.Version; outcome = 'not-installed'; why = 'images not patched - run the installer again'; atUtc = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } | ConvertTo-Json -Compress) -Auth $auth | Out-Null
             # once per release: an audit row, not only a line
-            if (-not ($was -and "$($was.outcome)" -eq 'not-installed' -and "$($was.version)" -eq "$($lp.Version)")) { Audit 'imagepatch.notinstalled' "image-only release $($lp.Version): images not patched - this install has no image patch job yet; run the installer again" @{ Target = "release|$($lp.Version)"; Outcome = 'held' } }
+            if (-not ($was -and "$($was.outcome)" -eq 'not-installed' -and "$($was.version)" -eq "$($lp.Version)")) { Audit 'imagepatch.notinstalled' "$(Get-SitImageUpdateLabel (Get-SitImageUpdateName -Digests @(Get-SitImageDiffDigests $lp.Marker.ImageDiff))): images not patched - this install has no image patch job yet; run the installer again" @{ Target = "release|$($lp.Version)"; Outcome = 'held' } }
         }
         $nb = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Auth $auth
-        if ($nb -and "$(($nb.Content | ConvertFrom-Json).outcome)" -eq 'not-installed') { Write-SitLog "image-only release $(($nb.Content | ConvertFrom-Json).version): images not patched - run the installer again (this install has no image patch job yet)" WARN }
+        if ($nb -and "$(($nb.Content | ConvertFrom-Json).outcome)" -eq 'not-installed') { Write-SitLog "an image update: images not patched - run the installer again (this install has no image patch job yet)" WARN }
     } catch { Write-SitLog "image-only release: the state could not be kept ($(("$($_.Exception.Message)" -split "`n")[0]))" WARN }
 }
 if ("$env:SIT_IMAGEPATCH_QUEUE") {

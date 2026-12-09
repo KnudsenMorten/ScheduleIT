@@ -1,5 +1,5 @@
 # Install-SitAgent.ps1 - installs the ScheduleIT agent on a server and enrolls it
-# Version: 1.1.7 (2026-12-07)
+# Version: 1.1.8 (2026-12-08)
 # Latest:  https://invardia.com/support/sit/Install-SitAgent.ps1
 #Requires -Version 7.5
 #Requires -RunAsAdministrator
@@ -84,17 +84,77 @@ function Get-SitAgentTreeRefusal {
     if (-not (Test-Path -LiteralPath (Join-Path $Root 'src/ScheduleIT.Common/ScheduleIT.Common.psm1') -PathType Leaf)) { return 'it has no src/ScheduleIT.Common' }
     $null
 }
+# ---- the release archive's two layouts (1.1.8, ARCHIVE-READERS-BOTH; the same rules as ScheduleIT.Common's
+# Get-SitZipEntryRefusal / Expand-SitZipSafe / Get-SitReleaseLayout - a test keeps them equal; this script stays one file) ----
+function Get-SitAgentZipRefusal {
+    # one zip entry name -> $null, or why it is refused: no name, a control character, a colon, rooted, or a '..' segment
+    param([AllowEmptyString()][AllowNull()][string]$Name)
+    if (-not $Name) { return 'an entry has no name' }
+    $show = ($Name -replace '[\x00-\x1f]', '?')
+    if ($Name -match '[\x00-\x1f]') { return "the entry '$show' has a control character" }
+    if ($Name.Contains(':')) { return "the entry '$show' has a colon (a drive or a stream)" }
+    if ($Name -match '^[\\/]') { return "the entry '$show' is an absolute path" }
+    if (@($Name -split '[\\/]') -contains '..') { return "the entry '$show' climbs out of its folder ('..')" }
+    $null
+}
+function Expand-SitAgentZip {
+    <# Unpacks the zip -Path into -DestinationPath only when EVERY entry is a plain relative path and no name comes twice;
+       each entry's full path is checked again to lie under the destination ('\' is a folder separator) #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$DestinationPath)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.ZipFile
+    $leaf = Split-Path -Leaf $Path
+    $z = try { [IO.Compression.ZipFile]::OpenRead($Path) } catch { throw "$leaf is not a zip ($($_.Exception.InnerException.Message ?? $_.Exception.Message))" }
+    try {
+        $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($e in $z.Entries) {
+            $why = Get-SitAgentZipRefusal $e.FullName
+            if ($why) { throw "$leaf is refused: $why" }
+            if (-not $seen.Add(($e.FullName -replace '\\', '/').TrimEnd('/'))) { throw "$leaf is refused: it names '$($e.FullName)' twice" }
+        }
+        New-Item -ItemType Directory -Force -Path $DestinationPath | Out-Null
+        $sep = [IO.Path]::DirectorySeparatorChar
+        $dest = [IO.Path]::GetFullPath($DestinationPath).TrimEnd('\', '/') + $sep
+        $cmp = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+        foreach ($e in $z.Entries) {
+            $rel = $e.FullName -replace '\\', '/'
+            $full = [IO.Path]::GetFullPath([IO.Path]::Combine($dest, ($rel -replace '/', $sep)))
+            if (-not $full.StartsWith($dest, $cmp)) { throw "$leaf is refused: the entry '$($e.FullName)' lands outside $DestinationPath" }
+            if ($rel.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $full | Out-Null; continue }
+            New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($full)) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $full, $true)
+        }
+    } finally { $z.Dispose() }
+}
+function Get-SitAgentLayout {
+    <# The layout of the expanded, VERIFIED archive (-Dir) of -Version, never a guess: 'nested' (cloud-<v>.zip AND
+       agent-<v>.zip at the root, no release tree folder) or 'flat' (VERSION with src/, cloud/ or deploy/ at the root or in the
+       one top folder, no part zip). Mixed, broken (one part, or a part of another version) and neither are refused in plain
+       words. -> { Layout; Root } #>
+    param([Parameter(Mandatory)][string]$Dir, [Parameter(Mandatory)][string]$Version, [string]$Name = 'the release archive')
+    $want = @("cloud-$Version.zip", "agent-$Version.zip")
+    $parts = @(Get-ChildItem -LiteralPath $Dir -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(cloud|agent)-.+\.zip$' } | ForEach-Object Name)
+    $root = Get-SitAgentTreeRoot -Dir $Dir
+    $treeAt = { param($d) $d -and @('src', 'cloud', 'deploy' | Where-Object { Test-Path -LiteralPath (Join-Path $d $_) -PathType Container }).Count -gt 0 }
+    $tree = & $treeAt $root
+    if ($parts.Count -and ($tree -or (& $treeAt $Dir))) { throw "$Name holds BOTH layouts ($($parts -join ', ') and a release tree) - a mixed archive is refused" }
+    if ($tree) { return [pscustomobject]@{ Layout = 'flat'; Root = $root } }
+    if (-not $parts.Count) { throw "$Name is neither layout: it has no cloud-$Version.zip and agent-$Version.zip (the zip of zips) and no release tree (VERSION with src/, cloud/, deploy/) - refused" }
+    $other = @($parts | Where-Object { $_ -notin $want })
+    if ($other.Count) { throw "$Name is a broken zip of zips: $($other -join ', ') is not a part of $Version - refused" }
+    foreach ($w in $want) { if ($w -notin $parts) { throw "$Name is a broken zip of zips: it has no $w - refused" } }
+    [pscustomobject]@{ Layout = 'nested'; Root = $Dir }
+}
 function Get-SitAgentPartZip {
-    <# The agent part of the VERIFIED archive (-Expanded, unpacked): agent-<v>.zip inside a package; a Community release
-       (-Kind community, the signed manifest's kind) that is the public tree gets ONLY its agent part built into
-       <-WorkDir>\parts by the tree's own ScheduleIT.Common. Anything else stops, in plain words. -> the zip's path #>
+    <# The agent part of the VERIFIED archive (-Expanded, unpacked), by its layout (1.1.8, ARCHIVE-READERS-BOTH; never a
+       guess): agent-<v>.zip inside the zip of zips; a FLAT release tree (a Community release is the public source tree; a
+       Pro release may be flat from the release after 1.2.37) gets ONLY its agent part built into <-WorkDir>\parts by the
+       tree's own ScheduleIT.Common. Mixed, broken and neither stop, in plain words. -> the zip's path #>
     param([Parameter(Mandatory)][string]$Expanded, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$WorkDir)
-    $zip = Join-Path $Expanded "agent-$Version.zip"
-    if (Test-Path -LiteralPath $zip -PathType Leaf) { return $zip }
-    if ($Kind -ne 'community') { throw "the signed archive has no agent-$Version.zip - not installing" }
-    $tree = Get-SitAgentTreeRoot -Dir $Expanded
+    $lay = try { Get-SitAgentLayout -Dir $Expanded -Version $Version -Name 'the signed archive' } catch { throw "$($_.Exception.Message) - not installing" }
+    if ($lay.Layout -eq 'nested') { return (Join-Path $Expanded "agent-$Version.zip") }
+    $tree = $lay.Root
     $why = Get-SitAgentTreeRefusal -Root $tree -Version $Version
-    if ($why) { throw "the signed archive has no agent-$Version.zip and is not ScheduleIT's public source tree either ($why) - not installing" }
+    if ($why) { throw "the signed $Kind archive is a flat release tree but not ScheduleIT's complete tree of $Version ($why) - not installing" }
     $Package = $tree; $out = Join-Path $WorkDir 'parts'
     & {
         Import-Module (Join-Path $Package 'src\ScheduleIT.Common\ScheduleIT.Common.psm1') -Force
@@ -184,8 +244,8 @@ if ("$($r.Headers['X-Sit-Format'])" -eq 'signed') {
     $m = [Text.Encoding]::UTF8.GetString($mBytes) | ConvertFrom-Json
     if ("$($m.product)" -ne 'scheduleit' -or "$($m.kind)" -notin 'code', 'community' -or "$($m.version)" -ne $ver) { throw "the signed manifest is $($m.product)/$($m.kind) $($m.version), not ScheduleIT $ver - not installing" }
     if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne "$($m.sha256)".ToUpperInvariant() -or ($m.size -and (Get-Item $zip).Length -ne [long]$m.size)) { throw 'the package is not the signed archive - not installing' }
-    Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tmp 'a') -Force
-    # a package carries agent-<v>.zip; a Community release that is the public tree gets it built (1.1.7)
+    Expand-SitAgentZip -Path $zip -DestinationPath (Join-Path $tmp 'a')
+    # the zip of zips carries agent-<v>.zip; a flat release tree gets it built (1.1.7 Community; 1.1.8 either kind)
     $zip = Get-SitAgentPartZip -Expanded (Join-Path $tmp 'a') -Version $ver -Kind "$($m.kind)" -WorkDir $tmp
     $want = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash; $seq = [long]$m.sequence
 } else {
@@ -195,7 +255,7 @@ if ("$($r.Headers['X-Sit-Format'])" -eq 'signed') {
     $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
     if (-not $want -or $got -ne $want) { throw "package hash $got is not the published $want - not installing" }
 }
-Expand-Archive -LiteralPath $zip -DestinationPath $InstallRoot -Force
+Expand-SitAgentZip -Path $zip -DestinationPath $InstallRoot   # no entry outside the install folder (1.1.8)
 Set-Content -LiteralPath (Join-Path $InstallRoot 'VERSION') -Value $ver
 Set-Content -LiteralPath (Join-Path $InstallRoot 'PACKAGE.sha256') -Value $want   # the installed package, in the heartbeat (the canary gate compares it)
 if ($null -ne $seq) { Set-Content -LiteralPath (Join-Path $InstallRoot 'SEQUENCE') -Value $seq; Set-Content -LiteralPath (Join-Path $InstallRoot 'RING') -Value "$($m.ring)" }   # the agent's sequence rule within this ring

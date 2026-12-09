@@ -178,6 +178,9 @@
         ],
         "graph": [],
         "exchange": []
+      },
+      "featureKeys": {
+        "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-mail-send": "pkg-mail-send"
       }
     },
     {
@@ -344,6 +347,7 @@
           "Application Mail.Send @ <pkg-mailbox> (Exchange RBAC for Applications: a management scope of that ONE mailbox, New-ManagementRoleAssignment -Role 'Application Mail.Send' -CustomResourceScope; the mailbox is named per install in internal/azure-base.json pkgMailbox before the deploy)"
         ]
       },
+      "featureKey": "pkg-mail-send",
       "sharedRunner": {
         "profile": "mail-send",
         "queue": "sit-pkg-mail-send",

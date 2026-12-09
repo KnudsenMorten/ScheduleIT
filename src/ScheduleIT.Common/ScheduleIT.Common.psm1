@@ -249,6 +249,59 @@ function Test-SitScaleRuleIdentity {
     })
 }
 
+# JOB-RUN-LIMIT (framework 12.24): Azure's maximum run limit for a Container Apps job, 7 days. The pure patch / read-back
+# below is shared by the updater (ScheduleIT.RunLimit.ps1 Invoke-SitJobRunLimit, its own four jobs every run) and the image
+# patch job (Set-Image: every job it patches, in the same PATCH as the image; 1.2.37) - moved here from ScheduleIT.RunLimit.ps1.
+$script:SitJobRunLimitSec = 604800
+
+function Get-SitRunLimitConfig {
+    # replicaTimeout / replicaRetryLimit / triggerType of a job as read (ARM shape); $null values when absent. StrictMode-safe
+    # (this module runs Set-StrictMode 3.0): a property that is not there is $null (an object as read, or a hashtable)
+    param($Job)
+    $get = { param($o, $n) if ($null -eq $o) { return $null }; if ($o -is [System.Collections.IDictionary]) { return $o[$n] }; $p = $o.PSObject.Properties[$n]; if ($p) { $p.Value } else { $null } }
+    $c = & $get (& $get $Job 'properties') 'configuration'
+    $to = & $get $c 'replicaTimeout'; $re = & $get $c 'replicaRetryLimit'
+    [pscustomobject]@{
+        Timeout = $(if ($null -ne $to -and "$to" -match '^\d+$') { [int]$to } else { $null })
+        Retry = $(if ($null -ne $re -and "$re" -match '^\d+$') { [int]$re } else { $null })
+        Trigger = $(if ($c) { "$(& $get $c 'triggerType')" } else { '' })
+    }
+}
+
+function New-SitRunLimitPatch {
+    <# Pure. The ONE PATCH body that brings a job as read (-Job, ARM shape) to the run limit, or $null when it already has
+       it: configuration.replicaTimeout 604800 (only RAISED - a lower value, or none) and replicaRetryLimit 0, with the
+       job's own triggerType (a configuration PATCH keeps everything else). Returns { Body; Changes; Before; After }. #>
+    param([Parameter(Mandatory)]$Job)
+    $have = Get-SitRunLimitConfig $Job
+    $cfg = [ordered]@{}; $changes = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $have.Timeout -or $have.Timeout -lt $script:SitJobRunLimitSec) { $cfg.replicaTimeout = $script:SitJobRunLimitSec; $changes.Add("replicaTimeout $(if ($null -eq $have.Timeout) { 'none' } else { $have.Timeout }) -> $($script:SitJobRunLimitSec)") }
+    if ($have.Retry -ne 0) { $cfg.replicaRetryLimit = 0; $changes.Add("replicaRetryLimit $(if ($null -eq $have.Retry) { 'none' } else { $have.Retry }) -> 0") }
+    if (-not $cfg.Count) { return $null }
+    if ($have.Trigger) { $cfg.triggerType = $have.Trigger }
+    [pscustomobject]@{ Body = @{ properties = @{ configuration = $cfg } }; Changes = $changes.ToArray()
+        Before = [ordered]@{ replicaTimeout = $have.Timeout; replicaRetryLimit = $have.Retry }
+        After = [ordered]@{ replicaTimeout = $(if ($cfg.Contains('replicaTimeout')) { $script:SitJobRunLimitSec } else { $have.Timeout }); replicaRetryLimit = 0 } }
+}
+
+function Test-SitRunLimitApplied {
+    <# Pure. The read-back: what of the run limit the job as read (-Job) does NOT show. Empty = applied. With -Before (the
+       job as read before the PATCH): every scale rule that had an identity must still read back with it (framework
+       ACA-WRITE-API-1 pt 3 - caj-sit-events' queue rule). #>
+    param($Job, $Before)
+    $props = if ($null -eq $Job) { $null } elseif ($Job -is [System.Collections.IDictionary]) { $Job['properties'] } else { $p = $Job.PSObject.Properties['properties']; if ($p) { $p.Value } else { $null } }
+    if (-not $Job -or -not $props) { return @('the job could not be read back') }
+    $have = Get-SitRunLimitConfig $Job
+    $d = [System.Collections.Generic.List[string]]::new()
+    if ($null -eq $have.Timeout -or $have.Timeout -lt $script:SitJobRunLimitSec) { $d.Add("replicaTimeout $($have.Timeout), not $($script:SitJobRunLimitSec)") }
+    if ($have.Retry -ne 0) { $d.Add("replicaRetryLimit $($have.Retry), not 0") }
+    if ($Before) {
+        $exp = @{}; foreach ($r in @(Get-SitScaleRuleIdentity $Before | Where-Object { $_.Identity })) { $exp[$r.Rule] = $r.Identity }
+        if ($exp.Count) { foreach ($x in @(Test-SitScaleRuleIdentity -Resource $Job -Expected $exp)) { $d.Add($x) } }
+    }
+    $d.ToArray()
+}
+
 function Invoke-SitRest {
     <#
     .SYNOPSIS
@@ -764,7 +817,7 @@ $script:SitAuditActions = @(
     'release.apply', 'release.hold', 'release.force.start', 'release.force.end',
     'imagepatch.request', 'imagepatch.released', 'imagepatch.rolledback', 'imagepatch.failed', 'imagepatch.gaveup', 'imagepatch.skip', 'imagepatch.notinstalled', 'image.prune', 'imageprune.switch',
     'licence.request', 'licence.reject', 'licence.install', 'installkey.claim',
-    'support.open', 'support.close', 'support.close.unrecorded', 'support.close.sessions', 'support.refused', 'support.request.open', 'support.request.close',
+    'support.open', 'support.close', 'support.close.unrecorded', 'support.close.sessions', 'support.refused', 'support.request.open', 'support.request.close', 'support.setting',
     'run.interrupted',
     'legacy.event'
 )
@@ -1028,6 +1081,15 @@ function Save-SitBlobFile {
     #>
     param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Container, [Parameter(Mandatory)][string]$Name,
           [Parameter(Mandatory)][string]$OutFile, [hashtable]$Auth = @{ Kind = 'Auto' })
+    if ($Auth.Kind -eq 'Proxy' -and $Auth['Download']) {
+        # a Proxy sign-in (the Invardia Support app; INTERNAL-VIA-SUPPORT 1.2.36): through its own recorded download, never a
+        # raw token. A Proxy without a Download goes on below, where Get-SitAccessToken refuses the raw token (RAW-TOKEN-1).
+        $pr = & $Auth.Download "https://$Account.blob.core.windows.net/$Container/$Name" @{ 'x-ms-version' = '2021-12-02' } $script:Resources.Storage
+        if ([int]$pr.StatusCode -eq 404) { Remove-Item -LiteralPath $OutFile -ErrorAction SilentlyContinue; return $false }
+        if ([int]$pr.StatusCode -ge 300 -or [int]$pr.StatusCode -lt 200) { throw "download $Container/$Name -> HTTP $([int]$pr.StatusCode)" }
+        [IO.File]::WriteAllBytes($OutFile, [byte[]]$pr.ContentBytes)
+        return $true
+    }
     $h = @{ Authorization = 'Bearer ' + (Get-SitAccessToken -Resource Storage -Auth $Auth); 'x-ms-version' = '2021-12-02' }
     $r = Invoke-WebRequest -Uri "https://$Account.blob.core.windows.net/$Container/$Name" -Headers $h -OutFile $OutFile -SkipHttpErrorCheck -PassThru
     if ([int]$r.StatusCode -eq 404) { Remove-Item -LiteralPath $OutFile -ErrorAction SilentlyContinue; return $false }
@@ -1332,11 +1394,14 @@ function Get-SitSignedPart {
     if (-not (Save-SitBlobFile -Account $Account -Container releases -Name $archive -OutFile $a -Auth $Auth)) { throw "$archive not found" }
     Assert-SitArchive -Path $a -Manifest $m
     $x = Join-Path $OutDir 'archive'; Remove-Item $x -Recurse -Force -ErrorAction SilentlyContinue
-    Expand-Archive -LiteralPath $a -DestinationPath $x -Force
+    # ARCHIVE-READERS-BOTH (1.2.37): unpacked with no entry outside its folder, then the layout decided - never guessed
+    Expand-SitZipSafe -Path $a -DestinationPath $x
+    $lay = Get-SitReleaseLayout -Dir $x -Version "$($m.version)" -Name $archive
     $inner = Join-Path $x "$Part-$($m.version).zip"
-    if (-not (Test-Path -LiteralPath $inner -PathType Leaf) -and "$($m.kind)" -eq 'community' -and (Get-SitPublicTreeRoot -Dir $x)) {
-        # a Community release IS the public source tree (framework PUB-6): its parts are built from the files of the signed
-        # archive just checked - never from a file beside it (l31). Only the part asked for, kept per archive SHA-256 under
+    if ($lay.Layout -eq 'flat') {
+        # a FLAT release (a Community release is the public source tree, framework PUB-6; a Pro release may be flat from the
+        # release after 1.2.37): its parts are built from the files of the signed archive just checked - never from a file
+        # beside it (l31). Only the part asked for, kept per archive SHA-256 under
         # -CacheRoot: a later run on the SAME verified archive (checked again above) takes the part built from it
         $sha = "$($m.sha256)".ToLowerInvariant()
         $cache = Join-Path $CacheRoot "sit-parts-$sha"
@@ -1365,6 +1430,7 @@ function Get-SitSignedPart {
         }
     }
     if (-not (Test-Path -LiteralPath $inner -PathType Leaf)) { throw "$archive has no $Part-$($m.version).zip" }
+    $null = Assert-SitZipEntries -Path $inner   # the part too: no entry outside its folder (both layouts)
     [pscustomobject]@{ Version = "$($m.version)"; Sequence = [long]$m.sequence; Ring = "$(if ($m.PSObject.Properties['ring']) { $m.ring })"; Zip = $inner; Sha256 = (Get-FileHash -LiteralPath $inner -Algorithm SHA256).Hash }
 }
 function Get-SitSqlModuleHash {
@@ -1418,10 +1484,11 @@ function New-SitTempPath {
     throw "no free temp name for $Prefix under $Root"
 }
 
-Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Invoke-SitSql, Test-SitSqlStore, ConvertTo-SitSqlWhere, Get-SitFinding, Get-SitFindingsHash, Get-SitRunCodeVersion, Write-SitLog, New-SitAuth, Get-SitAccessToken, Invoke-SitRest, Test-SitAcaWriteApi, Get-SitScaleRuleIdentity, Test-SitScaleRuleIdentity, Invoke-SitGraph, Get-SitKeyVaultSecret, Send-SitMail,
+Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Invoke-SitSql, Test-SitSqlStore, ConvertTo-SitSqlWhere, Get-SitFinding, Get-SitFindingsHash, Get-SitRunCodeVersion, Write-SitLog, New-SitAuth, Get-SitAccessToken, Invoke-SitRest, Test-SitAcaWriteApi, Get-SitScaleRuleIdentity, Test-SitScaleRuleIdentity, Get-SitRunLimitConfig, New-SitRunLimitPatch, Test-SitRunLimitApplied, Invoke-SitGraph, Get-SitKeyVaultSecret, Send-SitMail,
     Invoke-SitStorage, Set-SitTableEntity, Get-SitTableEntity, Remove-SitTableEntity, Request-SitCommandClaim, Get-SitBlob, Set-SitBlob, Add-SitAppendBlob, New-SitEmptyJobList, Read-SitJobListBlob, Test-SitJobListMissing,
     Save-SitBlobFile, Send-SitBlobFile, Test-SitSignedManifest, Test-SitImagePatchFrom, Assert-SitArchive, Get-SitSignedPart, Test-SitReleasePointer, Get-SitDatabaseStatsDefinition, Get-SitSqlModuleHash,
     Get-SitPublicTreeRoot, Get-SitShipInternalRoles,Get-SitPublicTreeRefusal, ConvertFrom-SitPublicTree,
+    Get-SitZipEntryRefusal, Assert-SitZipEntries, Expand-SitZipSafe, Get-SitReleaseLayout, New-SitFlatReleaseStage,
     ConvertFrom-SitDockerfileFrom, New-SitMcrFetch, Get-SitImageDetail, Get-SitBaseImages, ConvertTo-SitBaseImagesSetting, Get-SitBaseImageParts, Get-SitBaseImageVersions, Get-SitBaseImagePins, Get-SitComponentPart, New-SitRunningImages,
     ConvertTo-SitRecordTime, Get-SitDockerfileBase, New-SitImageRecord, ConvertTo-SitImageRecordTags, ConvertFrom-SitImageRecordTags, Merge-SitImageRecords, Update-SitImageRecordBlob,
     Get-SitOsUpdateLayer, Get-SitOsUpdateLayerPattern, Remove-SitOsUpdateLayer, Get-SitImageKeepPlan, Get-SitImagePruneCommand, Test-SitImageFresh,
@@ -1429,3 +1496,5 @@ Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Inv
 # 1.2.33 (l33e): the proof by layers (ScheduleIT.BaseImages.ps1) - its own statement, so the list above stays as it is
 Export-ModuleMember -Function Test-SitLayerPrefix, Select-SitPlatformManifest, Read-SitImageLayers, Get-SitLayerProofCandidates, Find-SitLayerBase, Select-SitLayerProofDue,
     Test-SitOwnRegistry, Split-SitImageRef, Invoke-SitLayerProof, Invoke-SitAcrRead
+# 1.2.37 (SEC-LANGUAGE-1 part 1): an image update as a person reads it (ScheduleIT.BaseImages.ps1)
+Export-ModuleMember -Function Find-SitFourPartNumber, Get-SitImageDiffDigests, Get-SitImageUpdateName, Get-SitImageUpdateLabel
