@@ -18,6 +18,109 @@
 #      signature again and take their zip from inside the archive (Get-SitSignedPart); `file` + `sha256` stay in the pointer
 #      for the portal's installer download and for runners / agents older than 1.2.3.
 
+# ---- UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04; precise 2026-12-04) + RING-AUTHORITY-1 point 4(c) (2026-12-05) ----
+# invardia.com answers an update call during its own deploy with 503 + Retry-After: 30. Every Invardia call of the updater
+# (the ring call /head, the manifest pull, the archive download, the update signal, the Community channel read, the licence
+# knock, its pull, the install-key claim) goes through Invoke-SitInvardiaCall: on a 503 or 429 it waits the Retry-After
+# seconds and asks again, 3 attempts in all. Retry-After is read in BOTH RFC 9110 forms (delay-seconds, or an IMF-fixdate
+# HTTP-date turned into seconds from now); missing = 30 s; above 120 s or unreadable = give up this check at once (never a
+# guessed default, never re-asked sooner). Bounded: the waits of ONE run share a budget (Reset-SitInvardiaRetry, set by the
+# updater from its run limit); a wait that does not fit gives up. Once a call gave up, the CHECK ENDS: every later Invardia
+# call of the same run is not made (RING-AUTHORITY-1 4(c): no own ring, no manifest pull, no further Invardia call) and the
+# updater reports state 'waiting'; the next 15-minute run asks again.
+$script:SitRetryMaxSec = 120; $script:SitRetryDefaultSec = 30; $script:SitRetryAttempts = 3
+$script:SitRetry = @{ BudgetSec = 240; SpentSec = 0; Busy = ''; Sleep = { param($s) Start-Sleep -Seconds $s }; Now = { [datetime]::UtcNow } }
+function Reset-SitInvardiaRetry {
+    <# A new check (one updater run): the busy mark cleared, the run's wait budget set. -Sleep { param($Seconds) } and
+       -Now { [datetime] } are test seams (the default sleeps and reads the clock). #>
+    param([ValidateRange(0, 600)][int]$BudgetSec = 240, [scriptblock]$Sleep, [scriptblock]$Now)
+    $script:SitRetry = @{ BudgetSec = $BudgetSec; SpentSec = 0; Busy = ''
+        Sleep = $(if ($Sleep) { $Sleep } else { { param($s) Start-Sleep -Seconds $s } }); Now = $(if ($Now) { $Now } else { { [datetime]::UtcNow } }) }
+}
+function Get-SitInvardiaRetryState {
+    # this run's state: Busy ('' = Invardia has not said busy; else why the check ended), SpentSec, BudgetSec
+    [pscustomobject]@{ Busy = "$($script:SitRetry.Busy)"; SpentSec = [int]$script:SitRetry.SpentSec; BudgetSec = [int]$script:SitRetry.BudgetSec }
+}
+function Get-SitRetryBudget {
+    <# Pure. The seconds this run may spend waiting for Invardia: what is left of the run limit (-LimitMin, SIT_TIMEOUT_MIN)
+       after the time already used and a reserve for the rest of the run, at most -CapSec, never below 0. #>
+    param([int]$LimitMin = 10, [Parameter(Mandatory)][datetime]$StartedUtc, [datetime]$NowUtc = [datetime]::UtcNow, [int]$ReserveSec = 180, [int]$CapSec = 240)
+    if ($LimitMin -lt 1) { $LimitMin = 10 }
+    $left = [int][math]::Floor($LimitMin * 60 - ($NowUtc.ToUniversalTime() - $StartedUtc.ToUniversalTime()).TotalSeconds - $ReserveSec)
+    [math]::Max(0, [math]::Min($CapSec, $left))
+}
+function ConvertFrom-SitRetryAfter {
+    <# Pure. A Retry-After value -> the seconds to wait, or -1 = give up this check (above -MaxSec, or unreadable).
+       RFC 9110 both forms: delay-seconds ('30') or an IMF-fixdate HTTP-date ('Wed, 09 Dec 2026 10:00:30 GMT', seconds from
+       -NowUtc; a date in the past = 0). Missing / empty = 30 s. Takes a string, a number, a header's string[] (the first
+       value) or a .NET RetryConditionHeaderValue (Delta / Date). -NoCap: no upper limit (a back-off time, never a wait). #>
+    param([AllowNull()]$Value, [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxSec = 120, [switch]$NoCap)
+    if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) { $Value = @($Value)[0] }
+    if ($null -eq $Value) { return $script:SitRetryDefaultSec }
+    $s = $null
+    if ($Value -is [System.Net.Http.Headers.RetryConditionHeaderValue]) {
+        if ($null -ne $Value.Delta) { $s = [math]::Ceiling($Value.Delta.TotalSeconds) }
+        elseif ($null -ne $Value.Date) { $s = [math]::Ceiling(($Value.Date.UtcDateTime - $NowUtc.ToUniversalTime()).TotalSeconds) }
+    } else {
+        $t = "$Value".Trim()
+        if (-not $t) { return $script:SitRetryDefaultSec }
+        $d = [datetimeoffset]::MinValue
+        if ($t -match '^\d{1,9}$') { $s = [long]$t }
+        elseif ([datetimeoffset]::TryParseExact($t, 'r', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) {
+            $s = [math]::Ceiling(($d.UtcDateTime - $NowUtc.ToUniversalTime()).TotalSeconds)
+        }
+    }
+    if ($null -eq $s) { return -1 }
+    if ($s -lt 0) { $s = 0 }
+    if (-not $NoCap -and $s -gt $MaxSec) { return -1 }
+    [int][math]::Min($s, [int]::MaxValue)
+}
+# the longest a licence request / renewal backs off for ONE busy answer (1.2.38 release review, reviewer A): 24 h - a hostile
+# or bad Retry-After (a date years away, 999999999 s) never stops licence requests for longer
+$script:SitLicenceBackoffMaxSec = 86400
+function Get-SitLicenceBackoffSec {
+    <# Pure. The seconds a licence request (retryAfterUtc) or renewal (renewRetryAfterUtc) backs off after Invardia stayed busy:
+       the answer's Retry-After in either form (ConvertFrom-SitRetryAfter -NoCap), at least 60 s, at most 24 h
+       ($script:SitLicenceBackoffMaxSec); missing = 60 s (30 s raised to the floor), unreadable = 60 s. #>
+    param([AllowNull()]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    [int][math]::Min($script:SitLicenceBackoffMaxSec, [math]::Max(60, (ConvertFrom-SitRetryAfter -Value $Value -NowUtc $NowUtc -NoCap)))
+}
+function Get-SitAnswerRetryAfter {
+    # the Retry-After of an answer: its RetryAfter (the -Http seams), else its Headers['Retry-After'] (Invoke-WebRequest); $null = none
+    param($Answer)
+    if ($null -eq $Answer) { return $null }
+    if ($Answer.PSObject.Properties['RetryAfter']) { return $Answer.RetryAfter }
+    if ($Answer.PSObject.Properties['Headers'] -and $Answer.Headers) { try { if ($Answer.Headers.ContainsKey('Retry-After')) { return $Answer.Headers['Retry-After'] } } catch { } }
+    $null
+}
+function Invoke-SitInvardiaCall {
+    <# One Invardia call under UPDATE-RETRY-AFTER-1. -Call returns the answer (StatusCode, Content, and RetryAfter or
+       Headers['Retry-After']); a call that throws (network) is not caught here. Returns
+         { Response (the last answer; $null = NOT asked); Busy ($true = gave up on a 503 / 429, or not asked); Why; Attempts }
+       503 / 429: wait Retry-After (30 s when missing), ask again, 3 attempts in all; above 120 s / unreadable, the run's wait
+       budget spent, or the 3rd busy answer = give up: this run is BUSY and every later call is not made (the check ends).
+       The locals carry an 'ia' prefix: -Call is read in its caller's scope. #>
+    param([Parameter(Mandatory)][scriptblock]$Call, [Parameter(Mandatory)][string]$What)
+    if ($script:SitRetry.Busy) { return [pscustomobject]@{ Response = $null; Busy = $true; Why = "$What not asked: $($script:SitRetry.Busy)"; Attempts = 0 } }
+    $iaAnswer = $null; $iaWhy = ''
+    for ($iaTry = 1; $iaTry -le $script:SitRetryAttempts; $iaTry++) {
+        $iaAnswer = & $Call
+        $iaCode = if ($iaAnswer) { [int]$iaAnswer.StatusCode } else { 0 }
+        if ($iaCode -notin 429, 503) { return [pscustomobject]@{ Response = $iaAnswer; Busy = $false; Why = ''; Attempts = $iaTry } }
+        $iaRaw = Get-SitAnswerRetryAfter $iaAnswer
+        $iaSec = ConvertFrom-SitRetryAfter -Value $iaRaw -NowUtc (& $script:SitRetry.Now) -MaxSec $script:SitRetryMaxSec
+        $iaSaid = if ($null -eq $iaRaw -or -not "$(@($iaRaw)[0])".Trim()) { 'no Retry-After' } else { "Retry-After $("$(@($iaRaw)[0])".Trim())" }
+        if ($iaSec -lt 0) { $iaWhy = "Invardia answered HTTP $iaCode with $iaSaid (above $($script:SitRetryMaxSec) s, or unreadable) - not asked again in this run"; break }
+        if ($iaTry -ge $script:SitRetryAttempts) { $iaWhy = "Invardia answered HTTP $iaCode $iaTry times ($iaSaid)"; break }
+        if ($script:SitRetry.SpentSec + $iaSec -gt $script:SitRetry.BudgetSec) { $iaWhy = "Invardia answered HTTP $iaCode ($iaSaid); the wait does not fit in this run's limit ($($script:SitRetry.SpentSec) of $($script:SitRetry.BudgetSec) s waited)"; break }
+        Write-SitLog "$What`: Invardia answered HTTP $iaCode ($iaSaid) - asked again in $iaSec s (attempt $($iaTry + 1) of $($script:SitRetryAttempts), UPDATE-RETRY-AFTER-1)" WARN
+        & $script:SitRetry.Sleep $iaSec
+        $script:SitRetry.SpentSec += $iaSec
+    }
+    $script:SitRetry.Busy = "$What`: $iaWhy - the check ends ('waiting'); the next run asks again"
+    [pscustomobject]@{ Response = $iaAnswer; Busy = $true; Why = $script:SitRetry.Busy; Attempts = $iaTry }
+}
+
 function Get-SitInstallPackage {
     <# A NEW Pro install's first signed release (SIT-CUSTOMER-INSTALL-1; the SI / PIM Pro installers' call): GET
        <BaseUrl>/api/install/scheduleit/package?tenantId=<tid>&ring=<n> as the installing identity (an ARM-audience bearer:
@@ -76,7 +179,9 @@ function Invoke-SitProPull {
         if ($CommunityUrl -notmatch '^https://') { Write-SitLog 'Community channel: no channel address set (SIT_COMMUNITY_CHANNEL) - this install takes no updates' WARN; return 'no-channel' }
         # anonymous: no install key, no licence, no code (UPDATE-1.1)
         $u = if ($CommunityUrl -match '\.json$') { $CommunityUrl } else { "$($CommunityUrl.TrimEnd('/'))/$Ring" }
-        $r = Invoke-WebRequest -Uri $u -SkipHttpErrorCheck -TimeoutSec 60
+        $ia = Invoke-SitInvardiaCall -What 'the Community channel read' -Call { Invoke-WebRequest -Uri $u -SkipHttpErrorCheck -TimeoutSec 60 }
+        if ($ia.Busy) { Write-SitLog "Community channel: waiting - $($ia.Why)" WARN; return 'waiting' }
+        $r = $ia.Response
         $code = [int]$r.StatusCode
         if ($code -in 204, 404) { Write-SitLog "Community channel: nothing released to ring $Ring"; return 'none' }
         $text = if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }
@@ -92,8 +197,14 @@ function Invoke-SitProPull {
     if (-not $lic.Trim() -or $lic.Trim() -eq 'not-issued') { throw "no licence in $VaultName/invardia-licence - this install gets no updates (Invardia issues it)" }
 
     # the key and the licence never reach a log
-    $r = Invoke-WebRequest -Method Post -Uri "$BaseUrl/api/updates/scheduleit/manifest" -Headers @{ 'X-Invardia-Install-Key' = $key } `
-        -ContentType 'application/json' -Body (@{ kind = 'code'; licence = $lic; ring = $Ring } | ConvertTo-Json -Compress) -SkipHttpErrorCheck -TimeoutSec 60
+    # UPDATE-RETRY-AFTER-1: a 503 / 429 is waited through (Retry-After), then the check ends as 'waiting' - never a failure
+    $mBody = @{ kind = 'code'; licence = $lic; ring = $Ring } | ConvertTo-Json -Compress
+    $ia = Invoke-SitInvardiaCall -What 'the manifest pull' -Call {
+        Invoke-WebRequest -Method Post -Uri "$BaseUrl/api/updates/scheduleit/manifest" -Headers @{ 'X-Invardia-Install-Key' = $key } `
+            -ContentType 'application/json' -Body $mBody -SkipHttpErrorCheck -TimeoutSec 60 }
+    $key = $null; $mBody = $null
+    if ($ia.Busy) { Write-SitLog "Pro channel: waiting - $($ia.Why)" WARN; return 'waiting' }
+    $r = $ia.Response
     $code = [int]$r.StatusCode
     if ($code -eq 204) { Write-SitLog 'Pro channel: nothing newer for this ring'; return 'none' }
     $text = if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }
@@ -217,7 +328,9 @@ function Invoke-SitProPull {
         $archive = "scheduleit-$ver.zip"; $a = Join-Path $WorkDir $archive
         $url = "$($ans.downloadUrl)"; if ($url.StartsWith('/') -and $Source -in 'invardia', 'package') { $url = "$BaseUrl$url" }
         if ($url -notmatch '^https://') { throw "the download link is not https" }
-        $d = Invoke-WebRequest -Uri $url -OutFile $a -SkipHttpErrorCheck -PassThru -TimeoutSec 300
+        $ia = Invoke-SitInvardiaCall -What 'the archive download' -Call { Invoke-WebRequest -Uri $url -OutFile $a -SkipHttpErrorCheck -PassThru -TimeoutSec 300 }
+        if ($ia.Busy) { Write-SitLog "$chan`: waiting - $($ia.Why) ($ver not applied yet)" WARN; $script:SitLastPull.Result = 'waiting'; return 'waiting' }
+        $d = $ia.Response
         if ([int]$d.StatusCode -ne 200) { throw "archive download HTTP $([int]$d.StatusCode)" }
         Assert-SitArchive -Path $a -Manifest $m
         # ARCHIVE-READERS-BOTH (1.2.37): unpacked with no entry outside its folder, then the layout decided - never guessed
@@ -305,15 +418,22 @@ function Save-SitPullOutcome {
 #     200 { version, sequence, ring, ringSource: 'record'[, wave][, expedite] }    -> the recorded ring
 #     409 { error: 'noRingOnRecord' }                                               -> the own ring
 #     422 { fields: [.., 'ring'] } (an OLD Invardia that needs the ring)            -> the call again WITH the own ring; own
-#     network error / timeout / 5xx                                                 -> the own ring
+#     network error / timeout / 408 / a 5xx OTHER than 503                          -> the own ring
+#     503 / 429 ("busy / slow down", NOT unreachable - point 4(c), Invardia 2026-12-05) -> UPDATE-RETRY-AFTER-1: waited
+#       through and asked again (Invoke-SitInvardiaCall); when that gives up the check ENDS: State 'waiting', no ring, no
+#       own ring, no manifest pull, no further Invardia call in this run - the next 15-minute run asks again
 #     401 / 403 (key, licence, installKeyBound)                                     -> a refusal: NEVER the own ring, no pull
+#     200 without a usable ring (missing, not 0-3, text instead of a JSON number)   -> malformed: nothing ring-dependent
+#       this run (no update, no fallback, no second call); said in the run record, asked again next run
 # Anything else is a failure of the run (never a guessed ring). The effective ring + where it came from go to
 # releases/ring-state.json; the watcher reports them in the heartbeat (Ring, Update.ringSource) and the portal header shows it.
 $script:SitRingStateBlob = 'ring-state.json'
 function Resolve-SitUpdateRing {
-    <# Returns [pscustomobject]@{ Ring; RingSource ('record' | 'own'); Why; Head (the /head answer, or $null) }. Throws on a
-       refusal and when the own ring is needed but not set. Neither the key nor the licence reaches a returned or thrown
-       text. -Http is a test seam (Method, Uri, Headers, Body -> StatusCode, Content); StatusCode 0 = not reached. #>
+    <# Returns [pscustomobject]@{ State ('ok' | 'waiting'); Ring; RingSource ('record' | 'own'); Why; Head (the /head answer,
+       or $null) }. State 'waiting' (UPDATE-RETRY-AFTER-1 gave up on a 503 / 429): Ring -1, RingSource '' - the caller pulls
+       nothing and asks Invardia nothing more this run. Throws on a refusal, a malformed 200, and when the own ring is needed
+       but not set. Neither the key nor the licence reaches a returned or thrown text. -Http is a test seam (Method, Uri,
+       Headers, Body -> StatusCode, Content, RetryAfter); StatusCode 0 = not reached. #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][AllowEmptyString()][string]$LicenceText,
           [AllowEmptyString()][AllowNull()][string]$OwnRing = '', [AllowEmptyString()][AllowNull()][string]$InstallId = '',
@@ -322,8 +442,8 @@ function Resolve-SitUpdateRing {
         $Http = {
             param($Method, $Uri, $Headers, $Body)
             try { $r = Invoke-WebRequest -Method $Method -Uri $Uri -Headers $Headers -Body $Body -ContentType 'application/json' -SkipHttpErrorCheck -TimeoutSec 30 -ErrorAction Stop }
-            catch { return [pscustomobject]@{ StatusCode = 0; Content = '' } }   # not reached: DNS, TLS, timeout
-            [pscustomobject]@{ StatusCode = [int]$r.StatusCode; Content = $(if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }) }
+            catch { return [pscustomobject]@{ StatusCode = 0; Content = ''; RetryAfter = $null } }   # not reached: DNS, TLS, timeout
+            [pscustomobject]@{ StatusCode = [int]$r.StatusCode; Content = $(if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }); RetryAfter = (Get-SitAnswerRetryAfter $r) }
         }
     }
     $h = @{ 'X-Invardia-Install-Key' = $Key.Trim() }
@@ -334,26 +454,36 @@ function Resolve-SitUpdateRing {
     $own = {
         param([string]$why, $head)
         if ("$OwnRing" -notmatch '^[0-3]$') { throw "$why, and this install has no own ring set (SIT_RING 0-3) - no update this run; run deploy/Deploy-SitCloudJobs.ps1" }
-        [pscustomobject]@{ Ring = [int]$OwnRing; RingSource = 'own'; Why = $why; Head = $head }
+        [pscustomobject]@{ State = 'ok'; Ring = [int]$OwnRing; RingSource = 'own'; Why = $why; Head = $head }
     }
+    $waiting = { param([string]$why) [pscustomobject]@{ State = 'waiting'; Ring = -1; RingSource = ''; Why = (Hide-SitInstallKey $why); Head = $null } }
     $refused = { param($code, $j) "Invardia refused the ring call (HTTP $code $(& $field $j 'error')$(if (& $field $j 'reason') { " $(& $field $j 'reason')" })) - a refusal never falls back to the own ring; no update this run" }
 
-    # (a) WITHOUT a ring: Invardia's record decides
-    $r = & $Http 'POST' $uri $h (@{ kind = 'code'; licence = $LicenceText } | ConvertTo-Json -Compress)
+    # (a) WITHOUT a ring: Invardia's record decides. 503 / 429 = busy: waited through, else the check ends (point 4(c))
+    $headBody = @{ kind = 'code'; licence = $LicenceText } | ConvertTo-Json -Compress
+    $ia = Invoke-SitInvardiaCall -What 'the ring call (/head)' -Call { & $Http 'POST' $uri $h $headBody }
+    if ($ia.Busy) { return (& $waiting $ia.Why) }
+    $r = $ia.Response
     $code = [int]$r.StatusCode; $j = & $parse $r
     if ($code -eq 200) {
-        $ring = "$(& $field $j 'ring')"; $src = "$(& $field $j 'ringSource')"
-        if ($src -eq 'record' -and $ring -match '^[0-3]$') { return [pscustomobject]@{ Ring = [int]$ring; RingSource = 'record'; Why = "Invardia's record names ring $ring"; Head = $j } }
-        throw "Invardia's ring answer names no recorded ring (ring '$ring', ringSource '$src') - no update this run"
+        # the ring is a JSON NUMBER 0-3 (point 4(c), 2026-12-04): missing, out of range or text = malformed
+        $rv = & $field $j 'ring'; $src = "$(& $field $j 'ringSource')"
+        $num = ($rv -is [long] -or $rv -is [int]) -and $rv -ge 0 -and $rv -le 3
+        if ($src -eq 'record' -and $num) { return [pscustomobject]@{ State = 'ok'; Ring = [int]$rv; RingSource = 'record'; Why = "Invardia's record names ring $rv"; Head = $j } }
+        throw "Invardia's ring answer names no recorded ring (ring '$rv'$(if ($null -ne $rv -and -not ($rv -is [long] -or $rv -is [int])) { ' - not a number' }), ringSource '$src') - malformed: nothing ring-dependent this run (no update, no own ring); asked again next run"
     }
-    if ($code -eq 0 -or $code -ge 500) { return (& $own "Invardia could not be reached for the ring ($(if ($code) { "HTTP $code" } else { 'no answer' }))" $null) }
+    # not reached / 408 / a 5xx other than 503 = unreachable -> the own ring (a 503 that stayed busy ended the check above)
+    if ($code -in 0, 408 -or ($code -ge 500 -and $code -ne 503)) { return (& $own "Invardia could not be reached for the ring ($(if ($code) { "HTTP $code" } else { 'no answer' }))" $null) }
     if ($code -eq 409 -and "$(& $field $j 'error')" -eq 'noRingOnRecord') { return (& $own 'Invardia has no ring on record for this install (noRingOnRecord)' $null) }
     if ($code -in 401, 403) { throw (Hide-SitInstallKey (& $refused $code $j)) }
     if ($code -eq 422 -and @(& $field $j 'fields') -contains 'ring') {
         # an OLD Invardia: the old contract, WITH the own ring, and the own ring for this run
         $why = 'an older Invardia needs the ring in the call (422 ring) - the own ring'
         if ("$OwnRing" -notmatch '^[0-3]$') { return (& $own $why $null) }
-        $r2 = & $Http 'POST' $uri $h (@{ kind = 'code'; licence = $LicenceText; ring = [int]$OwnRing } | ConvertTo-Json -Compress)
+        $oldBody = @{ kind = 'code'; licence = $LicenceText; ring = [int]$OwnRing } | ConvertTo-Json -Compress
+        $ia2 = Invoke-SitInvardiaCall -What 'the ring call (/head, old contract)' -Call { & $Http 'POST' $uri $h $oldBody }
+        if ($ia2.Busy) { return (& $waiting $ia2.Why) }
+        $r2 = $ia2.Response
         $c2 = [int]$r2.StatusCode; $j2 = & $parse $r2
         if ($c2 -in 401, 403) { throw (Hide-SitInstallKey (& $refused $c2 $j2)) }
         return (& $own $why $(if ($c2 -eq 200) { $j2 }))
@@ -487,9 +617,9 @@ function Invoke-SitLicenceKnock {
             param($Method, $Uri, $Headers, $Body)
             $p = @{ Method = $Method; Uri = $Uri; Headers = $Headers; SkipHttpErrorCheck = $true; TimeoutSec = 60; ErrorAction = 'Stop' }
             if ($null -ne $Body) { $p.Body = $Body; $p.ContentType = 'application/json' }
-            try { $r = Invoke-WebRequest @p } catch { return [pscustomobject]@{ StatusCode = 0; Content = ''; RetryAfter = 0 } }
-            $ra = 0; try { $ra = [int]"$($r.Headers['Retry-After'])" } catch { }
-            [pscustomobject]@{ StatusCode = [int]$r.StatusCode; Content = $(if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }); RetryAfter = $ra }
+            try { $r = Invoke-WebRequest @p } catch { return [pscustomobject]@{ StatusCode = 0; Content = ''; RetryAfter = $null } }
+            # the header as sent (delay-seconds or an HTTP-date, UPDATE-RETRY-AFTER-1); read by ConvertFrom-SitRetryAfter
+            [pscustomobject]@{ StatusCode = [int]$r.StatusCode; Content = $(if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }); RetryAfter = (Get-SitAnswerRetryAfter $r) }
         }
     }
     $TenantId = $TenantId.ToLowerInvariant()
@@ -529,7 +659,10 @@ function Invoke-SitLicenceKnock {
         if ("$($st['status'])" -eq 'Rejected' -and -not $needKnock) { return 'rejected' }
         if ($needKnock) {
             $body = @{ product = 'scheduleit'; version = $Version; tenantId = $TenantId; installId = $InstallId.ToLowerInvariant(); edition = 'pro-single-tenant' } | ConvertTo-Json -Compress   # Invardia's catalogue edition id (Invardia 2026-12-05); the internal model stays pro/community
-            $r = & $Http 'POST' "$BaseUrl/api/licence-requests" @{} $body
+            # UPDATE-RETRY-AFTER-1: 503 / 429 waited through (Retry-After); not asked at all when Invardia said busy earlier
+            $ia = Invoke-SitInvardiaCall -What 'the licence request' -Call { & $Http 'POST' "$BaseUrl/api/licence-requests" @{} $body }
+            $r = $ia.Response
+            if (-not $r) { Write-SitLog "licence: waiting - $($ia.Why)" WARN; return 'waiting' }
             if ($r.StatusCode -eq 202 -or $r.StatusCode -eq 200) {
                 $a = $r.Content | ConvertFrom-Json
                 & $setTok "$($a.pullToken)"; $pullTok = "$($a.pullToken)"   # the token into the vault first, never the state
@@ -539,9 +672,10 @@ function Invoke-SitLicenceKnock {
                 & $Audit 'licence.request' "ScheduleIT Pro asked Invardia for its licence (request $($a.requestId)); the owner approves it"
                 Write-SitLog "licence: requested at Invardia (request $($a.requestId), $($a.status)) - waiting for the approval" OK
                 if ("$($a.status)" -ne 'Approved') { return 'waiting' }
-            } elseif ($r.StatusCode -eq 429) {
-                $st.retryAfterUtc = & $iso $NowUtc.AddSeconds([math]::Max(60, [int]$r.RetryAfter)); & $save
-                Write-SitLog (ConvertTo-SitUplinkError request 429 $r.Content) WARN; return 'waiting'
+            } elseif ($r.StatusCode -in 429, 503) {
+                # still busy after the retries: backed off for the Retry-After it named (both forms), at least 60 s, at most 24 h
+                $st.retryAfterUtc = & $iso $NowUtc.AddSeconds((Get-SitLicenceBackoffSec -Value (Get-SitAnswerRetryAfter $r) -NowUtc $NowUtc)); & $save
+                Write-SitLog (ConvertTo-SitUplinkError request $r.StatusCode $r.Content) WARN; return 'waiting'
             } elseif ($r.StatusCode -eq 422) {
                 # Invardia ruling 2026-12-05: a 422 never backs off 24 h - asked again after 1 h, and at once after a VALIDATION
                 # 422 (error invalid) when the back office's version has changed since (its version recorded now)
@@ -558,8 +692,9 @@ function Invoke-SitLicenceKnock {
             $next = & $at 'nextPollUtc'
             if ($next -and $NowUtc -lt $next) { return 'waiting' }
         }
-        $r = & $Http 'POST' "$BaseUrl/api/licence-requests/pull" @{ 'X-Invardia-Pull-Token' = $pullTok } '{}'
-        $pullTok = $null
+        $ia = Invoke-SitInvardiaCall -What 'the licence pull' -Call { & $Http 'POST' "$BaseUrl/api/licence-requests/pull" @{ 'X-Invardia-Pull-Token' = $pullTok } '{}' }
+        $r = $ia.Response; $pullTok = $null
+        if (-not $r) { Write-SitLog "licence: waiting - $($ia.Why)" WARN; return 'waiting' }
         if ($r.StatusCode -eq 401) { & $setTok ''; & $save; Write-SitLog 'licence: the request is no longer known at Invardia - asked again on the next run' WARN; return 'waiting' }
         if ($r.StatusCode -in 0, 429, 503 -or $r.StatusCode -ge 500) { Write-SitLog (ConvertTo-SitUplinkError pull $r.StatusCode $r.Content) WARN; return 'waiting' }
         if ($r.StatusCode -ne 200) { throw (ConvertTo-SitUplinkError pull $r.StatusCode $r.Content) }
@@ -604,8 +739,9 @@ function Invoke-SitLicenceKnock {
     $refusedAt = & $at 'claimRefusedUtc'
     if ("$($st['claimRefusedSha'])" -eq $sha -and $refusedAt -and ($NowUtc - $refusedAt).TotalHours -lt 24) { Write-SitLog "install key: the claim with this licence was refused ($($st['claimRefusedWhy'])) - asked again 24 h after the refusal" WARN; return 'waiting' }
     $body = @{ product = 'scheduleit'; tenantId = $TenantId; licence = $lic } | ConvertTo-Json -Compress
-    $r = & $Http 'POST' "$BaseUrl/api/install-keys/claim" @{} $body
-    $lic = $null; $body = $null
+    $ia = Invoke-SitInvardiaCall -What 'the install key claim' -Call { & $Http 'POST' "$BaseUrl/api/install-keys/claim" @{} $body }
+    $r = $ia.Response; $lic = $null; $body = $null
+    if (-not $r) { Write-SitLog "install key: waiting - $($ia.Why)" WARN; return 'waiting' }
     if ($r.StatusCode -ne 201) {
         $why = ConvertTo-SitUplinkError claim $r.StatusCode $r.Content
         if ($r.StatusCode -in 403, 409, 422) { $st.claimRefusedSha = $sha; $st.claimRefusedWhy = $why; $st.claimRefusedUtc = & $iso $NowUtc; & $save }
@@ -810,7 +946,10 @@ function Invoke-SitLicenceRenewal {
         # the proof of possession (CR8 B2): the stored licence's id AND the SHA-256 of its file; its end (renewalFor's "ends later")
         $body = [ordered]@{ product = 'scheduleit'; version = $Version; tenantId = $TenantId; installId = $InstallId.ToLowerInvariant(); edition = (ConvertTo-SitKnockEdition $cur.Sku)
             currentLicenceId = $curId; currentValidTo = ([datetime]$cur.ValidTo).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture); currentLicenceSha256 = (Get-SitLicenceFileSha256 $lic) } | ConvertTo-Json -Compress
-        $r = & $Http 'POST' "$BaseUrl/api/licence-requests" @{} $body
+        # UPDATE-RETRY-AFTER-1: 503 / 429 waited through; not asked when Invardia said busy earlier in this run (asked next run)
+        $ia = Invoke-SitInvardiaCall -What 'the licence renewal request' -Call { & $Http 'POST' "$BaseUrl/api/licence-requests" @{} $body }
+        $r = $ia.Response
+        if (-not $r) { Write-SitLog "licence: waiting - $($ia.Why); the licence $curId stays" WARN; return 'pending' }
         if ($r.StatusCode -eq 202 -or $r.StatusCode -eq 200) {
             $a = $r.Content | ConvertFrom-Json
             if ("$($a.status)" -eq 'current') {
@@ -855,9 +994,10 @@ function Invoke-SitLicenceRenewal {
             $st.licenceCheckAttemptUtc = & $iso $NowUtc; $st.renewReason = 'daily'; & $save
             Write-SitLog "licence: the daily licence check was not answered: $(ConvertTo-SitUplinkError request $r.StatusCode $r.Content) - the licence $curId stays valid and in use; checked again in 24 h" WARN
             return 'check failed'
-        } elseif ($r.StatusCode -eq 429) {
-            $st.renewRetryAfterUtc = & $iso $NowUtc.AddSeconds([math]::Max(60, [int]$r.RetryAfter)); & $save
-            Write-SitLog "licence: $(ConvertTo-SitUplinkError request 429 $r.Content) - the licence $curId stays" WARN; return 'pending'
+        } elseif ($r.StatusCode -in 429, 503) {
+            # still busy after the retries: backed off for the Retry-After it named (both forms), at least 60 s, at most 24 h
+            $st.renewRetryAfterUtc = & $iso $NowUtc.AddSeconds((Get-SitLicenceBackoffSec -Value (Get-SitAnswerRetryAfter $r) -NowUtc $NowUtc)); & $save
+            Write-SitLog "licence: $(ConvertTo-SitUplinkError request $r.StatusCode $r.Content) - the licence $curId stays" WARN; return 'pending'
         } elseif ($r.StatusCode -eq 422) {
             $ej = try { "$($r.Content)" | ConvertFrom-Json } catch { $null }
             $kind = if ($ej -and $ej.PSObject.Properties['error'] -and "$($ej.error)" -eq 'invalid') { 'validation' } else { 'other' }
@@ -873,8 +1013,9 @@ function Invoke-SitLicenceRenewal {
     # the pull: the request's pull token (the vault only), never logged
     $tok = & $getTok
     if (-not $tok) { $st.Remove('renewStatus'); & $save; return 'pending' }
-    $r = & $Http 'POST' "$BaseUrl/api/licence-requests/pull" @{ 'X-Invardia-Pull-Token' = $tok } '{}'
-    $tok = $null
+    $ia = Invoke-SitInvardiaCall -What 'the licence renewal pull' -Call { & $Http 'POST' "$BaseUrl/api/licence-requests/pull" @{ 'X-Invardia-Pull-Token' = $tok } '{}' }
+    $r = $ia.Response; $tok = $null
+    if (-not $r) { Write-SitLog "licence: waiting - $($ia.Why); the licence $curId stays" WARN; return 'pending' }
     if ($r.StatusCode -eq 401) { & $setTok ''; $st.Remove('renewStatus'); & $save; Write-SitLog 'licence: the renewal request is no longer known at Invardia - asked again when due' WARN; return 'pending' }
     if ($r.StatusCode -in 0, 429 -or $r.StatusCode -ge 500) { Write-SitLog "licence: $(ConvertTo-SitUplinkError pull $r.StatusCode $r.Content) - the licence $curId stays" WARN; return 'pending' }
     if ($r.StatusCode -ne 200) { throw (ConvertTo-SitUplinkError pull $r.StatusCode $r.Content) }

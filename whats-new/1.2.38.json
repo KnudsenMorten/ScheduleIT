@@ -1,0 +1,30 @@
+{
+  "version": "1.2.38",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "The rights check runs on every update run, failure causes are clearer, database statistics stay fresh, a busy Invardia never fails an update, and old locked images are cleaned up.",
+  "new": [
+    {
+      "title": "Rights checked on every update run",
+      "text": "Your installation now checks the rights of its own identities on every update run, every 15 minutes, instead of once a day. A right removed by hand shows at once. No new right is needed."
+    },
+    {
+      "title": "Clearer causes when a run fails",
+      "text": "A failure caused by Azure's own servers is now named as such. A run stopped by a forced update is reported as cancelled, not failed. Each report carries a short detail, with secrets masked."
+    },
+    {
+      "title": "Database statistics kept fresh automatically",
+      "text": "ScheduleIT now refreshes only the out-of-date tables after large writes and once a day. The background statistics setting arrives with your next installer run. Pages stay fast as your run history grows."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A busy Invardia never fails your updates",
+      "text": "Every call to Invardia now waits and retries when Invardia answers busy. If it stays busy, the update tries again at the next run. When Invardia refuses one field of the status report, your job list is still sent."
+    },
+    {
+      "title": "Old locked images cleaned up",
+      "text": "The image clean-up in your registry now also removes old images that are locked, never one that runs, and reports per repository how many images it kept and removed."
+    }
+  ]
+}

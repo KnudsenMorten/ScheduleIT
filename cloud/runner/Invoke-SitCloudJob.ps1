@@ -54,7 +54,13 @@ function Sync {
     } catch { $script:ok = $false; [Console]::Error.WriteLine("live sync stopped: $($_.Exception.Message)") }
 }
 $findings = [System.Collections.Generic.List[string]]::new()
-function Out([string]$l) { [Console]::Out.WriteLine($l); $pending.Add($l); $rec.LogLines++; $f = Get-SitFinding $l; if ($f) { $findings.Add($f) } }
+# UPLINK-CAUSES-1238: the run's LAST error line (stderr or an ERROR log line) is its deciding error - ErrorDetail on the
+# record (the uplink sends it redacted, at most 500, as the Reports item's Detail) and the source of FailKind platform-5xx
+$script:lastErr = ''
+function Out([string]$l) { [Console]::Out.WriteLine($l); $pending.Add($l); $rec.LogLines++; $f = Get-SitFinding $l; if ($f) { $findings.Add($f) }; $el = Select-SitRunErrorLine $l; if ($el) { $script:lastErr = $el } }
+# a run ScheduleIT could not start: FailKind platform-5xx when Azure itself answered 5xx (Test-SitPlatform5xx, from the
+# error's own text), else platform = ScheduleIT's own start code (sit-run-0006, a fix request)
+function Get-StartFailKind([string]$why) { if (Test-SitPlatform5xx $why) { 'platform-5xx' } else { 'platform' } }
 
 Out ('[{0}] [INFO] [scheduleit] run {1} of {2} on {3} ({4})' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $runId, $jobId, $exec, $rec.Trigger)
 # the job CODE comes from the released cloud package (releases/cloud-latest.json -> cloud-<version>.zip, SHA-256 checked),
@@ -89,7 +95,7 @@ if (-not $isRoot -and $root -eq '/app') {
     $why = if ($relErr) { $relErr } else { 'releases/cloud-latest.json is missing' }
     Out ('[{0}] [ERROR] [scheduleit] the released job code could not be loaded ({1}) - not run' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $why)
     $rec.Status = 'Failed'; $rec.ExitCode = 1; $rec.EndUtc = [datetime]::UtcNow; $rec.DurationSec = [int]((Get-Date) - $start).TotalSeconds; $rec.CurrentTask = ''
-    $rec.Message = "released job code: $why"; $rec.FailKind = 'platform'; $script:ok = $true; Sync; exit 1
+    $rec.Message = "released job code: $why"; $rec.FailKind = Get-StartFailKind $why; $rec.ErrorDetail = "$why"; $script:ok = $true; Sync; exit 1
 }
 # the version that RUNS (1.2.25, RING0-PROOF-1 / PERF-REGRESS-1): the signed job code loaded above, else - the package
 # runner, which runs only its image's code - the image's own VERSION. Never a guess: none = no SitVersion on the record.
@@ -114,7 +120,7 @@ if ($rec.Trigger -eq 'schedule' -and -not $claim -and $jobId -notin 'sit-watcher
     } catch {
         Out ('[{0}] [ERROR] [scheduleit] the date gate could not check today ({1}) - not run' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $_.Exception.Message)
         $rec.Status = 'Failed'; $rec.ExitCode = 1; $rec.EndUtc = [datetime]::UtcNow; $rec.DurationSec = [int]((Get-Date) - $start).TotalSeconds; $rec.CurrentTask = ''
-        $rec.Message = "date gate: $($_.Exception.Message)"; $rec.FailKind = 'platform'; $script:ok = $true; Sync; exit 1
+        $rec.Message = "date gate: $($_.Exception.Message)"; $rec.FailKind = Get-StartFailKind $_.Exception.Message; $rec.ErrorDetail = "$($_.Exception.Message)"; $script:ok = $true; Sync; exit 1
     }
 }
 # the shared runner's claim: the run record is INSERTED, never replaced - a second run of the same planned slot stops here
@@ -150,6 +156,11 @@ $rec.ExitCode = $code; $rec.EndUtc = $end.ToUniversalTime(); $rec.DurationSec = 
 $rec.CpuSec = [math]::Round($p.TotalProcessorTime.TotalSeconds, 1)
 $rec.TaskResults = (@(@{ name = 'main'; status = $rec.Status; exitCode = $code; durationSec = $rec.DurationSec }) | ConvertTo-Json -Compress -AsArray)
 if ($code -ne 0) { $rec.Message = "exit $code" }
+# UPLINK-CAUSES-1238: a run that did not succeed keeps its deciding error line; a FAILED run whose deciding line is Azure's
+# own 5xx answer after the retries (Invoke-SitRest / Storage -> HTTP 5nn from an Azure host) is FailKind platform-5xx
+# (sit-run-0008) - decided from that line, never guessed
+if ($rec.Status -ne 'Succeeded' -and $script:lastErr) { $rec.ErrorDetail = $script:lastErr }
+if ($rec.Status -eq 'Failed' -and (Test-SitPlatform5xx $script:lastErr)) { $rec.FailKind = 'platform-5xx' }
 $rec.Findings = $findings.Count; $rec.FindingsHash = Get-SitFindingsHash $findings.ToArray()
 if ($findings.Count) { $rec.Message = (@("$($findings.Count) finding(s) need action: $($findings[0])") + @($rec.Message | Where-Object { $_ })) -join ' - ' }
 Out ('[{0}] [{1}] [scheduleit] run {2} finished: {3} in {4} s' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $(if ($code -eq 0) { 'OK' } else { 'ERROR' }), $runId, $rec.Status, $rec.DurationSec)

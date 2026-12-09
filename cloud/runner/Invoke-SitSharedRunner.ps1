@@ -130,7 +130,8 @@ if (-not $rec -or $rec.Status -eq 'Running') {
     $e = @{}; if ($rec) { foreach ($p in $rec.PSObject.Properties) { if ($p.Name -ne 'Timestamp') { $e[$p.Name] = $p.Value } } }
     else { $e = @{ PartitionKey = $v.Day; RowKey = $v.RunId; JobId = $job.id; JobName = $job.name; Group = $job.group; Host = ($env:CONTAINER_APP_JOB_EXECUTION_NAME ?? [Environment]::MachineName)
         Runner = 'cloud'; RunnerPool = "shared:$rp"; Trigger = $v.Trigger; TriggeredBy = $v.By; StartUtc = [datetime]::UtcNow; ScheduledUtc = $v.ScheduledUtc; Attempt = $v.Attempt; LogLines = 0 } }
-    $e.Status = 'Failed'; $e.ExitCode = 1; $e.EndUtc = [datetime]::UtcNow; $e.CurrentTask = ''; $e.Message = $why; $e.FailKind = 'platform'; $e.HeartbeatUtc = [datetime]::UtcNow
+    $e.Status = 'Failed'; $e.ExitCode = 1; $e.EndUtc = [datetime]::UtcNow; $e.CurrentTask = ''; $e.Message = $why; $e.FailKind = $(if (Test-SitPlatform5xx "$err") { 'platform-5xx' } else { 'platform' }); $e.HeartbeatUtc = [datetime]::UtcNow   # platform-5xx only when Azure itself answered 5xx (UPLINK-CAUSES-1238)
+    if ($err) { $e.ErrorDetail = "$err" }
     if ($test) { $e.Test = $true }; if ($v.DryRun) { $e.DryRun = $true }   # History marks them (phase 4)
     # a record that does not exist yet is inserted (the claim), never written over another execution's run
     if ($rec) { Set-SitTableEntity -Account $acct -Table runs -Entity $e -Auth $auth } elseif (-not (Add-SitTableEntity -Account $acct -Table runs -Entity $e -Auth $auth)) { Drop "run $($v.RunId) is another execution's" 'INFO'; exit 0 }

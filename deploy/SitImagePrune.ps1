@@ -15,7 +15,9 @@
 
   Rights: NONE new. The deletes run as an ACR run (scheduleRun - the right every deploy already builds with; the run uses
   the registry's own run token), and the reads use pull only (the tag list, the manifests, the referrers API) through the
-  registry's token exchange. RAW-TOKEN-1 (Invardia 2026-12-04): at a customer the ONE raw token is that exchange, made in
+  registry's token exchange. The UNLOCK of a locked tag / manifest the rule may delete (IMAGE-PRUNE amended 2026-12-08,
+  lane l38d) is done by that same ACR run (acr purge --include-locked, the run token), and the lock attributes are read with
+  pull + metadata_read like the tag times: no new right either. RAW-TOKEN-1 (Invardia 2026-12-04): at a customer the ONE raw token is that exchange, made in
   ONE place - Get-SitAcrRefreshToken below - for THIS install's own registry only (Assert-SitOwnRegistry first).
 #>
 
@@ -80,6 +82,25 @@ function Read-SitAcrTagTimes([string]$Registry, [string]$RefreshToken, [string]$
         $m
     } catch { @{} }
 }
+function Read-SitAcrLocks([string]$Registry, [string]$RefreshToken, [string]$Repo) {
+    <# IMAGE-PRUNE amended 2026-12-08 point 3 (lane l38d): ACR's tag and manifest lists of one repository WITH their lock
+       attributes (changeableAttributes: writeEnabled / deleteEnabled), read with pull + metadata_read - the same token scope
+       Read-SitAcrTagTimes already uses, no new right. -> { Ok; Tags (name, changeableAttributes); Manifests (digest, tags,
+       changeableAttributes) }; Ok = $false when either list cannot be read (then no lock is known: acr purge skips a locked
+       item as before, and the read-back says what is left). #>
+    try {
+        $at = (Invoke-RestMethod -Method POST -Uri "https://$Registry/oauth2/token" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 60 -Body @{ grant_type = 'refresh_token'; service = $Registry; scope = "repository:${Repo}:pull,metadata_read"; refresh_token = $RefreshToken }).access_token
+        $h = @{ Authorization = "Bearer $at" }
+        $read = { param($kind, $prop)
+            $r = Invoke-WebRequest -Uri "https://$Registry/acr/v1/$Repo/$kind`?n=1000" -Headers $h -TimeoutSec 30 -SkipHttpErrorCheck
+            if ([int]$r.StatusCode -eq 404) { return @() }
+            if ([int]$r.StatusCode -ne 200) { throw "$Repo $kind -> HTTP $([int]$r.StatusCode)" }
+            $j = ConvertFrom-SitAcrContent $r.Content | ConvertFrom-Json
+            @($(if ($j -and $j.PSObject.Properties[$prop]) { $j.$prop }) | Where-Object { $_ }) }
+        [pscustomobject]@{ Ok = $true; Tags = @(& $read '_tags' 'tags'); Manifests = @(& $read '_manifests' 'manifests') }
+    } catch { [pscustomobject]@{ Ok = $false; Tags = @(); Manifests = @(); Why = (("$($_.Exception.Message)") -split "`n")[0] } }
+}
+
 function ConvertFrom-SitAcrContent($Content) { if ($Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Content) } else { "$Content" } }
 
 function Read-SitAcrManifest([string]$Registry, [string]$Repo, [string]$Ref, [hashtable]$Headers) {
@@ -117,7 +138,9 @@ function Read-SitAcrRepoView([string]$Registry, [string]$Repo, [hashtable]$Heade
     }
     $todo = [System.Collections.Generic.Queue[string]]::new(); $seen = [System.Collections.Generic.HashSet[string]]::new()
     foreach ($s in @($Seeds | Where-Object { $_ })) {
-        $d = if ($s -match '^sha256:[0-9a-f]{64}$') { $s } else { @($by.Values | Where-Object { $s -in $_.tags } | ForEach-Object { $_.digest })[0] }
+        # Select-Object -First 1, never @(...)[0]: a seed tag that is not in the registry (a running image missing) is an empty
+        # list, and [0] of it throws under strict mode (lane l38d) - the plan then says "a running image is not in the registry"
+        $d = if ($s -match '^sha256:[0-9a-f]{64}$') { $s } else { $by.Values | Where-Object { $s -in $_.tags } | ForEach-Object { $_.digest } | Select-Object -First 1 }
         if ($d -and $seen.Add($d)) { $todo.Enqueue($d) }
     }
     while ($todo.Count) {
@@ -140,33 +163,52 @@ function Get-SitPruneReadBack {
        fresh tag - the purge deletes every other tag its filter names), so it is said "kept by --ago 1d" and is NOT a not-clean
        registry; the next prune takes it once it is older - only when its lastUpdateTime says under 24 h (1.2.35 review round 1, B 4;
        otherwise, or unknown, "still there", not Ok). After a run that did not succeed it is "still there" (not clean). A
-       kept manifest that is gone is always a WARNING. -> { Ok; Line; KeptByAgo; Stale } #>
+       kept manifest that is gone is always a WARNING.
+       IMAGE-PRUNE amended 2026-12-08 points 3 + 4 (lane l38d): -Kept = the plan's kept manifests; -LockedTags / -LockedDigests
+       = the LOCKED items the run was told to unlock and delete (Get-SitLockedDeletes); -LeftDigests = the manifests left
+       after the run (ACR's manifest list; $null = not read, then a locked manifest is not judged). The counts per
+       repository: deleted (tags gone), kept, unlocked (locked items now gone: unlocked, then deleted), failed (a planned tag
+       still there that --ago 1d did not keep on purpose + a kept manifest missing + a locked manifest still there); said at
+       the end of the line (Format-SitPruneCounts). -> { Ok; Line; KeptByAgo; Stale; Counts } #>
     param([Parameter(Mandatory)][string]$Repo, [string]$RunId = '', [string]$Status = '', [AllowEmptyCollection()][string[]]$DeleteTags = @(),
           [AllowEmptyCollection()][string[]]$LeftTags = @(), [AllowEmptyCollection()][string[]]$Lost = @(),
           # 1.2.35 review round 1 (B 4): tag -> its lastUpdateTime (ACR's tag metadata); "kept by --ago 1d" ONLY for a tag
           # changed in the last 24 h - an older one (or one whose time is not known) that is still there is "still there"
-          [System.Collections.IDictionary]$TagTimes = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
+          [System.Collections.IDictionary]$TagTimes = @{}, [datetime]$NowUtc = [datetime]::UtcNow,
+          [int]$Kept = 0, [AllowEmptyCollection()][string[]]$LockedTags = @(), [AllowEmptyCollection()][string[]]$LockedDigests = @(),
+          [AllowNull()][AllowEmptyCollection()][string[]]$LeftDigests = $null)
     $left = @($LeftTags | Where-Object { $_ })
     $planned = @($DeleteTags | Where-Object { $_ -and $_ -in $left })
     $ok = $Status -eq 'Succeeded'
     $young = { param($tg) $tg -and $TagTimes.Contains($tg) -and (Test-SitImageFresh -Created $TagTimes[$tg] -NowUtc $NowUtc) }
-    $kept = @(if ($ok) { $planned | Where-Object { & $young $_ } }); $stale = @($planned | Where-Object { $_ -notin $kept })
+    $byAgo = @(if ($ok) { $planned | Where-Object { & $young $_ } }); $stale = @($planned | Where-Object { $_ -notin $byAgo })   # never $kept: -Kept is the [int] parameter (names are case-insensitive)
     $lostL = @($Lost | Where-Object { $_ })
     # PRUNE-READBACK-COUNT (1.2.36): every count through @() - one tag / one lost manifest must never be a scalar's .Count
     $gone = @($DeleteTags | Where-Object { $_ }).Count - @($planned).Count
+    # the locked items: a locked tag that is gone was unlocked, then deleted; a locked manifest likewise (judged only when the
+    # manifests left were read)
+    $lockT = @($LockedTags | Where-Object { $_ } | Select-Object -Unique); $lockD = @($LockedDigests | Where-Object { $_ } | Select-Object -Unique)
+    $unlockedT = @($lockT | Where-Object { $_ -notin $left })
+    $read = $null -ne $LeftDigests; $leftD = @($LeftDigests | Where-Object { $_ })   # never `$x = if {...}`: an empty list unrolls to $null
+    $unlockedD = @(if ($read) { $lockD | Where-Object { $_ -notin $leftD } })
+    $lockedLeft = @(if ($read) { $lockD | Where-Object { $_ -in $leftD } })
+    $counts = [ordered]@{ repo = $Repo; deleted = [math]::Max(0, $gone); kept = [math]::Max(0, $Kept); unlocked = @($unlockedT).Count + @($unlockedD).Count
+        failed = @($stale).Count + @($lostL).Count + @($lockedLeft).Count }
     [pscustomobject]@{
-        Ok = $ok -and -not @($lostL).Count -and -not @($stale).Count; KeptByAgo = @($kept); Stale = @($stale)
-        Line = "$Repo`: ACR run $RunId $Status; $gone tag(s) deleted, $(@($left).Count) left ($($left -join ', '))$(if ($kept) { " - kept by --ago 1d (under a day old; the next prune takes them): $($kept -join ', ')" })$(if ($lostL) { " - WARNING: kept manifest(s) missing: $($lostL -join ', ')" })$(if ($stale) { " - still there: $($stale -join ', ')" })"
+        Ok = $ok -and -not @($lostL).Count -and -not @($stale).Count -and -not @($lockedLeft).Count; KeptByAgo = @($byAgo); Stale = @($stale); Counts = $counts
+        Line = "$Repo`: ACR run $RunId $Status; $gone tag(s) deleted, $(@($left).Count) left ($($left -join ', '))$(if ($byAgo) { " - kept by --ago 1d (under a day old; the next prune takes them): $($byAgo -join ', ')" })$(if ($lostL) { " - WARNING: kept manifest(s) missing: $($lostL -join ', ')" })$(if ($stale) { " - still there: $($stale -join ', ')" })$(if ($lockedLeft) { " - locked, still there: $($lockedLeft -join ', ')" }); $(Format-SitPruneCounts -Deleted $counts.deleted -Kept $counts.kept -Unlocked $counts.unlocked -Failed $counts.failed)"
     }
 }
 
 function Invoke-SitDeployImagePrune {
     <# IMAGE-PRUNE for the repositories a deploy built. -New: repo -> the tag it built (kept as the PENDING image until a job
-       runs it). -> one result per repository { Repo; Ok; Skipped; Line }; every step is said (Write-SitLog). #>
+       runs it). -> one result per repository { Repo; Ok; Skipped; Line; Counts (deleted / kept / unlocked / failed, the
+       read-back's; IMAGE-PRUNE amended 2026-12-08 point 4) }; every step is said (Write-SitLog), the counts at the end of
+       each read-back line. #>
     param([Parameter(Mandatory)][string]$Registry, [Parameter(Mandatory)][string]$AcrId, [Parameter(Mandatory)][string]$RgId, [Parameter(Mandatory)]$Facts,
           [Parameter(Mandatory)]$Auth, [Parameter(Mandatory)][System.Collections.IDictionary]$New)
     $arm = 'https://management.azure.com'
-    $res = @(foreach ($repo in @($New.Keys)) { [pscustomobject]@{ Repo = $repo; Ok = $false; Skipped = $true; Line = '' } })
+    $res = @(foreach ($repo in @($New.Keys)) { [pscustomobject]@{ Repo = $repo; Ok = $false; Skipped = $true; Line = ''; Counts = $null } })
     $skip = { param($why, $lvl) foreach ($x in $res) { $x.Line = "$($x.Repo): $why - nothing deleted" }; Write-SitLog "image prune: $why - nothing deleted in $(@($New.Keys) -join ', ')" $lvl; $res }
     try {
         $all = @(Invoke-SitRest -Uri "$arm$RgId/providers/Microsoft.App/jobs?api-version=2025-01-01" -Auth $Auth -All) + @(Invoke-SitRest -Uri "$arm$RgId/providers/Microsoft.App/containerApps?api-version=2025-01-01" -Auth $Auth -All)
@@ -184,6 +226,7 @@ function Invoke-SitDeployImagePrune {
     catch { return (& $skip "the registry could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" 'WARN') }
     foreach ($x in $res) {
         $repo = $x.Repo
+        $keptN = 0; $lk = [pscustomobject]@{ Tags = @(); Digests = @(); Count = 0 }
         try {
             $h = Get-SitAcrPullHeaders $Registry $rt $repo
             # PRUNE-READBACK-COUNT (1.2.36): every collection of the plan and the read-back is counted through @() - a repository
@@ -194,8 +237,19 @@ function Invoke-SitDeployImagePrune {
             $plan = Get-SitImageKeepPlan -Repo $repo -Manifests $ms -Running $running -Pending $pending -TaggedOnly
             $planDel = @($plan.Delete | Where-Object { $_ }); $planMissing = @($plan.Missing | Where-Object { $_ }); $planDelTags = @($plan.DeleteTags | Where-Object { $_ })
             Write-SitLog "image prune: $($plan.Line)$(if (-not $plan.UntaggedSafe -and $planDel.Count) { ' (a kept manifest is untagged - a referrer, a child or an image run by digest - so only the other TAGS go; the untagged manifests stay)' })" INFO   # said BEFORE any delete
-            $cmd = Get-SitImagePruneCommand -Plan $plan
-            if (-not $cmd) { $x.Ok = -not $planMissing.Count; $x.Skipped = $false; $x.Line = "$repo`: $(if ($planMissing.Count) { 'a running image is not in the registry - nothing deleted' } else { 'nothing to delete' })"; continue }
+            $keptN = @($plan.Keep | Where-Object { $_ }).Count
+            # IMAGE-PRUNE amended 2026-12-08 point 3 (lane l38d): a LOCKED tag / manifest the rule may delete is unlocked, then
+            # deleted by the same ACR run (acr purge --include-locked - only when there is one); said BEFORE the delete. A kept
+            # item is never in the filter. Locks that cannot be read: the purge runs as before (it skips a locked item) and the
+            # read-back says what is left.
+            if (-not $planMissing.Count -and ($planDelTags.Count -or $plan.UntaggedSafe)) {
+                $locks = Read-SitAcrLocks $Registry $rt $repo
+                if ($locks.Ok) { $lk = Get-SitLockedDeletes -Plan $plan -Tags @($locks.Tags) -Manifests @($locks.Manifests) }
+                else { Write-SitLog "image prune: $repo`: the lock attributes could not be read ($($locks.Why)) - a locked tag or manifest stays this time (acr purge skips it); the read-back says what is left" WARN }
+                if ($lk.Count) { Write-SitLog "image prune: $repo`: $($lk.Count) locked item(s) the rule may delete - unlocked, then deleted (acr purge --include-locked): $(@(@($lk.Tags) + @($lk.Digests)) -join ', ')" INFO }
+            }
+            $cmd = Get-SitImagePruneCommand -Plan $plan -IncludeLocked:([bool]$lk.Count)
+            if (-not $cmd) { $x.Ok = -not $planMissing.Count; $x.Skipped = $false; $x.Line = "$repo`: $(if ($planMissing.Count) { 'a running image is not in the registry - nothing deleted' } else { 'nothing to delete' }); $(Format-SitPruneCounts -Kept $keptN)"; Write-SitLog "image prune (read back): $($x.Line)" $(if ($x.Ok) { 'OK' } else { 'WARN' }); continue }
             $yaml = "version: v1.1.0`nsteps:`n  - cmd: $cmd`n    disableWorkingDirectoryOverride: true`n    timeout: 600`n"
             $pr = Invoke-SitRest -Method POST -Uri "$arm$AcrId/scheduleRun?api-version=2019-06-01-preview" -Auth $Auth -Body @{
                 type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux' }; timeout = 900 }
@@ -208,9 +262,12 @@ function Invoke-SitDeployImagePrune {
             $afterDigests = @($after | ForEach-Object { "$($_.digest)" })   # never $after.digest: an empty read-back has no member to enumerate
             $lost = @(@($plan.Keep) | Where-Object { $_ -and $_ -notin $afterDigests -and -not (Read-SitAcrManifest $Registry $repo $_ $h) })
             $tagTimes = if (@($planDelTags | Where-Object { $_ -in $leftTags }).Count) { Read-SitAcrTagTimes $Registry $rt $repo } else { @{} }
-            $rb = Get-SitPruneReadBack -Repo $repo -RunId "$($pr.properties.runId)" -Status $st -DeleteTags @($plan.DeleteTags) -LeftTags $leftTags -Lost $lost -TagTimes $tagTimes
-            $x.Skipped = $false; $x.Ok = $rb.Ok; $x.Line = $rb.Line
-        } catch { $x.Skipped = $false; $x.Ok = $false; $x.Line = "$repo`: $((("$($_.Exception.Message)") -split "`n")[0]) - what is not yet deleted is kept" }
+            # a locked MANIFEST is judged against ACR's manifest list after the run (an untagged one is not in the tag view)
+            $leftD = $null
+            if (@($lk.Digests).Count) { $la = Read-SitAcrLocks $Registry $rt $repo; if ($la.Ok) { $leftD = @($la.Manifests | ForEach-Object { "$($_.digest)" }) } }
+            $rb = Get-SitPruneReadBack -Repo $repo -RunId "$($pr.properties.runId)" -Status $st -DeleteTags @($plan.DeleteTags) -LeftTags $leftTags -Lost $lost -TagTimes $tagTimes -Kept $keptN -LockedTags @($lk.Tags) -LockedDigests @($lk.Digests) -LeftDigests $leftD
+            $x.Skipped = $false; $x.Ok = $rb.Ok; $x.Line = $rb.Line; $x.Counts = $rb.Counts
+        } catch { $x.Skipped = $false; $x.Ok = $false; $x.Line = "$repo`: $((("$($_.Exception.Message)") -split "`n")[0]) - what is not yet deleted is kept; $(Format-SitPruneCounts -Kept $keptN -Failed 1)" }
         Write-SitLog "image prune (read back): $($x.Line)" $(if ($x.Ok) { 'OK' } else { 'WARN' })
     }
     $res

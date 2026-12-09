@@ -315,7 +315,7 @@ function Get-SitKeyVaultSteps {
        denied | missing | error. state ok | missing | unknown; how updater. #>
     param($Vault, [string]$VaultRead = 'ok', [int]$PlainSecrets = 0, [string]$ResourcesRead = 'ok', [Parameter(Mandatory)][string]$At, [string]$VaultName = '')
     $step = { param($k, $t, $s, $d) $d = ConvertTo-SitRedactedText "$d"; [ordered]@{ key = $k; title = $t; state = $s; how = 'updater'; since = '1.2.33'; checkedAt = $At; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) } }   # redacted before the cut (A m4)
-    $why = { param($r) switch ($r) { 'denied' { $script:SitLiveRightsMissingText } 'missing' { 'the install''s Key Vault was not found' } default { 'the read failed - the next daily check tries again' } } }
+    $why = { param($r) switch ($r) { 'denied' { $script:SitLiveRightsMissingText } 'missing' { 'the install''s Key Vault was not found' } default { 'the read failed - the next run tries again' } } }
     $pp = if ($VaultRead -ne 'ok' -or -not $Vault) { & $step 'keyvault-purge-protection' 'Key Vault purge protection' 'unknown' "not read: $(& $why $VaultRead)" }
         elseif ($Vault.properties.enablePurgeProtection -eq $true) { & $step 'keyvault-purge-protection' 'Key Vault purge protection' 'ok' "purge protection is on (soft delete $(if ($Vault.properties.softDeleteRetentionInDays) { "$($Vault.properties.softDeleteRetentionInDays) days" } else { 'on' }))" }
         else { & $step 'keyvault-purge-protection' 'Key Vault purge protection' 'missing' 'purge protection is off: a deleted secret could be purged before it can be recovered' }
@@ -338,7 +338,7 @@ function Get-SitSqlAdminGroupResult {
     param($Admin, [object[]]$Members = @(), [string]$ServerRead = 'ok', [string]$MembersRead = 'ok', [hashtable]$Identities = @{},
         [string[]]$InstallAppIds = @(), [Parameter(Mandatory)][string]$At)
     $step = { param($s, $how, $d) $d = ConvertTo-SitRedactedText "$d"; [ordered]@{ key = 'sql-admin-group'; title = 'SQL admin group'; state = $s; how = $how; since = '1.2.33'; checkedAt = $At; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 197) + '...' } else { $d }) } }   # redacted before the cut (A m4)
-    $why = { param($r, $need) switch ($r) { 'denied' { "$($script:SitLiveRightsMissingText): $need" } 'missing' { 'not found' } default { 'the read failed - the next daily check tries again' } } }
+    $why = { param($r, $need) switch ($r) { 'denied' { "$($script:SitLiveRightsMissingText): $need" } 'missing' { 'not found' } default { 'the read failed - the next run tries again' } } }
     if ($ServerRead -eq 'none') { return @{ Step = (& $step 'n/a' 'updater' 'this install keeps its data in Storage: no SQL server'); Unexpected = @() } }
     if ($ServerRead -ne 'ok' -or -not $Admin) { return @{ Step = (& $step 'unknown' 'updater' "the SQL server's admin not read: $(& $why $ServerRead $script:SitLiveRightsNeeds.azure)"); Unexpected = @() } }
     $type = "$($Admin.principalType)"
@@ -379,19 +379,56 @@ function Get-SitLiveRightsCheckedUtc {
     $v = if ($State -is [System.Collections.IDictionary]) { $State['checkedUtc'] } else { $State.checkedUtc }
     try { ConvertTo-SitUtc $v } catch { $null }
 }
-function Test-SitLiveRightsDue {
-    <# Pure. Is the daily rights check due this run? Due when there is no record (-State: releases/live-rights-state.json),
-       when its checkedUtc is 24 h old or more or unreadable, or when the rights file changed since (-RightsHash). Once a day
-       otherwise - like the licence's daily check (licenceCheckedUtc). #>
-    param($State, [Parameter(Mandatory)][string]$RightsHash, [datetime]$NowUtc = [datetime]::UtcNow)
-    if (-not $State) { return $true }
-    if ("$($State.rightsHash)" -ne $RightsHash) { return $true }
-    $at = Get-SitLiveRightsCheckedUtc $State
-    if (-not $at) { return $true }
-    ($NowUtc.ToUniversalTime() - $at).TotalHours -ge 24
+function Get-SitLiveRightsResultHash {
+    <# Pure (1.2.38, RIGHTS-1.8 every run). The identity of a record's RESULT (16 hex of its SHA-256): the rights file
+       (rightsHash), each identity's role / state / missing / extra / never / unread, the Key Vault steps' key / state and the
+       SQL admin group's state + unexpected members. Never the read time or a free-text detail (a read error's text may
+       differ run to run): two reads that found the same are the same result. #>
+    param($State)
+    if (-not $State) { return '' }
+    $j = { param($a) (@($a | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_" }) -join ',') }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $parts.Add("rights=$($State.rightsHash)")
+    foreach ($i in @($State.identities | Where-Object { $_ })) {
+        $parts.Add("id=$($i.role)|$($i.state)|m:$(& $j $i.missing)|x:$(& $j $i.extra)|n:$(& $j $i.never)|u:$(& $j $i.unread)")
+    }
+    foreach ($k in @($State.keyVault | Where-Object { $_ })) { $parts.Add("kv=$($k.key)|$($k.state)") }
+    if ($State.sqlAdmin) { $parts.Add("sql=$($State.sqlAdmin.step.state)|$(& $j @($State.sqlAdmin.unexpected | ForEach-Object { "$($_.What)" }))") }
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($parts -join "`n")))).Substring(0, 16).ToLowerInvariant()
+}
+function Get-SitLiveRightsReport {
+    <# Pure (1.2.38, RIGHTS-1.8: "every updater run reads each identity's LIVE Azure + Graph rights"; Invardia 2026-12-09: a
+       daily read plus a read on change is not enough - a right removed by hand between days must show). The updater now
+       reads on EVERY run (Invoke-SitLiveRightsRead, -Read) and writes the record every run (one overwrite of a fixed-size
+       blob, releases/live-rights-state.json - no history, nothing appended), so the steps, findings and the permissions
+       block are never older than the last run. What does NOT grow per run: the run's log lines. The full lines (each
+       identity's missing / extra, the SECURITY "ACTION REQ:" lines that make the run a finding and its mail) are written
+       when the result differs from the previous record's (-Previous; Get-SitLiveRightsResultHash), when there is no
+       previous report, or 24 h after the last full report - the same cadence as before for an unchanged result, at once
+       for a change. Otherwise only the one summary line, saying since when it is unchanged.
+       -> @{ State (the record + resultHash + reportedUtc); Lines; Full ($true = the full lines); Changed } #>
+    param([Parameter(Mandatory)]$Read, $Previous, [datetime]$NowUtc = [datetime]::UtcNow)
+    $state = $Read.State
+    $hash = Get-SitLiveRightsResultHash $state
+    $prevHash = if ($Previous) { "$($Previous.resultHash)" } else { '' }
+    $prevAt = $null
+    if ($Previous) { $v = if ($Previous -is [System.Collections.IDictionary]) { $Previous['reportedUtc'] } else { $Previous.reportedUtc }; try { $prevAt = ConvertTo-SitUtc $v } catch { $prevAt = $null } }
+    $now = $NowUtc.ToUniversalTime()
+    $changed = $hash -ne $prevHash
+    $full = $changed -or -not $prevAt -or $prevAt -gt $now -or ($now - $prevAt).TotalHours -ge 24
+    $repAt = if ($full) { $now } else { $prevAt }
+    $state.resultHash = $hash
+    $state.reportedUtc = $repAt.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $lines = @($Read.Lines)
+    if (-not $full) {
+        $sum = @($lines | Where-Object { "$($_.Text)" -like 'rights check: * identities read*' } | Select-Object -Last 1)
+        $t = if ($sum.Count) { "$($sum[0].Text)" } else { 'rights check: read' }
+        $lines = @([pscustomobject]@{ Text = "$t - unchanged since the full report at $($prevAt.ToString('yyyy-MM-dd HH:mm'))Z (the details again on a change or 24 h after it)"; Level = $(if ($sum.Count) { "$($sum[0].Level)" } else { 'INFO' }) })
+    }
+    @{ State = $state; Lines = $lines; Full = $full; Changed = $changed }
 }
 function Get-SitLiveRightsSteps {
-    <# Pure. The heartbeat setupSteps of the daily check (-State: releases/live-rights-state.json, $null = never read):
+    <# Pure. The heartbeat setupSteps of the rights check (-State: releases/live-rights-state.json, $null = never read):
        live-rights-<role> per identity, keyvault-purge-protection, keyvault-secrets-only and sql-admin-group; one
        live-rights (unknown) until the first read. A record older than 48 h (the updater stopped checking) makes every step
        unknown with the date of the last read. #>
@@ -399,7 +436,7 @@ function Get-SitLiveRightsSteps {
     $at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     $checked = Get-SitLiveRightsCheckedUtc $State
     if (-not $checked) {
-        return @([ordered]@{ key = 'live-rights'; title = 'Identity rights read live'; state = 'unknown'; how = 'updater'; since = '1.2.33'; checkedAt = $at; detail = 'not read yet: the update job reads the identities'' rights once a day' })
+        return @([ordered]@{ key = 'live-rights'; title = 'Identity rights read live'; state = 'unknown'; how = 'updater'; since = '1.2.33'; checkedAt = $at; detail = 'not read yet: the update job reads the identities'' rights on every run' })
     }
     $iso = $checked.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     $stale = ($NowUtc.ToUniversalTime() - $checked).TotalHours -gt 48
@@ -478,21 +515,23 @@ function New-SitLiveRightsState {
     $o
 }
 function Invoke-SitLiveRightsRead {
-    <# The updater's daily read (GET only; nothing is written to Azure or Graph). With the updater's own identity (-Auth):
+    <# The updater's read on every run (1.2.38; daily before) (GET only; nothing is written to Azure or Graph). With the updater's own identity (-Auth):
        the install's identities (ARM, Reader on the resource group; else the deploy's SIT_IDENTITY_NAMES + Graph by app id),
        the role definitions and each identity's role assignments (at, above and below the resource group), its Graph app
        role assignments (Application.Read.All), the Key Vault and the container apps / jobs (SEC-10), the SQL server's admin
        and its group's members (GroupMember.Read.All). A 403 is the read right missing ('denied'), never a failure.
        -Rights: the rights file the install runs. -Customer: a customer install. -IdentityNames: name -> client id
-       (ConvertFrom-SitIdentityNames). -> New-SitLiveRightsState's record (with -RightsHash) and Lines [ { Text; Level } ]. #>
+       (ConvertFrom-SitIdentityNames). -> New-SitLiveRightsState's record (with -RightsHash) and Lines [ { Text; Level } ];
+       the summary line names the read's cost (GET calls, seconds) - it runs every 15 min, so it must stay cheap. #>
     param([Parameter(Mandatory)][string]$ResourceGroupId, [Parameter(Mandatory)]$Rights, [Parameter(Mandatory)][string]$RightsHash, [switch]$Customer,
         [string]$VaultName = '', [string]$SqlServerName = '', [switch]$NoSql, [System.Collections.IDictionary]$IdentityNames = @{}, [string[]]$InstallAppIds = @(),
         [hashtable]$Auth = @{ Kind = 'Auto' }, [datetime]$NowUtc = [datetime]::UtcNow)
     $arm = 'https://management.azure.com'; $rg = $ResourceGroupId.TrimEnd('/')
     $lines = [System.Collections.Generic.List[object]]::new()
     $say = { param($t, $l = 'INFO') $lines.Add([pscustomobject]@{ Text = $t; Level = $l }) }
-    $get = { param($u) Invoke-SitRest -Uri $u -Auth $Auth -MaxRetries 2 }
-    $all = { param($u) @(Invoke-SitRest -Uri $u -Auth $Auth -All -MaxRetries 2) }
+    $cost = @{ Gets = 0; Clock = [Diagnostics.Stopwatch]::StartNew() }
+    $get = { param($u) $cost.Gets++; Invoke-SitRest -Uri $u -Auth $Auth -MaxRetries 2 }
+    $all = { param($u) $cost.Gets++; @(Invoke-SitRest -Uri $u -Auth $Auth -All -MaxRetries 2) }
     $at = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     # ---- the install's resources and identities (Reader on the resource group) ----
     $resRead = 'ok'; $res = @()
@@ -597,6 +636,6 @@ function Invoke-SitLiveRightsRead {
     foreach ($s in $kvSteps) { if ($s.state -eq 'missing') { & $say "rights check: $($s.title): $($s.detail)" 'WARN' } }
     $state = New-SitLiveRightsState -CheckedUtc $NowUtc -RightsHash $RightsHash -Identities @($results) -KeyVault $kvSteps -SqlAdmin $sqlA -InstallKind $(if ($Customer) { 'customer' } else { 'vendor' })
     $n = @{ ok = @($results | Where-Object state -eq 'ok').Count; missing = @($results | Where-Object state -eq 'missing').Count; unknown = @($results | Where-Object state -eq 'unknown').Count }
-    & $say "rights check: $($results.Count) identities read - $($n.ok) ok, $($n.missing) missing, $($n.unknown) not read; Key Vault: $(@($kvSteps | ForEach-Object { "$($_.key) $($_.state)" }) -join ', '); SQL admin: $($sqlA.Step.state)" $(if ($n.missing -or @($results | Where-Object { $_.never.Count }).Count) { 'WARN' } else { 'OK' })
+    & $say "rights check: $($results.Count) identities read - $($n.ok) ok, $($n.missing) missing, $($n.unknown) not read; Key Vault: $(@($kvSteps | ForEach-Object { "$($_.key) $($_.state)" }) -join ', '); SQL admin: $($sqlA.Step.state) ($($cost.Gets) GET calls, $([math]::Round($cost.Clock.Elapsed.TotalSeconds, 1)) s)" $(if ($n.missing -or @($results | Where-Object { $_.never.Count }).Count) { 'WARN' } else { 'OK' })
     [pscustomobject]@{ State = $state; Lines = @($lines) }
 }

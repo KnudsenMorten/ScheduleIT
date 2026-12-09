@@ -78,4 +78,14 @@ if (Test-SitSqlStore) {
         $c = Invoke-SitDirectoryCollect -Auth $auth -JobListText ($list | ConvertTo-Json -Depth 30 -Compress)
         if ($c.ran) { Write-SitLog "directory collect: $($c.named) named, $($c.resolved) read$(if ($c.notGranted) { ' - the directory read permission is not granted yet' })" $(if ($c.notGranted) { 'WARN' } else { 'OK' }) }
     } catch { Write-SitLog "directory collect: $(($_.Exception.Message -split "`n")[0])" WARN }
+    # SQL-STATS-1238 (lane l38e): the collect rewrites and prunes the directory store - its stale statistics are refreshed
+    # after it (ScheduleIT.SqlStatsRefresh.ps1). id-sit-commands holds no ALTER on those tables (UPDATE STATISTICS needs it;
+    # a new right is the owner's decision): until then this is a no-op that says so in ONE WARN line, and only when a
+    # table is stale. Never fails this run.
+    if ($c -and $c.ran) {
+        try {
+            $null = Invoke-SitStatsRefresh -Tables 'directory_principals', 'directory_lookups' -When 'after the directory collect' -Identity 'id-sit-commands' -DryRun:(Test-SitDryRun) `
+                -Log { param($l, $m) Write-SitLog $m $l } -Query { param($s, $p) Invoke-SitSql -Auth $auth -Query $s -Parameters $p } -Exec { param($s) Invoke-SitSql -Auth $auth -NonQuery -Retries 1 -Query $s }
+        } catch { Write-SitLog "database statistics: $(($_.Exception.Message -split "`n")[0])" WARN }
+    }
 }

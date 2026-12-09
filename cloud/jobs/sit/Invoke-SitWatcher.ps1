@@ -555,7 +555,7 @@ try {
         $portalOk = [bool]($pr -and ([int]$pr.StatusCode -in 200, 401 -or ([int]$pr.StatusCode -eq 302 -and "$($pr.Headers.Location)" -match '^https://login\.microsoftonline\.com/')))
     }
     $mf = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailfail'" -Auth $auth)
-    # 1.2.33: the updater's daily rights check (releases/live-rights-state.json; the watcher holds no ARM or Graph read):
+    # 1.2.33: the updater's rights check (every run since 1.2.38; releases/live-rights-state.json; the watcher holds no ARM or Graph read):
     # live-rights-<role>, keyvault-purge-protection, keyvault-secrets-only, sql-admin-group; live-rights unknown until the first read
     $liveRights = $null; try { $lb = Get-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Auth $auth; if ($lb) { $liveRights = $lb.Content | ConvertFrom-Json } } catch { Write-SitLog "live rights record not read: $(("$_" -split "`n")[0])" WARN }
     # 1.2.31 (f): the image patch job's self-update (the updater's copy of its record); none yet = no step
@@ -734,6 +734,8 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             if ($code -ge 400 -and $code -lt 500) {
                 # §8.17: a refused heartbeat is lost - resend once without the optional fields, but KEEP LastRun (1.2.25: it
                 # carries a release's ring 0 proof, RING0-PROOF-1). The first attempt and the resend are logged apart.
+                # 1.2.38 HEARTBEAT-RESEND-KEEP-JOBS: Jobs and Alerts are kept too (the KPI gate judges from Jobs); a 4xx whose
+                # answer names fields drops only those, the line says which and why.
                 $rs = Get-SitHeartbeatResend -Heartbeat $hb -Code $code -Body $script:uplinkBody -Hour $hour
                 Write-SitLog "uplink: $($rs.Line)" WARN
                 $hb = $rs.Heartbeat

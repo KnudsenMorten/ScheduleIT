@@ -126,6 +126,17 @@ elseif ($adminGroup) { & $probe }
 function Invoke-Batches([string]$Text) { foreach ($b in ($Text -split '(?m)^\s*GO\s*$')) { if ($b.Trim()) { Invoke-SitSql -NonQuery -Query $b -Auth $auth | Out-Null } } }
 Invoke-Batches (Get-Content (Join-Path $PSScriptRoot 'sql\001-schema.sql') -Raw)
 Write-SitLog 'schema applied (001)' OK
+# SQL-STATS (framework §12.27 point 1; SQL-STATS-1238, lane l38e): a page read never waits on a statistics rebuild -
+# AUTO_UPDATE_STATISTICS_ASYNC ON, set here by the admin on every install and redeploy (an ALTER DATABASE: never in
+# 001-schema.sql, which the updater applies without a database-level right), outside any transaction, and read back.
+# A deploy NEVER stops for it (1.2.38 release review, as SI does): a lock not given in 10 s, any error or a read-back that is
+# not ON is ONE WARN line and the deploy goes on - the next update / installer run tries again (a page may then wait on a
+# statistics rebuild, never a wrong answer).
+$sa = $null; $saErr = ''
+try { $sa = @(Invoke-SitSql -Auth $auth -Retries 1 -Query (Get-SitStatsAsyncStatement))[0] } catch { $saErr = "$($_.Exception.Message)" }
+if ($saErr) { Write-SitLog "AUTO_UPDATE_STATISTICS_ASYNC could not be set now ($saErr) - the deploy goes on; the next update / installer run tries again (framework SQL-STATS)" WARN }
+elseif ("$($sa.statsAsync)" -ne '1') { Write-SitLog 'AUTO_UPDATE_STATISTICS_ASYNC did not read back ON - the deploy goes on; the next update / installer run tries again (framework SQL-STATS)' WARN }
+else { Write-SitLog 'AUTO_UPDATE_STATISTICS_ASYNC ON (read back)' OK }
 if (-not $SkipAccess) {
     # role -> grants: ONE source, deploy/sql/grants.json (also applied by the updater on every release through the
     # signed sit.usp_ApplyGrant). Identities from sit-identity-rights.json.

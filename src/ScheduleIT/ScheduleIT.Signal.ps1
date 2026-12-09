@@ -15,10 +15,14 @@
 #     cycle with the Update block (releases/update-state.json, checked by the watcher against the signed release).
 
 function Get-SitUpdateSignal {
-    # the raised signal, or $null when nothing is asked. Never logs the key.
+    # the raised signal, or $null when nothing is asked. Never logs the key. UPDATE-RETRY-AFTER-1: a 503 / 429 is waited
+    # through (Invoke-SitInvardiaCall); when it stays busy - or Invardia said busy earlier in this run - $null, said as
+    # 'waiting' (the check ends: the pull after it is not asked either)
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Key, [string]$BaseUrl = 'https://invardia.com')
-    $r = Invoke-WebRequest -Method Get -Uri "$BaseUrl/api/updates/scheduleit/signal" -Headers @{ 'X-Invardia-Install-Key' = $Key } -SkipHttpErrorCheck -TimeoutSec 30
+    $ia = Invoke-SitInvardiaCall -What 'the update signal' -Call { Invoke-WebRequest -Method Get -Uri "$BaseUrl/api/updates/scheduleit/signal" -Headers @{ 'X-Invardia-Install-Key' = $Key } -SkipHttpErrorCheck -TimeoutSec 30 }
+    if ($ia.Busy) { Write-SitLog "update signal: waiting - $($ia.Why)" WARN; return $null }
+    $r = $ia.Response
     $code = [int]$r.StatusCode
     $text = if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }
     if ($code -ne 200) { throw "signal HTTP $code $($text.Substring(0, [math]::Min(200, $text.Length)))" }
@@ -51,6 +55,22 @@ function Get-SitSignedInstalled {
     } catch { '' }
 }
 
+function New-SitForceStoppedRun {
+    <# Pure (UPLINK-CAUSES-1238 / framework UPDATE-NOW point 7). The run record of a run the FORCED update stopped: the run
+       row as read (still Running - its container was stopped, so its runner wrote no end), now Stopped with StopKind
+       force-update, its end and duration, and a message naming the version and who ordered it. The uplink sends it as
+       Outcome warning, ErrorClass force-cancelled and a Reports item sit-run-0009 / force-cancelled (Get-SitRunCodeClass);
+       the heartbeat's LastRun step says cancelled with the same code. $null for a row that is not Running any more (it
+       ended by itself - its own record stands). #>
+    param([Parameter(Mandatory)]$Run, [Parameter(Mandatory)][string]$Version, [string]$By = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    if ("$($Run.Status)" -ne 'Running') { return $null }
+    $e = @{}; foreach ($p in $Run.PSObject.Properties) { if ($p.Name -notin 'Timestamp', 'odata.etag') { $e[$p.Name] = $p.Value } }
+    $e.Status = 'Stopped'; $e.StopKind = 'force-update'; $e.ExitCode = 4; $e.CurrentTask = ''; $e.EndUtc = $NowUtc; $e.HeartbeatUtc = $NowUtc
+    if ($Run.PSObject.Properties['StartUtc'] -and $Run.StartUtc) { $e.DurationSec = [int][math]::Max(0, ($NowUtc - (ConvertTo-SitUtc $Run.StartUtc)).TotalSeconds) }
+    $e.Message = "stopped by the forced update to $Version$(if ($By) { " (ordered by $By)" })"
+    $e
+}
+
 function Invoke-SitForcedUpdate {
     # ONE attempt of a forced update; returns the state it wrote to releases/update-state.json
     [CmdletBinding()]
@@ -66,6 +86,7 @@ function Invoke-SitForcedUpdate {
     $kp = @{}; if ($Keys) { $kp.Keys = $Keys }
     Write-SitLog "FORCED update to $want (by $($Signal.by), $($Signal.raisedAt); attempt $Attempt of $MaxAttempts): $reason" WARN
     if ($Attempt -eq 1) { & $Audit 'release.force.start' "to $want by $($Signal.by): $reason" @{ Target = "release|$want"; Actor = "$($Signal.by)"; Reason = $reason; After = @{ version = $want; raisedAt = "$($Signal.raisedAt)" } } }
+    $stoppedJobs = [System.Collections.Generic.HashSet[string]]::new()   # the jobs whose execution THIS update stopped
     $stopCloud = {
         param($runs)
         foreach ($cj in @($runs | ForEach-Object JobId | Select-Object -Unique)) {
@@ -76,8 +97,23 @@ function Invoke-SitForcedUpdate {
             try {
                 foreach ($e in @((Invoke-SitRest -Uri "$arm$jp/executions?api-version=2024-03-01" -Auth $Auth).value | Where-Object { $_.properties.status -eq 'Running' })) {
                     Invoke-SitRest -Method POST -Uri "$arm$jp/executions/$($e.name)/stop?api-version=2024-03-01" -Auth $Auth -Body @{} | Out-Null   # a JSON body (ACA-STUCK-RUN-1)
+                    [void]$stoppedJobs.Add("$cj")
                 }
             } catch { Write-SitLog "forced update: stopping $($job.containerJob) failed: $($_.Exception.Message)" WARN }
+        }
+    }
+    # UPDATE-NOW point 7 (UPLINK-CAUSES-1238): a run whose execution this update stopped and that no longer runs is closed
+    # as Stopped / StopKind force-update (New-SitForceStoppedRun) - read fresh first, so a run that ended by itself keeps its
+    # own record; the uplink then sends it as a warning with the class force-cancelled, never a failure
+    $closeStopped = {
+        param($before, $stillLive)
+        $liveKeys = @($stillLive | ForEach-Object { "$($_.PartitionKey)|$($_.RowKey)" })
+        foreach ($r in @($before | Where-Object { "$($_.JobId)" -in $stoppedJobs -and "$($_.PartitionKey)|$($_.RowKey)" -notin $liveKeys })) {
+            try {
+                $now = @(Get-SitTableEntity -Account $Account -Table runs -Filter "PartitionKey eq '$("$($r.PartitionKey)".Replace("'", "''"))' and RowKey eq '$("$($r.RowKey)".Replace("'", "''"))'" -Auth $Auth)[0]
+                $e = if ($now) { New-SitForceStoppedRun -Run $now -Version $want -By "$($Signal.by)" }
+                if ($e) { Set-SitTableEntity -Account $Account -Table runs -Entity $e -Auth $Auth; Write-SitLog "forced update: run $($r.RowKey) of $($r.JobId) recorded as stopped by the forced update (force-cancelled)" WARN }
+            } catch { Write-SitLog "forced update: the run record $($r.RowKey) of $($r.JobId) could not be closed: $($_.Exception.Message)" WARN }
         }
     }
     $waitClear = {
@@ -87,9 +123,11 @@ function Invoke-SitForcedUpdate {
     }
     $live = @(Get-SitLiveRuns -Account $Account -JobList $JobList -Auth $Auth)
     if ($live) {
+        $firstLive = $live
         Write-SitLog "forced update: stopping $($live.Count) running cloud run(s): $(@($live | ForEach-Object JobId) -join ', ')" WARN
         & $stopCloud $live; $live = @(& $waitClear)
         if ($live) { Write-SitLog "forced update: still running - stopping the execution again: $(@($live | ForEach-Object JobId) -join ', ')" WARN; & $stopCloud $live; $live = @(& $waitClear) }
+        & $closeStopped $firstLive $live
     }
     $res = [ordered]@{ id = "$($Signal.raisedAt)|$want"; forced = $true; forceReason = $reason; signalVersion = $want; by = "$($Signal.by)"; raisedAt = "$($Signal.raisedAt)"
         attempt = $Attempt; final = $true; atUtc = [datetime]::UtcNow.ToString('o') }
@@ -102,7 +140,11 @@ function Invoke-SitForcedUpdate {
         $out = try { Invoke-SitProPull -Account $Account -VaultName $VaultName -Ring $Ring -Auth $Auth -Audit $Audit -BaseUrl $BaseUrl @kp } catch { "failed: $($_.Exception.Message)" }
         $now = Get-SitSignedInstalled -Account $Account -Auth $Auth @kp
         if ($now -match '^\d+(\.\d+){2,3}$' -and $want -match '^\d+(\.\d+){2,3}$' -and [version]$now -ge [version]$want) { $res.lastResult = 'updated'; $res.reason = "$now installed ($out)" }
-        else { $res.lastResult = 'not updated'; $res.reason = "the install runs $(if ($now) { $now } else { 'no signed release' }), the signal names $want ($out)" }
+        else {
+            $res.lastResult = 'not updated'; $res.reason = "the install runs $(if ($now) { $now } else { 'no signed release' }), the signal names $want ($out)"
+            # UPDATE-RETRY-AFTER-1: Invardia was busy (503 / 429) - not a final 'not updated': tried again next run while forced
+            if ("$out" -eq 'waiting') { $res.reason += ' - Invardia was busy (503 / 429)'; $res.final = $Attempt -ge $MaxAttempts; if ($res.final) { $res.reason += " after $Attempt attempts" } }
+        }
     }
     $res.installed = Get-SitSignedInstalled -Account $Account -Auth $Auth @kp
     Set-SitBlob -Account $Account -Container releases -Name 'update-state.json' -Content ($res | ConvertTo-Json -Compress) -Auth $Auth | Out-Null

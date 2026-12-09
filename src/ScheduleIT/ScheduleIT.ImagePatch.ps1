@@ -67,11 +67,29 @@ function ConvertFrom-SitPruneTag {
         elseif ($p -eq 'pending') { $o.pending = $true }
         elseif ($p -match '^d=([01])$') { $o.done = $Matches[1] -eq '1' }
         elseif ($p -match '^x=(\d+)$') { $o.deleted = [int]$Matches[1] }
-        elseif ($p -match '^(sit-[a-z0-9-]+)=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)(!?)$') {
-            $o.repos += [ordered]@{ repo = $Matches[1]; before = [int]$Matches[2]; kept = [int]$Matches[3]; children = [int]$Matches[4]; deleted = [int]$Matches[5]; left = [int]$Matches[6]; failed = $Matches[7] -eq '!' }
+        # lane l38d (IMAGE-PRUNE amended 2026-12-08 point 4): '/<unlocked>/<failedCount>' after <left> when one is not 0
+        elseif ($p -match '^(sit-[a-z0-9-]+)=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)(?:/(\d+)/(\d+))?(!?)$') {
+            $o.repos += [ordered]@{ repo = $Matches[1]; before = [int]$Matches[2]; kept = [int]$Matches[3]; children = [int]$Matches[4]; deleted = [int]$Matches[5]; left = [int]$Matches[6]; failed = $Matches[9] -eq '!'
+                unlocked = $(if ($Matches[7]) { [int]$Matches[7] } else { 0 }); failedCount = $(if ($Matches[8]) { [int]$Matches[8] } else { 0 }) }
         }
     }
     $o
+}
+function ConvertTo-SitImagePruneKey {
+    <# Pure (lane l38d). The update report's imagePrune totals in the framework's shape (IMAGE-PRUNE point 5, decided
+       2026-12-08 / 2026-11-12): { done, deleted, perRepo: { <repo>: { before, kept, children, deleted, left, unlocked, failed } } }
+       - unlocked / failed are the amended rule's per-repository counts (2026-12-08 point 4; failed = the failedCount).
+       NOT SENT YET: the framework says a product sends the key only after Invardia says it is live in the wire contract
+       (docs/REQUIREMENTS.md "imagePrune on the heartbeat"). -Report: ConvertFrom-SitPruneTag's object; $null = $null. #>
+    param($Report)
+    if ($null -eq $Report) { return $null }
+    $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $per = [ordered]@{}
+    foreach ($r in @(& $get $Report 'repos' | Where-Object { $_ })) {
+        $per["$(& $get $r 'repo')"] = [ordered]@{ before = [int](& $get $r 'before'); kept = [int](& $get $r 'kept'); children = [int](& $get $r 'children')
+            deleted = [int](& $get $r 'deleted'); left = [int](& $get $r 'left'); unlocked = [int](& $get $r 'unlocked'); failed = [int](& $get $r 'failedCount') }
+    }
+    [ordered]@{ done = [bool](& $get $Report 'done'); deleted = [int](& $get $Report 'deleted'); perRepo = $per }
 }
 function New-SitPatchWakeMessage {
     <# The wake for caj-sit-imagepatch (pure): base64 JSON { kind: 'image-patch-release', manifestB64, signature, keyId,

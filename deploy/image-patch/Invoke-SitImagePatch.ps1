@@ -402,29 +402,48 @@ function Get-SitPrunePlan {
     $childD = @($child | ForEach-Object { "$($_.digest)" })
     $del = @($all | Where-Object { "$($_.digest)" -notin $keptD -and "$($_.digest)" -notin $childD } | ForEach-Object { "$($_.digest)" })
     $missing = @($KeepTags | Where-Object { $t = $_; -not @($all | Where-Object { "$t" -in @($_.tags) }).Count })
+    # IMAGE-PRUNE amended 2026-12-08 points 3 + 4 (lane l38d): what the purge really deletes (Purgeable: every tagged delete,
+    # and the untagged ones only where no kept image has children / referrers - else --untagged is not run there) and which
+    # of those are LOCKED (Get-AcrManifestList's 'locked': the manifest or one of its tags) - unlocked, then deleted
+    $isTagged = { param($m) [bool]@(@($m.tags) | Where-Object { $_ }).Count }
+    $purge = @($all | Where-Object { "$($_.digest)" -in $del -and ((& $isTagged $_) -or -not $child.Count) } | ForEach-Object { "$($_.digest)" })
+    $lockedDel = @($all | Where-Object { "$($_.digest)" -in $purge -and [bool]$(if ($_ -is [System.Collections.IDictionary]) { $_['locked'] } elseif ($_.PSObject.Properties['locked']) { $_.locked }) } | ForEach-Object { "$($_.digest)" })
     [pscustomobject]@{ Repo = $Repo; Before = $all.Count; Kept = $kept.Count; Children = $child.Count; Delete = $del; KeptDigests = @($keptD + $childD)
         DeleteTags = @($all | Where-Object { "$($_.digest)" -in $del } | ForEach-Object { @($_.tags) } | Where-Object { $_ } | Sort-Object -Unique)
+        Purgeable = $purge; LockedDelete = $lockedDel
         Missing = $missing
         Line = "$Repo`: $($all.Count) images, $($kept.Count) kept$(if ($child.Count) { " (+ $($child.Count) child / referrer manifest(s) of a kept image)" }), $($del.Count) to delete" }
 }
 function Get-SitPruneAfter {
     # the read-back of one repository after the deletes (pure): -> deleted / left + the line said at once, WARNING when a kept
-    # image is missing (point 5)
+    # image is missing (point 5). IMAGE-PRUNE amended 2026-12-08 points 3 + 4 (lane l38d): Unlocked = the plan's LOCKED
+    # deletes that are gone (unlocked, then deleted); FailedCount = what the purge should have deleted that is still there
+    # (a locked one included) + a kept image missing; the counts at the end of the line (Format-SitPruneCounts)
     param([Parameter(Mandatory)]$Plan, [AllowEmptyCollection()][object[]]$After = @(), [string]$Failed = '')
     $left = @($After | Where-Object { $_ -and "$($_.digest)" })
     $leftD = @($left | ForEach-Object { "$($_.digest)" })
     $gone = @($Plan.KeptDigests | Where-Object { $_ -notin $leftD })
     $deleted = [math]::Max(0, $Plan.Before - $left.Count)
-    [pscustomobject]@{ Repo = $Plan.Repo; Deleted = $deleted; Left = $left.Count; LostKept = $gone
-        Line = "$($Plan.Repo): $deleted deleted, $($left.Count) left$(if ($Failed) { " - FAILED: $Failed" })$(if ($gone) { " - WARNING: $($gone.Count) kept image(s) missing in the read-back ($($gone -join ', '))" })" }
+    $pg = { param($n) if ($Plan.PSObject.Properties[$n]) { @($Plan.$n | Where-Object { $_ }) } else { @() } }
+    $stillThere = @(& $pg 'Purgeable' | Where-Object { $_ -in $leftD })
+    $lockedLeft = @(& $pg 'LockedDelete' | Where-Object { $_ -in $leftD })
+    $unlocked = @(& $pg 'LockedDelete' | Where-Object { $_ -notin $leftD }).Count
+    $failedN = $stillThere.Count + @($gone).Count
+    [pscustomobject]@{ Repo = $Plan.Repo; Deleted = $deleted; Left = $left.Count; LostKept = $gone; Unlocked = $unlocked; FailedCount = $failedN
+        Line = "$($Plan.Repo): $deleted deleted, $($left.Count) left$(if ($Failed) { " - FAILED: $Failed" })$(if ($gone) { " - WARNING: $($gone.Count) kept image(s) missing in the read-back ($($gone -join ', '))" })$(if ($lockedLeft) { " - locked, still there: $($lockedLeft -join ', ')" }); $(Format-SitPruneCounts -Deleted $deleted -Kept $Plan.Kept -Unlocked $unlocked -Failed $failedN)" }
 }
 function New-SitImagePruneReport {
     <# the imagePrune key of the update report (IMAGE-PRUNE point 5; the wire shape Invardia reads from PIM and SI:
-       { done, deleted, atUtc, version, repos: [ { repo, before, kept, children, deleted, left, failed } ] }) (pure) #>
+       { done, deleted, atUtc, version, repos: [ { repo, before, kept, children, deleted, left, failed, unlocked, failedCount } ] })
+       (pure). failed = a kept image missing (the '!' of the tag); unlocked / failedCount = IMAGE-PRUNE amended 2026-12-08
+       point 4 (lane l38d): the locked items unlocked then deleted, and what should have gone but is still there + a kept
+       image missing. #>
     param([bool]$Done, [AllowEmptyCollection()][object[]]$Plans = @(), [AllowEmptyCollection()][object[]]$Afters = @(), [string]$Version = '', [datetime]$AtUtc = [datetime]::UtcNow, [string]$Why = '')
     $repos = @(foreach ($p in $Plans) {
         $a = @($Afters | Where-Object { $_.Repo -eq $p.Repo })[0]
-        [ordered]@{ repo = $p.Repo; before = $p.Before; kept = $p.Kept; children = $p.Children; deleted = $(if ($a) { $a.Deleted } else { 0 }); left = $(if ($a) { $a.Left } else { $p.Before }); failed = [bool]($a -and $a.LostKept.Count) }
+        $av = { param($n) if ($a -and $a.PSObject.Properties[$n]) { [int]$a.$n } else { 0 } }
+        [ordered]@{ repo = $p.Repo; before = $p.Before; kept = $p.Kept; children = $p.Children; deleted = $(if ($a) { $a.Deleted } else { 0 }); left = $(if ($a) { $a.Left } else { $p.Before }); failed = [bool]($a -and $a.LostKept.Count)
+            unlocked = (& $av 'Unlocked'); failedCount = (& $av 'FailedCount') }
     })
     $r = [ordered]@{ done = $Done; deleted = [int](@($repos | ForEach-Object { $_.deleted }) | Measure-Object -Sum).Sum; atUtc = $AtUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); version = $Version; repos = $repos }
     if ($Why) { $r.why = $Why }
@@ -432,9 +451,14 @@ function New-SitImagePruneReport {
 }
 function ConvertTo-SitPruneTag($Report) {
     # the report on ONE resource tag (<= 256 characters), read by the updater (ScheduleIT.ImagePatch.ps1 ConvertFrom-SitPruneTag):
-    # d=<done 1|0>;x=<deleted>;<repo>=<before>/<kept>/<children>/<deleted>/<left>[!];...  ('!' = a kept image missing)
+    # d=<done 1|0>;x=<deleted>;<repo>=<before>/<kept>/<children>/<deleted>/<left>[/<unlocked>/<failedCount>][!];...
+    # ('!' = a kept image missing). The two counts of IMAGE-PRUNE amended 2026-12-08 (lane l38d) only when one is not 0, so a
+    # clean prune's tag is the same text an older updater reads.
     $s = "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted)"
-    foreach ($r in @($Report.repos)) { $s += ";$($r.repo)=$($r.before)/$($r.kept)/$($r.children)/$($r.deleted)/$($r.left)$(if ($r.failed) { '!' })" }
+    foreach ($r in @($Report.repos)) {
+        $u = if ($r.Contains('unlocked')) { [int]$r.unlocked } else { 0 }; $fc = if ($r.Contains('failedCount')) { [int]$r.failedCount } else { 0 }
+        $s += ";$($r.repo)=$($r.before)/$($r.kept)/$($r.children)/$($r.deleted)/$($r.left)$(if ($u -or $fc) { "/$u/$fc" })$(if ($r.failed) { '!' })"
+    }
     if ($s.Length -gt 256) { $s = "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted);more" }
     $s
 }
@@ -455,7 +479,13 @@ function Get-SitPurgeRuns {
        keep set. -> @{ Commands; KeptUntagged (repo -> count) } #>
     param([object[]]$Plans = @(), [Parameter(Mandatory)][scriptblock]$Manifests, [System.Collections.IDictionary]$KeepTags = @{})
     $plain = [System.Collections.Generic.List[string]]::new(); $tagsOnly = [System.Collections.Generic.List[string]]::new(); $kept = [ordered]@{}
+    # IMAGE-PRUNE amended 2026-12-08 point 3 (lane l38d): a command whose repositories hold a LOCKED item the rule may delete
+    # (the plan's LockedDelete) runs with --include-locked - unlocked, then deleted; every filter still names only what the rule
+    # deletes, so a kept item is never unlocked. Without one the command is exactly as before.
+    $lockPlain = $false; $lockTags = $false
     foreach ($p in @($Plans | Where-Object { $_ -and @($_.Delete).Count })) {
+        $hasLock = [bool]($p.PSObject.Properties['LockedDelete'] -and @($p.LockedDelete | Where-Object { $_ }).Count)
+        if ([int]$p.Children -gt 0) { $lockTags = $lockTags -or $hasLock } else { $lockPlain = $lockPlain -or $hasLock }
         $ms = @(& $Manifests $p.Repo)
         $kt = @($KeepTags[$p.Repo] | Where-Object { $_ })
         $kAll = @(@($kt) + @($ms | Where-Object { "$($_.digest)" -in $p.KeptDigests } | ForEach-Object { @($_.tags) }) | Where-Object { $_ } | Sort-Object -Unique)
@@ -470,8 +500,8 @@ function Get-SitPurgeRuns {
         }
     }
     $cmds = @()
-    if ($plain.Count) { $cmds += "acr purge $($plain -join ' ') --ago 1d --untagged" }   # --ago 1d: never a tag / manifest changed in the last 24 h (1.2.33 review round 1)
-    if ($tagsOnly.Count) { $cmds += "acr purge $($tagsOnly -join ' ') --ago 1d" }
+    if ($plain.Count) { $cmds += "acr purge $($plain -join ' ') --ago 1d --untagged$(if ($lockPlain) { ' --include-locked' })" }   # --ago 1d: never a tag / manifest changed in the last 24 h (1.2.33 review round 1)
+    if ($tagsOnly.Count) { $cmds += "acr purge $($tagsOnly -join ' ') --ago 1d$(if ($lockTags) { ' --include-locked' })" }
     @{ Commands = $cmds; KeptUntagged = $kept }
 }
 function Step-SitPruneBeat {
@@ -1047,8 +1077,25 @@ function Get-AcrManifestList([string]$Repo, [hashtable]$Beat) {
         $r = Invoke-WebRequest -Uri $u -Headers $h -TimeoutSec 30 -SkipHttpErrorCheck
         if ([int]$r.StatusCode -eq 404) { return @() }
         if ([int]$r.StatusCode -ne 200) { throw "$Repo manifests -> HTTP $([int]$r.StatusCode)" }
-        $all += @((ConvertFrom-SitContent $r.Content | ConvertFrom-Json).manifests | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ digest = "$($_.digest)"; tags = @($_.tags | Where-Object { $_ }); mediaType = "$($_.mediaType)"; createdTime = "$($_.createdTime)" } })
+        # locked (IMAGE-PRUNE amended 2026-12-08 point 3, lane l38d): the manifest's own changeableAttributes say
+        # writeEnabled / deleteEnabled = false; a locked TAG is added below
+        $all += @((ConvertFrom-SitContent $r.Content | ConvertFrom-Json).manifests | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ digest = "$($_.digest)"; tags = @($_.tags | Where-Object { $_ }); mediaType = "$($_.mediaType)"; createdTime = "$($_.createdTime)"; locked = (Test-SitAcrLocked $(if ($_.PSObject.Properties['changeableAttributes']) { $_.changeableAttributes })) } })
         $u = if ("$($r.Headers['Link'])" -match '<([^>]+)>') { "https://$acrHost$($Matches[1])" } else { $null }
+    }
+    # a manifest one of whose TAGS is locked is locked too (acr purge skips that tag without --include-locked); the tag list
+    # is read with the same pull + metadata_read token - no new right. Not readable = said; no tag lock is known then
+    if (@($all | Where-Object { @($_.tags).Count }).Count) {
+        try {
+            $lt = [System.Collections.Generic.HashSet[string]]::new(); $u = "https://$acrHost/acr/v1/$Repo/_tags?n=1000"
+            while ($u) {
+                $null = Step-SitPruneBeat $Beat "reading $Repo tag locks"
+                $r = Invoke-WebRequest -Uri $u -Headers $h -TimeoutSec 30 -SkipHttpErrorCheck
+                if ([int]$r.StatusCode -ne 200) { throw "$Repo tags -> HTTP $([int]$r.StatusCode)" }
+                foreach ($t in @((ConvertFrom-SitContent $r.Content | ConvertFrom-Json).tags | Where-Object { $_ })) { if (Test-SitAcrLocked $(if ($t.PSObject.Properties['changeableAttributes']) { $t.changeableAttributes })) { $null = $lt.Add("$($t.name)") } }
+                $u = if ("$($r.Headers['Link'])" -match '<([^>]+)>') { "https://$acrHost$($Matches[1])" } else { $null }
+            }
+            foreach ($m in $all) { if (@($m.tags | Where-Object { $lt.Contains("$_") }).Count) { $m.locked = $true } }
+        } catch { Say "image prune: $Repo tag locks could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - a locked tag stays this time (acr purge skips it)" }
     }
     $all
 }
@@ -1117,11 +1164,12 @@ function Invoke-SitRegistryClean {
             $kt = @($keep[$repo] | Where-Object { $_ })
             $keptD = @($ms | Where-Object { @(@($_.tags) | Where-Object { "$_" -in $kt }).Count } | ForEach-Object digest)
             $closure = Get-AcrKeptClosure $repo $keptD $beat
-            if ($null -eq $closure) { $plans += [pscustomobject]@{ Repo = $repo; Before = $ms.Count; Kept = $ms.Count; Children = 0; Delete = @(); KeptDigests = @($ms.digest); DeleteTags = @(); Missing = @(); Line = "$repo`: $($ms.Count) images, all kept (a kept image could not be read), 0 to delete" }; Say $plans[-1].Line; continue }
+            if ($null -eq $closure) { $plans += [pscustomobject]@{ Repo = $repo; Before = $ms.Count; Kept = $ms.Count; Children = 0; Delete = @(); KeptDigests = @($ms.digest); DeleteTags = @(); Purgeable = @(); LockedDelete = @(); Missing = @(); Line = "$repo`: $($ms.Count) images, all kept (a kept image could not be read), 0 to delete" }; Say $plans[-1].Line; continue }
             $p = Get-SitPrunePlan -Repo $repo -Manifests $ms -KeepTags $kt -Children $closure
-            if ($p.Missing.Count) { $p.Delete = @(); $p.DeleteTags = @(); $p.Line = "$repo`: $($ms.Count) images, a running tag is missing ($($p.Missing -join ', ')) - nothing deleted there" }
+            if ($p.Missing.Count) { $p.Delete = @(); $p.DeleteTags = @(); $p.Purgeable = @(); $p.LockedDelete = @(); $p.Line = "$repo`: $($ms.Count) images, a running tag is missing ($($p.Missing -join ', ')) - nothing deleted there" }
             $plans += $p
             Say $p.Line   # said BEFORE any delete, at once
+            if (@($p.LockedDelete).Count) { Say "image prune ($When): $repo`: $(@($p.LockedDelete).Count) locked image(s) the rule may delete - unlocked, then deleted (acr purge --include-locked): $(@($p.LockedDelete) -join ', ')" }
         }
         $runs = Get-SitPurgeRuns -Plans $plans -Manifests { param($r) @(Get-AcrManifestList $r $beat) } -KeepTags $keep
         $st = 'nothing to delete'

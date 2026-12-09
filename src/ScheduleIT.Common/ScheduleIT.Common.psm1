@@ -585,7 +585,36 @@ function Invoke-SitStorage {
     }
 }
 
-function ConvertTo-SitODataKey([string]$Value) { $Value.Replace("'", "''") }
+function Test-SitPlatform5xx {
+    <# Pure (UPLINK-CAUSES-1238, lane l38f; framework §8.16 CauseClass platform-5xx). Did the PLATFORM answer 5xx? Decided
+       from the error text ScheduleIT's own REST helpers throw once their retries are spent - never guessed:
+       'Invoke-SitRest <METHOD> https://<host>/... -> HTTP 5nn' (Invoke-SitRest, Invoke-SitGraph) or
+       'Storage <METHOD> https://<host>/... -> HTTP 5nn' (Invoke-SitStorage), where <host> is Azure's own:
+       management.azure.com (ARM, a job execution Azure refused to start included), graph.microsoft.com, <vault>.vault.azure.net,
+       <account>.(blob|queue|table|file).core.windows.net. -> the HTTP status (500-599), or $null for anything else (a 4xx,
+       a network error without an answer, ScheduleIT's own exception, another host). #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if (-not $Text) { return $null }
+    if ($Text.Length -gt 4096) { $Text = $Text.Substring(0, 4096) }
+    $m = [regex]::Match($Text, '(?:Invoke-SitRest|Storage) (?:GET|HEAD|POST|PUT|PATCH|MERGE|DELETE) https://(?<h>[A-Za-z0-9.-]{1,253})(?:[/?:#]\S*)? -> HTTP (?<c>5[0-9]{2})\b')
+    if (-not $m.Success) { return $null }
+    $h = $m.Groups['h'].Value.ToLowerInvariant()
+    if ($h -notin 'management.azure.com', 'graph.microsoft.com' -and $h -notmatch '^[a-z0-9-]{1,63}\.(vault\.azure\.net|(blob|queue|table|file)\.core\.windows\.net)$') { return $null }
+    [int]$m.Groups['c'].Value
+}
+function Select-SitRunErrorLine {
+    <# Pure (UPLINK-CAUSES-1238). Is this output line of a run an ERROR line the run record keeps as its deciding error
+       (ErrorDetail: the last one wins)? A line on the error stream ([stderr]) or a log line at level ERROR. -> the line
+       (trimmed, at most 1000 characters - the uplink cuts it to 500 after the redaction) or $null. #>
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    if (-not "$Line".Trim()) { return $null }
+    if ($Line -notmatch '^\[stderr\]|\[ERROR\]') { return $null }
+    $t = ($Line -replace '^\[stderr\]\s*', '').Trim()
+    if (-not $t) { return $null }
+    $t.Substring(0, [math]::Min(1000, $t.Length))
+}
+
+function ConvertTo-SitODataKey([string]$Value){ $Value.Replace("'", "''") }
 
 # ---- Azure SQL store (owner 2026-11-19: "should we not consider a db to make it more secure and reliable" / "sql now") --
 # ONE switch: $env:SIT_SQL = '<server>.database.windows.net/<database>' (Entra-only, the caller's managed identity) moves
@@ -1452,6 +1481,18 @@ function Get-SitDatabaseStatsDefinition {
     $text = $m.Groups[1].Value.Replace("''", "'")
     [pscustomobject]@{ Text = $text; Sha256 = (Get-SitSqlModuleHash $text) }
 }
+function Get-SitStatsAsyncStatement {
+    <# Pure. The admin's statement (deploy/Deploy-SitSql.ps1; SQL-STATS-1238, lane l38e, ScheduleIT.SqlStatsRefresh.ps1): AUTO_UPDATE_STATISTICS_ASYNC ON when it is off, then its
+       read back (one row: statsAsync 1/0). Never inside a transaction; a lock not given in 10 s fails the statement - the
+       deploy says so as a WARN and goes on, the next update / installer run tries again (as SI does; never a stopped deploy). #>
+    @'
+SET LOCK_TIMEOUT 10000;
+IF (SELECT is_auto_update_stats_async_on FROM sys.databases WHERE database_id = DB_ID()) = 0
+    ALTER DATABASE CURRENT SET AUTO_UPDATE_STATISTICS_ASYNC ON;
+SET LOCK_TIMEOUT -1;
+SELECT CAST(is_auto_update_stats_async_on AS int) AS statsAsync FROM sys.databases WHERE database_id = DB_ID();
+'@
+}
 function Test-SitReleasePointer {
     <#
     .SYNOPSIS
@@ -1498,3 +1539,10 @@ Export-ModuleMember -Function Test-SitLayerPrefix, Select-SitPlatformManifest, R
     Test-SitOwnRegistry, Split-SitImageRef, Invoke-SitLayerProof, Invoke-SitAcrRead
 # 1.2.37 (SEC-LANGUAGE-1 part 1): an image update as a person reads it (ScheduleIT.BaseImages.ps1)
 Export-ModuleMember -Function Find-SitFourPartNumber, Get-SitImageDiffDigests, Get-SitImageUpdateName, Get-SitImageUpdateLabel
+# lane l38d (IMAGE-PRUNE amended 2026-12-08): unlock-then-delete of a locked item the rule may delete, the per-repository counts
+# (ScheduleIT.ImageBuild.ps1)
+Export-ModuleMember -Function Test-SitAcrLocked, Get-SitLockedDeletes, Format-SitPruneCounts
+# lane l38f (UPLINK-CAUSES-1238): a platform 5xx, decided from the REST helpers' own error text (the runners use it)
+Export-ModuleMember -Function Test-SitPlatform5xx, Select-SitRunErrorLine
+# lane l38e (SQL-STATS-1238): the admin's AUTO_UPDATE_STATISTICS_ASYNC statement (deploy/Deploy-SitSql.ps1)
+Export-ModuleMember -Function Get-SitStatsAsyncStatement

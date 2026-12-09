@@ -833,6 +833,19 @@ function Get-SitRunningJobs {
 # A command only NAMES a cloud job in the job list; the job's own container is started unchanged with only the trigger
 # variables set - never a command, image or identity override. Each command is CLAIMED first, so two workers can never
 # act on the same command twice.
+function New-SitStartRefusedRun {
+    <# Pure (UPLINK-CAUSES-1238, lane l38f). The run record of a cloud run-now / rerun / chain whose execution Azure refused
+       to start (ARM answered 5xx after the retries): Failed at once, FailKind platform-5xx, the answer as ErrorDetail - the
+       same keys as the cloud runner's record (day partition = the Copenhagen date, run id <yyyyMMdd-HHmmss>-<job>-<4 hex>). #>
+    param([Parameter(Mandatory)]$Job, [Parameter(Mandatory)]$Command, [Parameter(Mandatory)][string]$ErrorText, [datetime]$NowUtc = [datetime]::UtcNow)
+    $local = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId($NowUtc, 'Europe/Copenhagen')
+    $trig = if ("$($Command.Action)" -eq 'run') { 'manual' } else { "$($Command.Action)" }
+    $why = $ErrorText.Substring(0, [math]::Min(1000, $ErrorText.Length))
+    @{ PartitionKey = $local.ToString('yyyyMMdd'); RowKey = '{0}-{1}-{2}' -f $local.ToString('yyyyMMdd-HHmmss'), "$($Job.id)", ([guid]::NewGuid().ToString('N').Substring(0, 4))
+        JobId = "$($Job.id)"; JobName = "$($Job.name)"; Group = "$($Job.group)"; Host = ''; Runner = 'cloud'; Trigger = $trig; TriggeredBy = "$($Command.RequestedBy)"
+        Status = 'Failed'; ExitCode = 1; StartUtc = $NowUtc; EndUtc = $NowUtc; HeartbeatUtc = $NowUtc; DurationSec = 0; CurrentTask = ''; LogLines = 0
+        FailKind = 'platform-5xx'; Message = "Azure did not start the execution: $why"; ErrorDetail = $why }
+}
 function Invoke-SitCloudCommand {
     param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$ResourceGroupId, [Parameter(Mandatory)][hashtable]$JobList,
           [Parameter(Mandatory)][string]$Worker, [hashtable]$Auth = @{ Kind = 'Auto' },
@@ -886,7 +899,19 @@ function Invoke-SitCloudCommand {
                 foreach ($e in $ex) { Invoke-SitRest -Method POST -Uri "$arm$jobPath/executions/$($e.name)/stop?api-version=2024-03-01" -Auth $Auth -Body @{} | Out-Null }
                 $result = "stop requested ($($ex.Count) execution(s))"
             } else { throw "unknown action '$($c.Action)'" }
-        } catch { $status = 'Rejected'; $result = $_.Exception.Message }
+        } catch {
+            $status = 'Rejected'; $result = $_.Exception.Message
+            # UPLINK-CAUSES-1238: Azure itself REFUSED to start the execution - ARM answered 5xx after Invoke-SitRest's retries
+            # (Test-SitPlatform5xx, from that answer) - so the run exists only as this record: Failed, FailKind platform-5xx
+            # (sit-run-0008, never a fix request), not a silent rejected command and not our own start code (sit-run-0006)
+            if (-not $isTest -and $job -and $c.Action -in 'run', 'rerun', 'chain' -and -not (Test-SitSharedRunnerJob $job) -and (Test-SitPlatform5xx $result)) {
+                try {
+                    $rr = New-SitStartRefusedRun -Job $job -Command $c -ErrorText $result
+                    Set-SitTableEntity -Account $Account -Table runs -Entity $rr -Auth $Auth
+                    $result = "$result - recorded as run $($rr.RowKey) (Azure refused the start: platform-5xx)"
+                } catch { Write-SitLog "cloud $($c.Action) $($c.JobId): the refused start could not be recorded as a run: $($_.Exception.Message)" WARN }
+            }
+        }
         $e2 = @{}; foreach ($p in $c.PSObject.Properties) { $e2[$p.Name] = $p.Value }
         $e2.Status = $status; $e2.Result = $result; $e2.HandledUtc = [datetime]::UtcNow; $e2.HandledBy = $Worker
         if (-not $e2.ClaimedBy) { $e2.ClaimedBy = $Worker; $e2.ClaimedUtc = $claimedUtc }   # $c was read before the claim
@@ -910,7 +935,8 @@ function Get-SitUplinkSlug([string]$JobId) { $s = ($JobId.ToLowerInvariant() -re
 function Get-SitUplinkOutcome([string]$Status) { switch ($Status) { 'Succeeded' { 'ok' } 'Stopped' { 'warning' } default { 'failed' } } }
 function Get-SitUplinkRunCode([string]$Status) {
     # the published catalogue (support/error-catalog.json): sit-run-0001 failed, -0002 refused, -0003 timed out, -0004 stopped
-    # (-0005 findings, -0006 could not start, -0007 secret not readable: set in ConvertTo-SitUplinkRun)
+    # (-0005 findings, -0006 could not start, -0007 secret not readable, -0008 platform 5xx, -0009 force-cancelled: set in
+    # Get-SitRunCodeClass / ConvertTo-SitUplinkRun)
     switch ($Status) { 'Failed' { 'sit-run-0001' } 'Refused' { 'sit-run-0002' } 'TimedOut' { 'sit-run-0003' } 'Stopped' { 'sit-run-0004' } default { $null } }
 }
 function Get-SitRunCodeClass {
@@ -920,15 +946,35 @@ function Get-SitRunCodeClass {
        anything without a code). The runner's FailKind (1.2.12) refines a Failed run: platform = sit-run-0006 (ScheduleIT
        could not start it), secret = sit-run-0007 (a job secret the identity cannot read - the customer's configuration).
        Classes match Invardia's cause-class pattern ^[a-z0-9-]{1,40}$. #>
+    # UPLINK-CAUSES-1238 (lane l38f; framework §8.16 + UPDATE-NOW point 7): FailKind platform-5xx = Azure / Graph / ARM / Key
+    # Vault / Storage itself answered 5xx after the retries (Test-SitPlatform5xx decided it from the error text) =
+    # sit-run-0008 platform-5xx (never a fix request at Invardia); a Stopped run with StopKind force-update = the owner's
+    # forced update stopped it = sit-run-0009 force-cancelled (never an alert, ticket or fix request).
     param([Parameter(Mandatory)]$Run)
     $status = "$($Run.Status)"
     $code = Get-SitUplinkRunCode $status
     $failKind = if ($Run.PSObject.Properties['FailKind']) { "$($Run.FailKind)" } else { '' }
+    $stopKind = if ($Run.PSObject.Properties['StopKind']) { "$($Run.StopKind)" } else { '' }
     if ($status -eq 'Failed' -and $failKind -eq 'platform') { $code = 'sit-run-0006' }
     elseif ($status -eq 'Failed' -and $failKind -eq 'secret') { $code = 'sit-run-0007' }
+    elseif ($status -eq 'Failed' -and $failKind -eq 'platform-5xx') { $code = 'sit-run-0008' }
+    elseif ($status -eq 'Stopped' -and $stopKind -eq 'force-update') { $code = 'sit-run-0009' }
     if (-not $code) { return $null }
-    $cls = switch ($code) { 'sit-run-0002' { 'job-refused' } 'sit-run-0003' { 'platform-timeout' } 'sit-run-0004' { 'job-stopped' } 'sit-run-0006' { 'platform-start' } 'sit-run-0007' { 'customer-config' } default { 'job-failed' } }
+    $cls = switch ($code) { 'sit-run-0002' { 'job-refused' } 'sit-run-0003' { 'platform-timeout' } 'sit-run-0004' { 'job-stopped' } 'sit-run-0006' { 'platform-start' } 'sit-run-0007' { 'customer-config' }
+        'sit-run-0008' { 'platform-5xx' } 'sit-run-0009' { 'force-cancelled' } default { 'job-failed' } }
     [pscustomobject]@{ Code = $code; Class = $cls }
+}
+function Get-SitRunDetail {
+    <# Pure (UPLINK-CAUSES-1238, framework §8.16 owner decision 2: "more context in free text is needed"). The bounded internal
+       Detail of a run's Reports item: the run's deciding error line (ErrorDetail, the runner's last error line) else its
+       Message, redacted by ConvertTo-SitRedactedText BEFORE the cut (a cut never leaves half a secret), mail addresses
+       masked, white space folded, at most 500 characters. $null when there is no text. INTERNAL at Invardia (never in a
+       customer mail or page). #>
+    param([Parameter(Mandatory)]$Run, [int]$Max = 500)
+    $t = if ($Run.PSObject.Properties['ErrorDetail'] -and "$($Run.ErrorDetail)".Trim()) { "$($Run.ErrorDetail)" } elseif ($Run.PSObject.Properties['Message']) { "$($Run.Message)" } else { '' }
+    $t = (((ConvertTo-SitRedactedText $t) -replace '[\w.+-]+@[\w-]+\.[\w.-]+', '<mail>') -replace '\s+', ' ').Trim()
+    if (-not $t) { return $null }
+    $t.Substring(0, [math]::Min($Max, $t.Length))
 }
 $script:SitRedactKeyWords = 'client[_-]?secret|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|account[_-]?key|shared[_-]?access[_-]?key|sharedaccesssignature|subscription[_-]?key|install[_-]?key|uplink[_-]?code|connection[_-]?string|token|key'
 function Invoke-SitRedactRules([string]$t) {
@@ -1016,8 +1062,13 @@ function ConvertTo-SitUplinkRun {
     if ($code) {
         $item = [ordered]@{ Code = $code; CauseClass = $cc.Class }
         if ($code -in 'sit-run-0003', 'sit-run-0004', 'sit-run-0007') { $item.Action = 'customer' }
+        # force-cancelled (UPDATE-NOW point 7): nobody acts - Invardia decides by the class alone (never-alert, not-a-defect)
+        # and believes it only with a live force order; platform-5xx (0008) carries no Action, as 0006: the class decides
+        if ($code -eq 'sit-run-0009') { $item.Action = 'none' }
         $r.Reports = @($item)
     }
+    # UPLINK-CAUSES-1238: every Reports item carries the bounded, redacted internal Detail (max 500), when the run has text
+    if ($r.Contains('Reports')) { $dt = Get-SitRunDetail -Run $Run; if ($dt) { $r.Reports[0].Detail = $dt } }
     if ($r.Contains('Reports')) { $r.ErrorClass = $r.Reports[0].CauseClass }   # top-level, the same value (Invardia 1739A061)
     # CLOSE-LOOP: a FAILED run says whose fix it is - customer-config (the customer's own job, data or configuration: the
     # codes with Action customer) opens no fix request; everything else is product-defect
@@ -1027,7 +1078,7 @@ function ConvertTo-SitUplinkRun {
 function Get-SitSetupSteps {
     # the one-time setup steps of this install (heartbeat setupSteps; Invardia task 53BC31B0). Pure: the watcher passes
     # what it read. state ok | missing | n/a | unknown; key ^[a-z0-9]+(-[a-z0-9]+)*$; detail <= 200.
-    # -LiveRights: the updater's daily rights check (releases/live-rights-state.json, 1.2.33; $null = not read yet / not
+    # -LiveRights: the updater's rights check, every run since 1.2.38 (releases/live-rights-state.json, 1.2.33; $null = not read yet / not
     # passed): its steps (Get-SitLiveRightsSteps) are added only when the watcher passes -WithLiveRights.
     param([hashtable]$List, [object[]]$Runs = @(), [object[]]$Agents = @(), [object[]]$Alerts = @(), $PortalOk, [string]$AlertFrom,
         $LastMailFailedUtc, [datetime]$NowUtc = [datetime]::UtcNow, $ImagePatchSelf, $LiveRights, [switch]$WithLiveRights)
@@ -1652,7 +1703,8 @@ lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z
             steps = @([ordered]@{ step = (Get-SitUplinkSlug $l.JobId); startedUtc = Format-SitUplinkTime $l.StartUtc; sec = [long][math]::Round([double]$l.DurationSec); result = $stepRes }) }
         # LASTRUN-STEP-CODE-1 (framework HEARTBEAT-FIELDS 2026-12-06, soft): a step that did not end ok carries its own error
         # code (sit-run-*) and cause class - the SAME pair as the run record's Reports[0] (Get-SitRunCodeClass); a stopped
-        # (cancelled) step says sit-run-0004 / job-stopped. An ok step carries neither.
+        # (cancelled) step says sit-run-0004 / job-stopped, one the forced update stopped sit-run-0009 / force-cancelled
+        # (UPDATE-NOW point 7: LastRun result cancelled). An ok step carries neither.
         if ($stepRes -ne 'ok') { $cc = Get-SitRunCodeClass -Run $l; if ($cc) { $lr.steps[0].code = $cc.Code; $lr.steps[0].class = $cc.Class } }
         if ($rid) { $lr.Insert(0, 'runId', $rid) }
         foreach ($k in @($lr.Keys)) { if ($null -eq $lr[$k]) { $lr.Remove($k) } }
@@ -1696,7 +1748,12 @@ lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z
 # the ring 0 proof of a release (RING0-PROOF-1), so a refused heartbeat must never lose it.
 # LastRunByVersion (1.2.36, sent since 1.2.37) IS one: LastRun stays the proof the resend keeps; the per-version list is an
 # addition, so a refusal of it never costs the heartbeat. optionalComponents (1.2.37, RIGHTS-LIVE-1) is soft and optional too.
-$script:SitHeartbeatResendDrop = @('Pipeline', 'Jobs', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'Alerts', 'SignIn', 'WebApp', 'LastRunByVersion', 'optionalComponents', 'LicenceId')
+# HEARTBEAT-RESEND-KEEP-JOBS (1.2.38): Jobs and Alerts are NOT in it either - Invardia's SIT-2 KPI gate judges "no job got
+# worse" from Jobs (on 2026-12-09 a refused optionalComponents froze Jobs and held 1.2.37's gate). This list is only the
+# FALLBACK, for a 4xx whose answer names no field; a 4xx that names fields drops only those (Get-SitHeartbeatResend).
+$script:SitHeartbeatResendDrop = @('Pipeline', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'SignIn', 'WebApp', 'LastRunByVersion', 'optionalComponents', 'LicenceId')
+# never dropped, also when a 4xx names it: the envelope a heartbeat is not one without, and LastRun (the ring 0 proof)
+$script:SitHeartbeatResendKeep = @('Schema', 'Kind', 'Product', 'Version', 'Ring', 'InstallId', 'ClaimedTenantId', 'EnvironmentName', 'LastRun')
 $script:SitEdgeQuietMinutes = 15   # HB-EDGE-1 (Invardia 2026-12-08): at most ONE edge heartbeat per 15 min per install
 function Get-SitHeartbeatEdge {
     <# Pure. HB-EDGE-1 (framework HEARTBEAT-FIELDS, Invardia 2026-11-22; refined 2026-12-08): besides the hourly heartbeat,
@@ -1723,16 +1780,34 @@ function Get-SitHeartbeatEdge {
 }
 function Get-SitHeartbeatResend {
     <# Pure. The heartbeat to send again after Invardia refused it with a 4xx (-Code, its answer -Body), and the log line
-       that says what happened: { Heartbeat = a copy without the optional fields except LastRun; Dropped; Line =
-       "heartbeat <hour> refused HTTP <code>: <body excerpt>; resent without <fields> (LastRun kept)" }. The original is
-       not changed. #>
+       that says what happened. HEARTBEAT-RESEND-KEEP-JOBS (1.2.38):
+         - the answer NAMES fields (Invardia answers 422 { error, fields: ['optionalComponents', ...] }; a name like
+           'Jobs[3].state' counts as its top-level field 'Jobs'): ONLY those are dropped, matched case-insensitively
+           against the heartbeat's keys - never the envelope or LastRun ($script:SitHeartbeatResendKeep).
+         - it names none (no JSON, no fields, or none of them is a key of this heartbeat it may drop): the optional
+           fields ($script:SitHeartbeatResendDrop) - Jobs, Alerts and LastRun are not among them.
+       -> { Heartbeat = the copy; Dropped; Named (the answer named the fields); Line = "heartbeat <hour> refused HTTP
+       <code>: <body excerpt>; resent without <fields> (<why>) - <kept> kept" }. The original is not changed. #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Heartbeat, [int]$Code, [AllowEmptyString()][AllowNull()][string]$Body = '', [AllowEmptyString()][string]$Hour = '')
-    $dropped = @($script:SitHeartbeatResendDrop | Where-Object { $Heartbeat.Contains($_) })
+    $named = @()
+    $ans = $null; try { if ("$Body".Trim().StartsWith('{')) { $ans = "$Body" | ConvertFrom-Json -ErrorAction Stop } } catch { $ans = $null }
+    if ($ans -and $ans.PSObject.Properties['fields']) {
+        $keys = @($Heartbeat.Keys | ForEach-Object { "$_" })
+        foreach ($f in @($ans.fields)) {
+            if ($f -isnot [string]) { continue }
+            $top = ($f.Trim() -split '[.\[]', 2)[0]
+            $k = $keys | Where-Object { $_ -ieq $top } | Select-Object -First 1
+            if ($k -and $k -notin $script:SitHeartbeatResendKeep -and $k -notin $named) { $named += $k }
+        }
+    }
+    $dropped = if ($named.Count) { $named } else { @($script:SitHeartbeatResendDrop | Where-Object { $Heartbeat.Contains($_) }) }
+    $why = if ($named.Count) { 'the fields the answer names' } else { 'the answer names no field of it: the optional fields' }
     $copy = [ordered]@{}
     foreach ($k in @($Heartbeat.Keys)) { if ("$k" -notin $dropped) { $copy[$k] = $Heartbeat[$k] } }
     $ex = ("$Body" -replace '\s+', ' ').Trim(); if ($ex.Length -gt 200) { $ex = $ex.Substring(0, 200).TrimEnd() + '...' }
-    $line = "heartbeat $Hour refused HTTP $Code`: $(if ($ex) { $ex } else { '(no answer text)' }); resent without $(if ($dropped.Count) { $dropped -join ', ' } else { 'any optional field (none was there)' })$(if ($copy.Contains('LastRun')) { ' - LastRun kept' })"
-    [pscustomobject]@{ Heartbeat = $copy; Dropped = $dropped; Line = $line }
+    $kept = @('Jobs', 'Alerts', 'LastRun' | Where-Object { $copy.Contains($_) })
+    $line = "heartbeat $Hour refused HTTP $Code`: $(if ($ex) { $ex } else { '(no answer text)' }); resent without $(if ($dropped.Count) { "$($dropped -join ', ') ($why)" } else { 'any optional field (none was there)' })$(if ($kept.Count) { " - $($kept -join ', ') kept" })"
+    [pscustomobject]@{ Heartbeat = $copy; Dropped = @($dropped); Named = [bool]$named.Count; Line = $line }
 }
 
 . (Join-Path $PSScriptRoot 'ScheduleIT.Docs.ps1')   # Test-SitDocs (DOCS-1.7)
@@ -1754,6 +1829,7 @@ function Get-SitHeartbeatResend {
 . (Join-Path $PSScriptRoot 'ScheduleIT.Environment.ps1')   # ENV-NAME-MASTER + MAIL-3 / MAIL-ENV: the environment's name, every mail's format   # SECAUDIT-1a 4b / SUPPORT-ACCESS-1: the Support app's level, request, open / close
 . (Join-Path $PSScriptRoot 'ScheduleIT.LiveRights.ps1')    # RIGHTS-1.8 / SECURITY-BASELINE-1 / SEC-10 / SQL-ADMIN-GROUP G5a: the updater's daily rights check (1.2.33)
 . (Join-Path $PSScriptRoot 'ScheduleIT.Health.ps1')        # HEALTH-ALL-1 + GUARD-1 (1.2.35): the uplink Kinds 'health' and 'guard'
+. (Join-Path $PSScriptRoot 'ScheduleIT.SqlStatsRefresh.ps1')   # SQL-STATS-1238 (lane l38e): statistics async + the stale-only refresh
 
 Export-ModuleMember -Function Test-SitPackage, Test-SitPackageManifest, Get-SitManifestProfile, Test-SitScriptText, Get-SitPackageHash, Get-SitFileSha256,
     New-SitPackageFromScript, Get-SitModuleFamily, Get-SitModuleFamilies,
@@ -1791,8 +1867,10 @@ Export-ModuleMember -Function Test-SitFullTree, Test-SitFeaturesVersion,Get-SitI
 Export-ModuleMember -Function Invoke-SitLicenceRenewal, Get-SitLicenceRenewalDue, ConvertFrom-SitUplinkSupersededBy, Get-SitLicenceFileSha256, ConvertTo-SitKnockEdition, Read-SitSupersededHint, Save-SitSupersededHint
 # RING-AUTHORITY-1 (ScheduleIT.Release.ps1): the ring from Invardia's record, the own ring as the fallback; the heartbeat's ring
 Export-ModuleMember -Function Resolve-SitUpdateRing, Save-SitRingState, Read-SitRingState, Read-SitPullState, Save-SitPullOutcome
+# UPDATE-RETRY-AFTER-1 (ScheduleIT.Release.ps1): every Invardia call of the updater honours 503 / 429 + Retry-After
+Export-ModuleMember -Function Reset-SitInvardiaRetry, Get-SitInvardiaRetryState, Get-SitRetryBudget, ConvertFrom-SitRetryAfter, Get-SitAnswerRetryAfter, Invoke-SitInvardiaCall, Get-SitLicenceBackoffSec
 # 1.2.23 (ScheduleIT.ImagePatch.ps1 + Release.ps1): the image-only release step of the updater
-Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
+Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, ConvertTo-SitImagePruneKey, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
 # SIT-CUSTOMER-INSTALL-1 part D (ScheduleIT.Support.ps1): the support grant path (SECAUDIT-1a 4b, SUPPORT-ACCESS-1)
 # SIT-CUSTOMER-INSTALL-1 part F (ScheduleIT.Environment.ps1): the environment's name from Invardia, one mail format
 Export-ModuleMember -Function ConvertFrom-SitEnvironmentAnswer, Get-SitInvardiaEnvironment, Update-SitEnvironmentCache, Read-SitEnvironmentCache, Resolve-SitEnvironment, Format-SitMail
@@ -1819,7 +1897,7 @@ Export-ModuleMember -Function Test-SitDailyOrRarer, Get-SitAlertMailAfter, Get-S
     Test-SitTrialSpan, Get-SitHeartbeatEdition
 # 1.2.33 (ScheduleIT.LiveRights.ps1): the updater's daily rights check (owner decisions ebf4ff4a + eaf4ff4a)
 Export-ModuleMember -Function Test-SitNeverRight, Test-SitGraphWrite, ConvertFrom-SitRightRow, Get-SitExpectedRights, Resolve-SitRightScope, Test-SitRoleNameMatch, Format-SitScopeShort, Get-SitRightsFilePath, Test-SitFullRights, Merge-SitReleaseRights, ConvertTo-SitPermissionId,
-    Compare-SitIdentityRights, Get-SitReadOutcome, Get-SitPlainSecretCount, Get-SitKeyVaultSteps, Get-SitSqlAdminGroupResult, Get-SitRightsHash, Get-SitLiveRightsCheckedUtc, Test-SitLiveRightsDue,
+    Compare-SitIdentityRights, Get-SitReadOutcome, Get-SitPlainSecretCount, Get-SitKeyVaultSteps, Get-SitSqlAdminGroupResult, Get-SitRightsHash, Get-SitLiveRightsCheckedUtc, Get-SitLiveRightsResultHash, Get-SitLiveRightsReport,
     Get-SitLiveRightsSteps, Test-SitLiveRightsFresh, Get-SitLiveRightsFindings, Get-SitLiveRightsPermissions, Test-SitSetupFindingsOn, New-SitLiveRightsState, Invoke-SitLiveRightsRead, Get-SitSetupCatalogSteps
 # 1.2.34 (lane l34a): health telemetry - the redaction (HEARTBEAT-SCHEMA-1), the identity-permissions window (UPLINK-SETUP),
 # the run-edge heartbeat (HB-EDGE-1) and the web app's restarts (WEBAPP-HEALTH-SIGNAL-1, ScheduleIT.WebApp.ps1)
@@ -1827,3 +1905,7 @@ Export-ModuleMember -Function ConvertTo-SitRedactedText, Get-SitRightsWindowHour
     Get-SitRestartReason, Update-SitWebAppHealth, Read-SitWebAppHealth, Select-SitSignInRecord, ConvertTo-SitHeartbeatWebApp
 # 1.2.35 (lane l35b, ScheduleIT.Health.ps1): the uplink Kinds 'health' (framework 12.11d, HEALTH-ALL-1) and 'guard' (GUARD-1)
 Export-ModuleMember -Function New-SitHealthSource, Get-SitHealthSources, Step-SitHealthState, New-SitUplinkHealth, Get-SitGuardTrips, Get-SitGuardRecords
+# lane l38f (UPLINK-CAUSES-1238 / UPDATE-NOW point 7): the Reports item's bounded Detail, a force-stopped run's record (ScheduleIT.Signal.ps1)
+Export-ModuleMember -Function Get-SitRunDetail, New-SitForceStoppedRun, New-SitStartRefusedRun
+# 1.2.38 (lane l38e, ScheduleIT.SqlStatsRefresh.ps1): SQL-STATS-1238 - AUTO_UPDATE_STATISTICS_ASYNC + the stale-only refresh
+Export-ModuleMember -Function Get-SitStatsRefreshQuery, Get-SitStatsRefreshStatement, ConvertTo-SitStatsRefreshPlan, Test-SitStatsRefreshDue, ConvertTo-SitStatsRefreshRecord, Invoke-SitStatsRefresh

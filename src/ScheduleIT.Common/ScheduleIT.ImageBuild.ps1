@@ -16,6 +16,11 @@
      self-update image built but not yet live) and what those need (an index's children, the referrers - signatures,
      attestations - of a kept manifest). Get-SitImageKeepPlan is that rule; Get-SitImagePruneCommand turns it into the one
      acr purge command an ACR run executes (the registry's own run token: no delete right on any identity).
+     IMAGE-PRUNE amended 2026-12-08 (points 3 + 4, lane l38d): a LOCKED tag or manifest (writeEnabled / deleteEnabled =
+     false) the rule may delete is unlocked, then deleted - acr purge --include-locked, added ONLY when the plan has such an
+     item (Get-SitLockedDeletes; Test-SitAcrLocked), by the same ACR run and its run token (no new right on any identity).
+     A kept item is never in the purge's filter, so it is never unlocked. The read-back says deleted / kept / unlocked /
+     failed per repository (Format-SitPruneCounts, one text for both builders).
 
   Dot-sourced by ScheduleIT.Common.psm1 (it ships with every release part), by tools/Get-SitChangeLabel.ps1 and by
   deploy/image-patch/Invoke-SitImagePatch.ps1 (its -Library mode too).
@@ -162,14 +167,64 @@ function Get-SitImagePruneCommand {
        kept manifest is untagged (else acr purge --untagged would delete a kept referrer, child or digest-referenced image).
        $null = nothing to run. Tags are plain ([A-Za-z0-9._-]); anything else is refused, never put into a regex.
        --ago 1d (1.2.33 release review round 1, m5 / IMAGE-PRUNE): acr purge itself never deletes a tag or manifest changed in
-       the last 24 h, so a fresh image another builder pushed and has not put into a job yet is never deleted. #>
-    param([Parameter(Mandatory)]$Plan)
+       the last 24 h, so a fresh image another builder pushed and has not put into a job yet is never deleted.
+       -IncludeLocked (IMAGE-PRUNE amended 2026-12-08 point 3): the plan has a LOCKED tag / manifest it may delete
+       (Get-SitLockedDeletes) - acr purge --include-locked unlocks it, then deletes it. Only then: a plan without one runs
+       exactly as before. The filter still names only the tags the rule deletes, so a kept item is never unlocked. #>
+    param([Parameter(Mandatory)]$Plan, [switch]$IncludeLocked)
     if (@($Plan.Missing).Count) { return $null }
     foreach ($t in @($Plan.DeleteTags)) { if ("$t" -notmatch '^[A-Za-z0-9._-]{1,128}$') { throw "tag '$t' is not a plain tag" } }
     if ("$($Plan.Repo)" -notmatch '^[a-z0-9._/-]{1,256}$') { throw "repository '$($Plan.Repo)' is not a plain name" }
     $r = [regex]::Escape("$($Plan.Repo)")
     $f = if (@($Plan.DeleteTags).Count) { "^$r`$:^($(@($Plan.DeleteTags | ForEach-Object { [regex]::Escape("$_") }) -join '|'))$" } else { $null }
-    if ($Plan.UntaggedSafe) { if (-not $f) { $f = "^$r`$:^$" }; return "acr purge --filter '$f' --ago 1d --untagged" }
-    if ($f) { return "acr purge --filter '$f' --ago 1d" }
+    $lk = if ($IncludeLocked) { ' --include-locked' } else { '' }
+    if ($Plan.UntaggedSafe) { if (-not $f) { $f = "^$r`$:^$" }; return "acr purge --filter '$f' --ago 1d --untagged$lk" }
+    if ($f) { return "acr purge --filter '$f' --ago 1d$lk" }
     $null
+}
+
+function Test-SitAcrLocked {
+    <# Pure (IMAGE-PRUNE amended 2026-12-08 point 3). Is an ACR tag or manifest LOCKED: its changeableAttributes say
+       writeEnabled = false or deleteEnabled = false (acr purge skips such an item unless --include-locked)? -Attributes: the
+       changeableAttributes object or hashtable; none / unreadable = not locked. #>
+    param($Attributes)
+    if ($null -eq $Attributes) { return $false }
+    foreach ($n in 'deleteEnabled', 'writeEnabled') {
+        $v = if ($Attributes -is [System.Collections.IDictionary]) { $Attributes[$n] } elseif ($Attributes.PSObject.Properties[$n]) { $Attributes.$n } else { $null }
+        if ($null -ne $v -and "$v" -eq 'false') { return $true }   # [bool]$false and the JSON text 'false' alike
+    }
+    $false
+}
+
+function Get-SitLockedDeletes {
+    <# Pure (IMAGE-PRUNE amended 2026-12-08 point 3). The LOCKED items one repository's plan may delete. -Plan:
+       Get-SitImageKeepPlan's plan (Keep, Delete, DeleteTags, UntaggedSafe, Missing). -Tags: ACR's tag list (/acr/v1/<repo>/_tags:
+       name, changeableAttributes); -Manifests: ACR's manifest list (/acr/v1/<repo>/_manifests: digest, tags,
+       changeableAttributes). Counted: a locked tag in DeleteTags; a locked TAGGED manifest in Delete; and - only when the purge
+       runs --untagged (UntaggedSafe) - a locked UNTAGGED manifest outside the keep set. A kept manifest is never counted, nor
+       one changed in the last 24 h (acr purge --ago 1d keeps it: lastUpdateTime, else createdTime), and a plan with a
+       missing running image deletes nothing, so it counts nothing. -> { Tags; Digests; Count } #>
+    param([Parameter(Mandatory)]$Plan, [AllowEmptyCollection()][object[]]$Tags = @(), [AllowEmptyCollection()][object[]]$Manifests = @(),
+          [datetime]$NowUtc = [datetime]::UtcNow)
+    $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $none = [pscustomobject]@{ Tags = @(); Digests = @(); Count = 0 }
+    if (@(& $get $Plan 'Missing' | Where-Object { $_ }).Count) { return $none }
+    $keep = @(& $get $Plan 'Keep' | Where-Object { $_ } | ForEach-Object { "$_" })
+    $del = @(& $get $Plan 'Delete' | Where-Object { $_ } | ForEach-Object { "$_" })
+    $delTags = @(& $get $Plan 'DeleteTags' | Where-Object { $_ } | ForEach-Object { "$_" })
+    $untagged = [bool](& $get $Plan 'UntaggedSafe')
+    $fresh = { param($o) $t = & $get $o 'lastUpdateTime'; if (-not $t) { $t = & $get $o 'createdTime' }; Test-SitImageFresh -Created $t -NowUtc $NowUtc }
+    $lt = @($Tags | Where-Object { $_ -and "$(& $get $_ 'name')" -in $delTags -and (Test-SitAcrLocked (& $get $_ 'changeableAttributes')) -and -not (& $fresh $_) } | ForEach-Object { "$(& $get $_ 'name')" } | Sort-Object -Unique)
+    $ld = @($Manifests | Where-Object {
+            $d = "$(& $get $_ 'digest')"; $tagged = [bool]@(& $get $_ 'tags' | Where-Object { $_ }).Count
+            $_ -and $d -and $d -notin $keep -and (Test-SitAcrLocked (& $get $_ 'changeableAttributes')) -and -not (& $fresh $_) -and
+                (($tagged -and $d -in $del) -or ($untagged -and -not $tagged)) } | ForEach-Object { "$(& $get $_ 'digest')" } | Sort-Object -Unique)
+    [pscustomobject]@{ Tags = $lt; Digests = $ld; Count = $lt.Count + $ld.Count }
+}
+
+function Format-SitPruneCounts {
+    <# Pure (IMAGE-PRUNE amended 2026-12-08 point 4). The per-repository counts of a prune's read-back as ONE text, the same in
+       both builders (the deploys and the image patch job): "counts: deleted D, kept K, unlocked U, failed F". #>
+    param([int]$Deleted = 0, [int]$Kept = 0, [int]$Unlocked = 0, [int]$Failed = 0)
+    "counts: deleted $Deleted, kept $Kept, unlocked $Unlocked, failed $Failed"
 }

@@ -16,6 +16,7 @@
   SIT_KEEP_AUDITED, SIT_SQL_AUDIT_CUSTOMER_TARGET (the SQL audit); SIT_PKG_MAILSEND.
 #>
 $ErrorActionPreference = 'Stop'
+$runStartUtc = [datetime]::UtcNow   # UPDATE-RETRY-AFTER-1: the waits for a busy Invardia fit in this run's limit (below)
 Import-Module (Join-Path $PSScriptRoot '../../ScheduleIT.Common/ScheduleIT.Common.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot '../../ScheduleIT/ScheduleIT.psm1') -Force
 $auth = New-SitAuth -ManagedIdentity -ClientId $env:AZURE_CLIENT_ID
@@ -27,11 +28,39 @@ if ((Test-SitSqlStore) -and (Test-Path (Join-Path $sqlDir 'grants.json'))) {
         if (@(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sit.usp_ApplyGrant') AS id")[0].id) { $s = Update-SitSchema -SqlDir $sqlDir -Auth $auth; if ($s -notmatch 'already applied') { Write-SitLog $s OK } }
     } catch { Write-SitLog "schema update: $($_.Exception.Message)" WARN }
 }
+# SQL-STATS (framework §12.27; SQL-STATS-1238, lane l38e; ScheduleIT.SqlStatsRefresh.ps1): the stale statistics of schema
+# sit refreshed - only those with more than 10 % of their rows changed, sampled, bounded, never failing this run. The
+# updater holds ALTER ON SCHEMA::sit (its DDL right, 003-updater-ddl.sql), which UPDATE STATISTICS needs: no new right.
+# At run start, the whole pass when the last one is more than a day old (releases/stats-refresh.json); after the audit
+# purge below, the audit table's.
+$statsRefresh = { param([string[]]$Tables, [string]$When)
+    Invoke-SitStatsRefresh -Tables $Tables -When $When -Identity 'id-sit-updater' -DryRun:(Test-SitDryRun) -Log { param($l, $m) Write-SitLog $m $l } `
+        -Query { param($s, $p) Invoke-SitSql -Auth $auth -Query $s -Parameters $p } -Exec { param($s) Invoke-SitSql -Auth $auth -NonQuery -Retries 1 -Query $s }
+}
+if (Test-SitSqlStore) {
+    try {
+        $stPrev = $null; try { $sb = Get-SitBlob -Account $env:SIT_STORAGE -Container releases -Name 'stats-refresh.json' -Auth $auth; if ($sb -and $sb.Content) { $stPrev = ($sb.Content | ConvertFrom-Json).lastFullUtc } } catch { }
+        if (Test-SitStatsRefreshDue -LastUtc $stPrev) {
+            $st = & $statsRefresh @() 'at run start (daily)'
+            if (-not $st.Stopped -and -not (Test-SitDryRun)) {
+                try { Set-SitBlob -Account $env:SIT_STORAGE -Container releases -Name 'stats-refresh.json' -Content ((ConvertTo-SitStatsRefreshRecord -Result $st) | ConvertTo-Json -Compress) -Auth $auth | Out-Null }
+                catch { Write-SitLog "stats-refresh.json not written: $(("$_" -split "`n")[0]) - the next run checks again" WARN }
+            }
+        }
+    } catch { Write-SitLog "database statistics: $(($_.Exception.Message -split "`n")[0]) - no data is affected" WARN }
+}
 # the audit trail's 13-month retention (framework AUDIT-1.3): every run; the database removes whole months older than 13
 # full months only, and records it (sit.usp_AuditPurge). Before the schema has the procedure, nothing to do.
 if (Test-SitSqlStore) {
     try {
-        if (@(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sit.usp_AuditPurge') AS id")[0].id) { $ar = Invoke-SitAuditRetention -By 'caj-sit-updater' -Auth $auth; if ($ar -notmatch 'nothing older') { Write-SitLog $ar OK } }
+        if (@(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sit.usp_AuditPurge') AS id")[0].id) {
+            $ar = Invoke-SitAuditRetention -By 'caj-sit-updater' -Auth $auth
+            if ($ar -notmatch 'nothing older') {
+                Write-SitLog $ar OK
+                # a bulk delete: the audit table's stale statistics refreshed (SQL-STATS-1238); never fails this step
+                try { $null = & $statsRefresh @('audit') 'after the audit retention purge' } catch { Write-SitLog "database statistics: $(($_.Exception.Message -split "`n")[0])" WARN }
+            }
+        }
     } catch { Write-SitLog "ACTION REQ: audit retention failed: $(($_.Exception.Message -split "`n")[0])" WARN }
 }
 $acct = $env:SIT_STORAGE; $stId = $env:SIT_STORAGE_ID; $arm = 'https://management.azure.com'
@@ -312,14 +341,14 @@ try {
     }
 } catch { Write-SitLog "mail-send scope: the daily check could not be asked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
-# ---- the identities' live rights, the Key Vault and the SQL admin group, checked DAILY (1.2.33; owner decisions ebf4ff4a +
+# ---- the identities' live rights, the Key Vault and the SQL admin group, checked EVERY RUN (1.2.38; daily 1.2.33-1.2.37; owner decisions ebf4ff4a +
 # eaf4ff4a, 2026-12-08: Reader on the resource group, Graph Application.Read.All + GroupMember.Read.All - read only) -------
 # Framework RIGHTS-1.8 (every ScheduleIT identity's live Azure + Graph rights against the install's rights file),
 # SECURITY-BASELINE-1 / SECURE-WEB-1 point 4 (a Never right on an internet-facing identity = a SECURITY finding; this job
 # never removes one), ALIGN-AUTO-ALL SEC-10 (purge protection; secrets only in Key Vault) and SQL-ADMIN-GROUP G5a (the
 # admin group's members). GET calls only (src/ScheduleIT/ScheduleIT.LiveRights.ps1); the result goes to
-# releases/live-rights-state.json, which the watcher reports (heartbeat setupSteps; the setup report). Once a day, and at once
-# when the rights file changed (like the licence's daily check). A customer install gets the rights at its next installer
+# releases/live-rights-state.json, which the watcher reports (heartbeat setupSteps; the setup report). Every run (every 15 min)
+# since 1.2.38 (framework RIGHTS-1.8 "every updater run"). A customer install gets the rights at its next installer
 # run: until then a 403 is reported as the right missing - never a failed run; nothing here ever fails the run.
 try {
     # 1.2.35 LIVE-RIGHTS-VENDOR-FILE: the VENDOR's install (no SIT_CHANNEL - it is set for every customer install, pro or
@@ -345,15 +374,20 @@ try {
     }
     $rightsHash = Get-SitRightsHash $rightsText
     $lrPrev = $null; try { $lb = Get-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Auth $auth; if ($lb) { $lrPrev = $lb.Content | ConvertFrom-Json } } catch { }
-    if (Test-SitLiveRightsDue -State $lrPrev -RightsHash $rightsHash) {
+    # 1.2.38 RIGHTS-1.8 (Invardia 2026-12-09: a daily read plus a read on change is not enough - a right removed by hand
+    # between days must show): read on EVERY run, GET only. The record is overwritten every run (fixed size, no history);
+    # the full log lines (and a SECURITY finding's ACTION REQ) only on a changed result or 24 h after the last full report
+    # (Get-SitLiveRightsReport) - else one summary line, so the log and the finding mails do not grow per run.
+    $lr = Invoke-SitLiveRightsRead -ResourceGroupId $rgId -Rights $liveRights -RightsHash $rightsHash -Customer:$lrCustomer -VaultName "$kv" `
+        -SqlServerName $(if ("$env:SIT_SQL" -match '^([a-z0-9-]+)\.database\.windows\.net/') { $Matches[1] } else { '' }) -NoSql:(-not (Test-SitSqlStore)) `
+        -IdentityNames $installIds -InstallAppIds @(ConvertFrom-SitKeepAudited "$env:SIT_KEEP_AUDITED") -Auth $auth
+    $lrRep = Get-SitLiveRightsReport -Read $lr -Previous $lrPrev
+    if ($lrRep.Full) {
         Write-SitLog $lrUsed $lrUsedLevel
         if (-not $lrCustomer -and -not (Test-SitFullRights $liveRights)) { Write-SitLog 'rights check: the full rights file was not found (no vendor-only roles in the release or the image) - judged against the shipped copy; its customer-only rows may show as missing' WARN }
-        $lr = Invoke-SitLiveRightsRead -ResourceGroupId $rgId -Rights $liveRights -RightsHash $rightsHash -Customer:$lrCustomer -VaultName "$kv" `
-            -SqlServerName $(if ("$env:SIT_SQL" -match '^([a-z0-9-]+)\.database\.windows\.net/') { $Matches[1] } else { '' }) -NoSql:(-not (Test-SitSqlStore)) `
-            -IdentityNames $installIds -InstallAppIds @(ConvertFrom-SitKeepAudited "$env:SIT_KEEP_AUDITED") -Auth $auth
-        foreach ($l in $lr.Lines) { Write-SitLog $l.Text $l.Level }
-        Set-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Content ($lr.State | ConvertTo-Json -Depth 8 -Compress) -Auth $auth | Out-Null
     }
+    foreach ($l in $lrRep.Lines) { Write-SitLog $l.Text $l.Level }
+    Set-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Content ($lrRep.State | ConvertTo-Json -Depth 8 -Compress) -Auth $auth | Out-Null
 } catch { Write-SitLog "rights check: not done this run ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
 # ---- releases from Invardia's Pro channel (SIT-PRO-CHANNEL; owner 2026-11-27 "Like the Pro products"; Invardia 2026-11-29) --
@@ -373,6 +407,12 @@ $kv = if ($env:SIT_KEYVAULT) { $env:SIT_KEYVAULT } elseif ("$acct" -match '^stsi
 # on a 401 / 403. The Community channel (anonymous, out of scope of the rule) keeps the own ring. The effective ring and its
 # source go to releases/ring-state.json: the heartbeat's Ring + Update.ringSource, the portal header. No ring = no pull.
 $updSource = 'invardia'
+# UPDATE-RETRY-AFTER-1 + RING-AUTHORITY-1 4(c): from here every Invardia call (licence knock / pull / key claim, the ring call,
+# the signal, the manifest, the archive, the Community channel) waits through a 503 / 429 (Retry-After, 3 attempts); the waits
+# of this run share ONE budget that fits in its run limit (SIT_TIMEOUT_MIN, a reserve kept for the steps after it; at most
+# 240 s), so the run never outlives its limit. Once Invardia stayed busy the check ENDS: no further Invardia call, no own
+# ring, no pull - the run says 'waiting' and is not failed; the next 15-minute run asks again.
+Reset-SitInvardiaRetry -BudgetSec (Get-SitRetryBudget -LimitMin ([int]("$env:SIT_TIMEOUT_MIN" -replace '[^0-9]', '' -replace '^$', '10')) -StartedUtc $runStartUtc)
 if ($kv) {
     # UPDATE-1.1: the update SOURCE follows the edition - the Pro channel with the install key + licence, else the signed
     # Community channel (anonymous). An opt-in install key alone never makes the Pro channel the source.
@@ -414,7 +454,9 @@ if ($kv) {
         if (Test-SitSqlStore) {
             try {
                 $keyS = "$(& $readOrEmpty 'invardia-install-key')".Trim()
-                if ($keyS -and $keyS -ne 'not-issued') {
+                # UPDATE-RETRY-AFTER-1: Invardia said busy earlier in this run - not asked again; the last level stays
+                if ((Get-SitInvardiaRetryState).Busy) { Write-SitLog "support: not asked - $((Get-SitInvardiaRetryState).Busy); the last level stays" WARN }
+                elseif ($keyS -and $keyS -ne 'not-issued') {
                     Write-SitLog (Invoke-SitSupportConsent -Key $keyS -Auth $auth) OK
                     # what the portal shows (1.2.19, Invardia's ruling): the level and the session, non-secret, in the releases
                     # container the portal already reads - written only after the level was applied
@@ -461,30 +503,36 @@ elseif ($kv) {
         $lH = Read-SitLicenceText -VaultName $kv -Account $acct -Auth $auth -Channel "$env:SIT_CHANNEL"
         if (-not $lH.Trim() -or $lH.Trim() -eq 'not-issued') { throw "no licence in $kv/invardia-licence - this install gets no updates (Invardia issues it)" }
         try { $rs = Resolve-SitUpdateRing -Key $kH -LicenceText $lH -OwnRing "$env:SIT_RING" -InstallId "$env:SIT_INSTALL_ID" } finally { $kH = $null; $lH = $null }
-        $ring = $rs.Ring
-        # display state only: a failed write never stops the update (1.2.20 review H, L5)
-        try { Save-SitRingState -Account $acct -Ring $ring -RingSource $rs.RingSource -Why $rs.Why -Auth $auth } catch { Write-SitLog "ring-state.json not written: $(("$_" -split "`n")[0])" WARN }
-        Write-SitLog "Pro channel: ring $ring ($($rs.RingSource): $($rs.Why))" $(if ($rs.RingSource -eq 'record') { 'OK' } else { 'WARN' })
-        # "Update now" (UPDATE-NOW): Invardia's LIVE signal, read fresh every run. A forced update is attempted only while
-        # that signal is forced (a cancel or expiry at Invardia ends it), once per run, at most 4 attempts for one signal;
-        # a finished one (final) is not repeated. Everything else is the normal pull. The report is the watcher's next
-        # heartbeat (releases/update-state.json).
-        $sig = $null
-        try { $sig = Get-SitUpdateSignal -Key "$(Get-SitKeyVaultSecret -VaultName $kv -Name 'invardia-install-key' -Auth $auth)".Trim() }
-        catch { $failed++; Write-SitLog "update signal: $($_.Exception.Message)" ERROR }
-        $force = $null; $attempt = 1
-        if ($sig -and $sig.PSObject.Properties['force'] -and $sig.force -eq $true -and "$($sig.scope)" -eq 'environment') {
-            $id = "$($sig.raisedAt)|$($sig.version)"
-            $u = $null; try { $ub = Get-SitBlob -Account $acct -Container releases -Name 'update-state.json' -Auth $auth; if ($ub) { $u = $ub.Content | ConvertFrom-Json } } catch { }
-            if ($u -and "$($u.id)" -eq $id -and $u.final) { Write-SitLog "update now: the forced update to $($sig.version) is done ($($u.lastResult): $($u.reason)) - the normal pull" }
-            else { $force = $sig; if ($u -and "$($u.id)" -eq $id) { $attempt = [int]$u.attempt + 1 } }
-        }
-        if ($force) {
-            $fr = Invoke-SitForcedUpdate -Account $acct -VaultName $kv -Ring $ring -Signal $force -Attempt $attempt -ResourceGroupId $rgId -JobList $list -Auth $auth -Audit ${function:Audit} -OwnJobs $ownJobs
-            if ($fr.lastResult -ne 'updated' -and $fr.final) { $failed++ }
-        } else {
-            if ($sig) { Write-SitLog "update now: $($sig.version) asked by $($sig.by) ($($sig.scope)) - pulling now" }
-            Invoke-SitProPull -Account $acct -VaultName $kv -Ring $ring -Auth $auth -Audit ${function:Audit} | Out-Null
+        # RING-AUTHORITY-1 4(c) + UPDATE-RETRY-AFTER-1: Invardia stayed busy (503 / 429) - the check ENDS: no own ring, no
+        # ring-state change, no signal, no manifest pull. State 'waiting', not a failure; the next run asks again. The heartbeat
+        # adds no value of its own: 'waiting' is not in lastUpdaterResult's closed list (a value outside it drops the whole Update)
+        if ($rs.State -eq 'waiting') { Write-SitLog "Pro channel: waiting - $($rs.Why)" WARN }
+        else {
+            $ring = $rs.Ring
+            # display state only: a failed write never stops the update (1.2.20 review H, L5)
+            try { Save-SitRingState -Account $acct -Ring $ring -RingSource $rs.RingSource -Why $rs.Why -Auth $auth } catch { Write-SitLog "ring-state.json not written: $(("$_" -split "`n")[0])" WARN }
+            Write-SitLog "Pro channel: ring $ring ($($rs.RingSource): $($rs.Why))" $(if ($rs.RingSource -eq 'record') { 'OK' } else { 'WARN' })
+            # "Update now" (UPDATE-NOW): Invardia's LIVE signal, read fresh every run. A forced update is attempted only while
+            # that signal is forced (a cancel or expiry at Invardia ends it), once per run, at most 4 attempts for one signal;
+            # a finished one (final) is not repeated. Everything else is the normal pull. The report is the watcher's next
+            # heartbeat (releases/update-state.json).
+            $sig = $null
+            try { $sig = Get-SitUpdateSignal -Key "$(Get-SitKeyVaultSecret -VaultName $kv -Name 'invardia-install-key' -Auth $auth)".Trim() }
+            catch { $failed++; Write-SitLog "update signal: $($_.Exception.Message)" ERROR }
+            $force = $null; $attempt = 1
+            if ($sig -and $sig.PSObject.Properties['force'] -and $sig.force -eq $true -and "$($sig.scope)" -eq 'environment') {
+                $id = "$($sig.raisedAt)|$($sig.version)"
+                $u = $null; try { $ub = Get-SitBlob -Account $acct -Container releases -Name 'update-state.json' -Auth $auth; if ($ub) { $u = $ub.Content | ConvertFrom-Json } } catch { }
+                if ($u -and "$($u.id)" -eq $id -and $u.final) { Write-SitLog "update now: the forced update to $($sig.version) is done ($($u.lastResult): $($u.reason)) - the normal pull" }
+                else { $force = $sig; if ($u -and "$($u.id)" -eq $id) { $attempt = [int]$u.attempt + 1 } }
+            }
+            if ($force) {
+                $fr = Invoke-SitForcedUpdate -Account $acct -VaultName $kv -Ring $ring -Signal $force -Attempt $attempt -ResourceGroupId $rgId -JobList $list -Auth $auth -Audit ${function:Audit} -OwnJobs $ownJobs
+                if ($fr.lastResult -ne 'updated' -and $fr.final) { $failed++ }
+            } else {
+                if ($sig) { Write-SitLog "update now: $($sig.version) asked by $($sig.by) ($($sig.scope)) - pulling now" }
+                Invoke-SitProPull -Account $acct -VaultName $kv -Ring $ring -Auth $auth -Audit ${function:Audit} | Out-Null
+            }
         }
     } catch { $failed++; Write-SitLog "Pro channel: $($_.Exception.Message)" ERROR }
 } else { $failed++; Write-SitLog 'Pro channel: no vault known (SIT_KEYVAULT) - this install gets no updates' ERROR }

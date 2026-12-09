@@ -150,7 +150,7 @@ Save-Record; Sync-Azure
 # ---- tasks ------------------------------------------------------------------------------------------------------
 $deadline = $start.AddMinutes([int]$job.timeoutMinutes)
 $results = [System.Collections.Generic.List[object]]::new()
-$final = 'Succeeded'; $finalExit = 0; $msg = ''; $failKind = ''   # FailKind: secret = a job secret not readable (the uplink's sit-run-0007)
+$final = 'Succeeded'; $finalExit = 0; $msg = ''; $failKind = ''; $errDetail = ''   # FailKind: secret = a job secret not readable (the uplink's sit-run-0007), platform-5xx = Key Vault answered 5xx (sit-run-0008); ErrorDetail = the deciding error (UPLINK-CAUSES-1238)
 $findings = [System.Collections.Generic.List[string]]::new()   # "ACTION REQ:" lines (Get-SitFinding) - the run stays green, the watcher mails them
 $peakWs = 0L; $cpu = 0.0
 $pwshExe = Join-Path $PSHOME 'pwsh.exe'
@@ -161,7 +161,8 @@ $secretEnv = @{}; $script:mask = [System.Collections.Generic.List[string]]::new(
 foreach ($s in @($policy.secrets)) {
     if (-not $s) { continue }
     try { $v = Get-SitKeyVaultSecret -VaultName $s.vault -Name $s.name; $secretEnv[$s.env] = $v; if ("$v".Length -ge 4) { $script:mask.Add("$v") } }
-    catch { Write-RunnerLog "secret $($s.vault)/$($s.name) could not be read with this server's identity: $($_.Exception.Message)" 'ERROR'; $final = 'Failed'; $finalExit = 1; if (Test-SitKeyVaultRefusal "$($_.Exception.Message)") { $failKind = 'secret' }   # only Key Vault's own refusal is the customer's configuration; a token / network / 5xx error stays a plain failure (reviews 2026-11-30)
+    catch { Write-RunnerLog "secret $($s.vault)/$($s.name) could not be read with this server's identity: $($_.Exception.Message)" 'ERROR'; $final = 'Failed'; $finalExit = 1; if (Test-SitKeyVaultRefusal "$($_.Exception.Message)") { $failKind = 'secret' } elseif (Test-SitPlatform5xx "$($_.Exception.Message)") { $failKind = 'platform-5xx' }   # only Key Vault's own refusal is the customer's configuration; Key Vault's own 5xx after the retries = platform-5xx (UPLINK-CAUSES-1238); a token / network error stays a plain failure (reviews 2026-11-30)
+        $errDetail = "$($_.Exception.Message)"
         $msg = "secret $($s.vault)/$($s.name) not readable" }
 }
 if ($secretEnv.Count) { Write-RunnerLog "$($secretEnv.Count) secret(s) handed to the task as environment variables: $(@($secretEnv.Keys) -join ', ') (values masked)" }
@@ -317,7 +318,7 @@ foreach ($t in @($job.tasks)) {
 
 # ---- finish -----------------------------------------------------------------------------------------------------
 $end = Get-Date
-$rec.Status = $final; $rec.ExitCode = $finalExit; $rec.EndUtc = $end.ToUniversalTime(); if ($failKind) { $rec.FailKind = $failKind }
+$rec.Status = $final; $rec.ExitCode = $finalExit; $rec.EndUtc = $end.ToUniversalTime(); if ($failKind) { $rec.FailKind = $failKind }; if ($errDetail) { $rec.ErrorDetail = Hide $errDetail }
 $rec.DurationSec = [int]($end - $start).TotalSeconds; $rec.CurrentTask = ''
 $rec.TaskResults = ($results | ConvertTo-Json -Depth 4 -Compress -AsArray)
 $rec.PeakWorkingSetMB = [int]($peakWs / 1MB); $rec.CpuSec = [math]::Round($cpu, 1); $rec.Message = $msg
