@@ -1,0 +1,17 @@
+{
+  "version": "1.2.40",
+  "date": "2026-12-09",
+  "type": "fix-only",
+  "summary": "The security image update job no longer fails when the registry's OS check is slow.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "A slow OS check no longer fails",
+      "text": "The security image update job now waits for the registry's OS check until it ends. A check still running is decided on its next check, at most three times; then it is reported as an error."
+    },
+    {
+      "title": "When your installation gets this fix",
+      "text": "The image update job in your installation is updated by the next security image update or the next installer run. Until then it keeps working as before."
+    }
+  ]
+}

@@ -3,6 +3,9 @@
 > What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
 > [docs/DESIGN.md](docs/DESIGN.md).
 
+## 1.2.40 - 2026-12-09
+- **A slow OS check no longer fails the security image update job:** the job now starts the registry's operating-system check for every image side by side and waits for each until it ends (at most 11 minutes). A check that is still running is decided on the job's next check - it reads the same check again instead of starting a new one, and never reads it as "nothing to update"; the images whose Microsoft base moved are updated meanwhile, only the undecided image waits. A check still undecided after three tries, or a check that really fails, is reported as an error. Your installation's image update job gets this change with the next security image update or the next installer run; until then it works as before.
+
 ## 1.2.39 - 2026-12-09
 - **Database statistics kept fresh on every table:** the statistics refresh now runs through one approved database procedure that reads every ScheduleIT table and refreshes only the statistics more than 10 % out of date - sampled, bounded in time, never failing a run. The update job runs it once a day and after it purges old audit rows; the command job runs it after it collects directory data. Your installation gets the procedure at the next installer run; until then the refresh is skipped with one warning.
 - **An alert when Invardia stays busy:** when Invardia answers "busy" for more than 2 hours in a row (8 update runs), the update job writes an alert line. The run itself is still not failed.
