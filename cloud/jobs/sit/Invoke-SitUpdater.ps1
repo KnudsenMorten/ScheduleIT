@@ -28,14 +28,16 @@ if ((Test-SitSqlStore) -and (Test-Path (Join-Path $sqlDir 'grants.json'))) {
         if (@(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sit.usp_ApplyGrant') AS id")[0].id) { $s = Update-SitSchema -SqlDir $sqlDir -Auth $auth; if ($s -notmatch 'already applied') { Write-SitLog $s OK } }
     } catch { Write-SitLog "schema update: $($_.Exception.Message)" WARN }
 }
-# SQL-STATS (framework §12.27; SQL-STATS-1238, lane l38e; ScheduleIT.SqlStatsRefresh.ps1): the stale statistics of schema
-# sit refreshed - only those with more than 10 % of their rows changed, sampled, bounded, never failing this run. The
-# updater holds ALTER ON SCHEMA::sit (its DDL right, 003-updater-ddl.sql), which UPDATE STATISTICS needs: no new right.
+# SQL-STATS (framework §12.27; SQL-STATS-1238, lanes l38e + l39e; ScheduleIT.SqlStatsRefresh.ps1): the stale statistics of
+# schema sit refreshed - only those with more than 10 % of their rows changed, sampled, bounded, never failing this run -
+# through ONE procedure, sitstats.usp_RefreshStatistics (owner decision 7469e135: EXECUTE for sit_updater and
+# sit_commands; deploy/sql/006-refresh-statistics.sql). The updater runs no UPDATE STATISTICS itself (its ALTER ON
+# SCHEMA::sit is its DDL right only). Before the installer's SQL step has added the procedure: a no-op with one WARN.
 # At run start, the whole pass when the last one is more than a day old (releases/stats-refresh.json); after the audit
 # purge below, the audit table's.
 $statsRefresh = { param([string[]]$Tables, [string]$When)
     Invoke-SitStatsRefresh -Tables $Tables -When $When -Identity 'id-sit-updater' -DryRun:(Test-SitDryRun) -Log { param($l, $m) Write-SitLog $m $l } `
-        -Query { param($s, $p) Invoke-SitSql -Auth $auth -Query $s -Parameters $p } -Exec { param($s) Invoke-SitSql -Auth $auth -NonQuery -Retries 1 -Query $s }
+        -Query { param($s, $p) Invoke-SitSql -Auth $auth -Retries 1 -Query $s -Parameters $p }
 }
 if (Test-SitSqlStore) {
     try {
@@ -350,6 +352,10 @@ try {
 # releases/live-rights-state.json, which the watcher reports (heartbeat setupSteps; the setup report). Every run (every 15 min)
 # since 1.2.38 (framework RIGHTS-1.8 "every updater run"). A customer install gets the rights at its next installer
 # run: until then a 403 is reported as the right missing - never a failed run; nothing here ever fails the run.
+# B-L2 (lane l39d): the read's own time cap - 120 s. The run limit is 10 min (SIT_TIMEOUT_MIN); Get-SitRetryBudget keeps a
+# 180 s reserve and gives the Invardia calls at most 240 s, which leaves ~180 s for everything before them - the rights read
+# may take 120 s of that (a normal read is a few dozen GET calls, well under it).
+$script:SitLiveRightsMaxSec = 120
 try {
     # 1.2.35 LIVE-RIGHTS-VENDOR-FILE: the VENDOR's install (no SIT_CHANNEL - it is set for every customer install, pro or
     # community) is judged against the FULL rights file (its vendor-only roles, the 'customer installs' marks); a release
@@ -380,7 +386,11 @@ try {
     # (Get-SitLiveRightsReport) - else one summary line, so the log and the finding mails do not grow per run.
     $lr = Invoke-SitLiveRightsRead -ResourceGroupId $rgId -Rights $liveRights -RightsHash $rightsHash -Customer:$lrCustomer -VaultName "$kv" `
         -SqlServerName $(if ("$env:SIT_SQL" -match '^([a-z0-9-]+)\.database\.windows\.net/') { $Matches[1] } else { '' }) -NoSql:(-not (Test-SitSqlStore)) `
-        -IdentityNames $installIds -InstallAppIds @(ConvertFrom-SitKeepAudited "$env:SIT_KEEP_AUDITED") -Auth $auth
+        -IdentityNames $installIds -InstallAppIds @(ConvertFrom-SitKeepAudited "$env:SIT_KEEP_AUDITED") -Auth $auth -MaxSec $script:SitLiveRightsMaxSec
+    # 1.2.38 review B-L2 (lane l39d): the read has its OWN time cap ($script:SitLiveRightsMaxSec), so a slow read never spends
+    # the Retry-After budget of the Invardia calls below (Get-SitRetryBudget is what is left of the run limit). A capped read
+    # keeps the last complete record (no 'not read' identities reported for a read that was only cut short).
+    if ($lr.Capped -and $lrPrev) { foreach ($l in @($lr.Lines | Where-Object { $_.Text -match 'time cap' })) { Write-SitLog $l.Text $l.Level }; throw 'stopped at its time cap - the last complete result stays' }
     $lrRep = Get-SitLiveRightsReport -Read $lr -Previous $lrPrev
     if ($lrRep.Full) {
         Write-SitLog $lrUsed $lrUsedLevel
@@ -536,6 +546,14 @@ elseif ($kv) {
         }
     } catch { $failed++; Write-SitLog "Pro channel: $($_.Exception.Message)" ERROR }
 } else { $failed++; Write-SitLog 'Pro channel: no vault known (SIT_KEYVAULT) - this install gets no updates' ERROR }
+# 1.2.38 review A-L2 (lane l39d): the runs in a row whose check ended 'waiting' because Invardia stayed busy - an ALERT line
+# past 8 runs (2 h; Step-SitBusyStreak says why 8), the streak kept in releases/invardia-busy.json. Never fails the run.
+try {
+    $bsPrev = $null; try { $bsb = Get-SitBlob -Account $acct -Container releases -Name 'invardia-busy.json' -Auth $auth; if ($bsb -and "$($bsb.Content)".Trim()) { $bsPrev = $bsb.Content | ConvertFrom-Json } } catch { }
+    $bs = Step-SitBusyStreak -Previous $bsPrev -Busy (Get-SitInvardiaRetryState).Busy
+    if ($bs.Line) { Write-SitLog $bs.Line.Text $bs.Line.Level }
+    if ($bs.State.runs -gt 0 -or ($bsPrev -and [int]"$($bsPrev.runs)" -gt 0)) { Set-SitBlob -Account $acct -Container releases -Name 'invardia-busy.json' -Content ($bs.State | ConvertTo-Json -Compress) -Auth $auth | Out-Null }
+} catch { Write-SitLog "Invardia busy streak: not kept this run ($(("$($_.Exception.Message)" -split "`n")[0]))" WARN }
 
 # ---- a CUSTOMER install's image-only security release (1.2.23; SEC-PATCH-PIPELINE-1 points 2-3, SEC-LANE-1 G5, IMAGE-30MIN-1,
 # SEC-AUTO-UPDATE-1; Invardia ruling 2026-12-05) - every run, right after the pull above. This job rebuilds nothing and holds

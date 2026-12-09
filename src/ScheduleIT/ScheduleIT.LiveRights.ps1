@@ -522,16 +522,22 @@ function Invoke-SitLiveRightsRead {
        and its group's members (GroupMember.Read.All). A 403 is the read right missing ('denied'), never a failure.
        -Rights: the rights file the install runs. -Customer: a customer install. -IdentityNames: name -> client id
        (ConvertFrom-SitIdentityNames). -> New-SitLiveRightsState's record (with -RightsHash) and Lines [ { Text; Level } ];
-       the summary line names the read's cost (GET calls, seconds) - it runs every 15 min, so it must stay cheap. #>
+       the summary line names the read's cost (GET calls, seconds) - it runs every 15 min, so it must stay cheap.
+       -MaxSec (1.2.38 review B-L2, lane l39d): the read's OWN time cap - once it has run that long, every later GET is not
+       made (an 'error' read, never a failure) and the result says Capped = $true; the updater then keeps the last complete
+       record. The read runs before the Invardia calls, whose Retry-After budget is what is left of the run limit
+       (Get-SitRetryBudget), so an uncapped slow read could spend it. 0 = no cap. -Clock: a test seam (seconds so far). #>
     param([Parameter(Mandatory)][string]$ResourceGroupId, [Parameter(Mandatory)]$Rights, [Parameter(Mandatory)][string]$RightsHash, [switch]$Customer,
         [string]$VaultName = '', [string]$SqlServerName = '', [switch]$NoSql, [System.Collections.IDictionary]$IdentityNames = @{}, [string[]]$InstallAppIds = @(),
-        [hashtable]$Auth = @{ Kind = 'Auto' }, [datetime]$NowUtc = [datetime]::UtcNow)
+        [hashtable]$Auth = @{ Kind = 'Auto' }, [datetime]$NowUtc = [datetime]::UtcNow, [ValidateRange(0, 600)][int]$MaxSec = 0, [scriptblock]$Clock)
     $arm = 'https://management.azure.com'; $rg = $ResourceGroupId.TrimEnd('/')
     $lines = [System.Collections.Generic.List[object]]::new()
     $say = { param($t, $l = 'INFO') $lines.Add([pscustomobject]@{ Text = $t; Level = $l }) }
-    $cost = @{ Gets = 0; Clock = [Diagnostics.Stopwatch]::StartNew() }
-    $get = { param($u) $cost.Gets++; Invoke-SitRest -Uri $u -Auth $Auth -MaxRetries 2 }
-    $all = { param($u) $cost.Gets++; @(Invoke-SitRest -Uri $u -Auth $Auth -All -MaxRetries 2) }
+    $cost = @{ Gets = 0; Clock = [Diagnostics.Stopwatch]::StartNew(); Capped = $false }
+    $secs = if ($Clock) { $Clock } else { { $cost.Clock.Elapsed.TotalSeconds } }
+    $cap = { if ($MaxSec -gt 0 -and (& $secs) -ge $MaxSec) { $cost.Capped = $true; throw "rights check: its time cap of $MaxSec s was reached - not read this run" } }
+    $get = { param($u) & $cap; $cost.Gets++; Invoke-SitRest -Uri $u -Auth $Auth -MaxRetries 2 }
+    $all = { param($u) & $cap; $cost.Gets++; @(Invoke-SitRest -Uri $u -Auth $Auth -All -MaxRetries 2) }
     $at = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     # ---- the install's resources and identities (Reader on the resource group) ----
     $resRead = 'ok'; $res = @()
@@ -637,5 +643,6 @@ function Invoke-SitLiveRightsRead {
     $state = New-SitLiveRightsState -CheckedUtc $NowUtc -RightsHash $RightsHash -Identities @($results) -KeyVault $kvSteps -SqlAdmin $sqlA -InstallKind $(if ($Customer) { 'customer' } else { 'vendor' })
     $n = @{ ok = @($results | Where-Object state -eq 'ok').Count; missing = @($results | Where-Object state -eq 'missing').Count; unknown = @($results | Where-Object state -eq 'unknown').Count }
     & $say "rights check: $($results.Count) identities read - $($n.ok) ok, $($n.missing) missing, $($n.unknown) not read; Key Vault: $(@($kvSteps | ForEach-Object { "$($_.key) $($_.state)" }) -join ', '); SQL admin: $($sqlA.Step.state) ($($cost.Gets) GET calls, $([math]::Round($cost.Clock.Elapsed.TotalSeconds, 1)) s)" $(if ($n.missing -or @($results | Where-Object { $_.never.Count }).Count) { 'WARN' } else { 'OK' })
-    [pscustomobject]@{ State = $state; Lines = @($lines) }
+    if ($cost.Capped) { & $say "rights check: stopped at its time cap of $MaxSec s after $($cost.Gets) GET calls - the rest is read on the next run; the last complete result stays reported" 'WARN' }
+    [pscustomobject]@{ State = $state; Lines = @($lines); Capped = [bool]$cost.Capped }
 }

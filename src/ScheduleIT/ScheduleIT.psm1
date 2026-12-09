@@ -1829,7 +1829,7 @@ function Get-SitHeartbeatResend {
 . (Join-Path $PSScriptRoot 'ScheduleIT.Environment.ps1')   # ENV-NAME-MASTER + MAIL-3 / MAIL-ENV: the environment's name, every mail's format   # SECAUDIT-1a 4b / SUPPORT-ACCESS-1: the Support app's level, request, open / close
 . (Join-Path $PSScriptRoot 'ScheduleIT.LiveRights.ps1')    # RIGHTS-1.8 / SECURITY-BASELINE-1 / SEC-10 / SQL-ADMIN-GROUP G5a: the updater's daily rights check (1.2.33)
 . (Join-Path $PSScriptRoot 'ScheduleIT.Health.ps1')        # HEALTH-ALL-1 + GUARD-1 (1.2.35): the uplink Kinds 'health' and 'guard'
-. (Join-Path $PSScriptRoot 'ScheduleIT.SqlStatsRefresh.ps1')   # SQL-STATS-1238 (lane l38e): statistics async + the stale-only refresh
+. (Join-Path $PSScriptRoot 'ScheduleIT.SqlStatsRefresh.ps1')   # SQL-STATS-1238 (lanes l38e / l39e): statistics async + the stale-only refresh procedure
 
 Export-ModuleMember -Function Test-SitPackage, Test-SitPackageManifest, Get-SitManifestProfile, Test-SitScriptText, Get-SitPackageHash, Get-SitFileSha256,
     New-SitPackageFromScript, Get-SitModuleFamily, Get-SitModuleFamilies,
@@ -1862,13 +1862,13 @@ Export-ModuleMember -Function Get-SitFeatureTable, ConvertTo-SitCanonicalJson, C
     Get-SitServerUse, Read-SitEditionSummary, Get-SitEditionNow, Publish-SitEdition, Get-SitHeartbeatLicenceId, Get-SitHeartbeatLicence, Test-SitEditionRepublish, Get-SitUpdateSource, Select-SitCommunityOffer,
     Test-SitEditionGates, Test-SitAlertPolicyApplies, Get-SitLicenceCheck, New-SitEditionUnreadable, Test-SitWaitingForLicence, Get-SitCommunityChannel
 # SIT-CUSTOMER-INSTALL-1 (ScheduleIT.Release.ps1): the Pro install package and the licence knock + install-key claim (UPLINK)
-Export-ModuleMember -Function Test-SitFullTree, Test-SitFeaturesVersion,Get-SitInstallPackage, ConvertTo-SitInstallPackageError, Hide-SitInstallKey, Read-SitLicenceText, ConvertTo-SitUplinkError, Invoke-SitLicenceKnock, Resolve-SitUplinkKey, Get-SitBackOfficeVersion
+Export-ModuleMember -Function Test-SitFullTree, Test-SitFeaturesVersion,Get-SitInstallPackage, ConvertTo-SitInstallPackageError, Get-SitInstallReleaseVerdict, Hide-SitInstallKey, Read-SitLicenceText, ConvertTo-SitUplinkError, Invoke-SitLicenceKnock, Resolve-SitUplinkKey, Get-SitBackOfficeVersion
 # 1.2.31 (p) (ScheduleIT.Release.ps1): the licence's renewal and re-issue once the install key is held
 Export-ModuleMember -Function Invoke-SitLicenceRenewal, Get-SitLicenceRenewalDue, ConvertFrom-SitUplinkSupersededBy, Get-SitLicenceFileSha256, ConvertTo-SitKnockEdition, Read-SitSupersededHint, Save-SitSupersededHint
 # RING-AUTHORITY-1 (ScheduleIT.Release.ps1): the ring from Invardia's record, the own ring as the fallback; the heartbeat's ring
 Export-ModuleMember -Function Resolve-SitUpdateRing, Save-SitRingState, Read-SitRingState, Read-SitPullState, Save-SitPullOutcome
 # UPDATE-RETRY-AFTER-1 (ScheduleIT.Release.ps1): every Invardia call of the updater honours 503 / 429 + Retry-After
-Export-ModuleMember -Function Reset-SitInvardiaRetry, Get-SitInvardiaRetryState, Get-SitRetryBudget, ConvertFrom-SitRetryAfter, Get-SitAnswerRetryAfter, Invoke-SitInvardiaCall, Get-SitLicenceBackoffSec
+Export-ModuleMember -Function Reset-SitInvardiaRetry, Get-SitInvardiaRetryState, Get-SitRetryBudget, ConvertFrom-SitRetryAfter, Get-SitAnswerRetryAfter, Invoke-SitInvardiaCall, Get-SitLicenceBackoffSec, Limit-SitStoredBackoff, Step-SitBusyStreak
 # 1.2.23 (ScheduleIT.ImagePatch.ps1 + Release.ps1): the image-only release step of the updater
 Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, ConvertTo-SitImagePruneKey, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
 # SIT-CUSTOMER-INSTALL-1 part D (ScheduleIT.Support.ps1): the support grant path (SECAUDIT-1a 4b, SUPPORT-ACCESS-1)
@@ -1907,5 +1907,6 @@ Export-ModuleMember -Function ConvertTo-SitRedactedText, Get-SitRightsWindowHour
 Export-ModuleMember -Function New-SitHealthSource, Get-SitHealthSources, Step-SitHealthState, New-SitUplinkHealth, Get-SitGuardTrips, Get-SitGuardRecords
 # lane l38f (UPLINK-CAUSES-1238 / UPDATE-NOW point 7): the Reports item's bounded Detail, a force-stopped run's record (ScheduleIT.Signal.ps1)
 Export-ModuleMember -Function Get-SitRunDetail, New-SitForceStoppedRun, New-SitStartRefusedRun
-# 1.2.38 (lane l38e, ScheduleIT.SqlStatsRefresh.ps1): SQL-STATS-1238 - AUTO_UPDATE_STATISTICS_ASYNC + the stale-only refresh
-Export-ModuleMember -Function Get-SitStatsRefreshQuery, Get-SitStatsRefreshStatement, ConvertTo-SitStatsRefreshPlan, Test-SitStatsRefreshDue, ConvertTo-SitStatsRefreshRecord, Invoke-SitStatsRefresh
+# 1.2.38 (lane l38e) + 1.2.39 (lane l39e, owner decision 7469e135; ScheduleIT.SqlStatsRefresh.ps1): SQL-STATS-1238 - the stale-only
+# refresh through sitstats.usp_RefreshStatistics
+Export-ModuleMember -Function Get-SitStatsRefreshCall, ConvertFrom-SitStatsRefreshRows, Test-SitStatsRefreshDue, ConvertTo-SitStatsRefreshRecord, Invoke-SitStatsRefresh

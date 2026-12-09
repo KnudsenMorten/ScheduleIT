@@ -44,6 +44,9 @@ $auth = (Get-SitInstallAuth -Profile $inst -Reason $Reason).Auth
 # -Channel or the facts' communityChannel override, else Invardia's API)
 # the pull's own work folder: unique to this run (1.2.29: two installs at once never share %TEMP%\sit-pro-pull), removed at the end
 $work = New-SitTempPath -Prefix "sit-pro-pull-$($inst.Name)"
+# 1.2.38 review B-L1 (lane l39d): a new check - the busy mark of an earlier call in this session cleared and the wait budget
+# set (UPDATE-RETRY-AFTER-1), as the updater does at the start of every run
+Reset-SitInvardiaRetry
 $pull = if ($inst.Channel -eq 'community') {
     $cu = Get-SitCommunityChannel $(if ($Channel) { $Channel } elseif ($base.PSObject.Properties['communityChannel']) { "$($base.communityChannel)" } else { '' })
     { Invoke-SitProPull -Source community -CommunityUrl $cu -Account $base.storageAccount -VaultName $base.keyVault -Ring $inst.Ring -Auth $auth -WorkDir $work }
@@ -52,8 +55,8 @@ $pull = if ($inst.Channel -eq 'community') {
 }
 try { $r = Invoke-SitStorageRightWait -Action $pull -What "install '$($inst.Name)': the release into its storage" }
 finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
-switch ($r) {
-    'applied-new' { Write-SitLog "install '$($inst.Name)': the signed ring $($inst.Ring) release is in its storage" OK }
-    'applied' { Write-SitLog "install '$($inst.Name)': the signed ring $($inst.Ring) release was already in its storage" OK }
-    default { throw "install '$($inst.Name)': no signed release for ring $($inst.Ring) ($r) - nothing to deploy the cloud jobs from yet" }
-}
+# B-L1 (lane l39d): every outcome in plain words (Get-SitInstallReleaseVerdict) - 'ahead' (a newer signed release is in its
+# storage already) goes on; waiting / unparseable / held / none stop with what to do, never "no signed release" for all
+$v = Get-SitInstallReleaseVerdict -Result "$r" -Install $inst.Name -Ring $inst.Ring
+if (-not $v.Ok) { throw $v.Text }
+Write-SitLog $v.Text $v.Level

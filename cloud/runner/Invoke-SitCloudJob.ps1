@@ -156,11 +156,11 @@ $rec.ExitCode = $code; $rec.EndUtc = $end.ToUniversalTime(); $rec.DurationSec = 
 $rec.CpuSec = [math]::Round($p.TotalProcessorTime.TotalSeconds, 1)
 $rec.TaskResults = (@(@{ name = 'main'; status = $rec.Status; exitCode = $code; durationSec = $rec.DurationSec }) | ConvertTo-Json -Compress -AsArray)
 if ($code -ne 0) { $rec.Message = "exit $code" }
-# UPLINK-CAUSES-1238: a run that did not succeed keeps its deciding error line; a FAILED run whose deciding line is Azure's
-# own 5xx answer after the retries (Invoke-SitRest / Storage -> HTTP 5nn from an Azure host) is FailKind platform-5xx
-# (sit-run-0008) - decided from that line, never guessed
+# UPLINK-CAUSES-1238: a run that did not succeed keeps its deciding error line (ErrorDetail). 1.2.38 review A-L4 (lane l39d):
+# FailKind platform-5xx is decided ONLY from an exception of the runner's own helpers (the start failures above, through
+# Get-StartFailKind; the shared runner's catch; the server runner's Key Vault read) - never from a line the JOB printed: a
+# job's output is the job's own text (it may print any "HTTP 503" it likes), so a failed job stays job-failed (sit-run-0001).
 if ($rec.Status -ne 'Succeeded' -and $script:lastErr) { $rec.ErrorDetail = $script:lastErr }
-if ($rec.Status -eq 'Failed' -and (Test-SitPlatform5xx $script:lastErr)) { $rec.FailKind = 'platform-5xx' }
 $rec.Findings = $findings.Count; $rec.FindingsHash = Get-SitFindingsHash $findings.ToArray()
 if ($findings.Count) { $rec.Message = (@("$($findings.Count) finding(s) need action: $($findings[0])") + @($rec.Message | Where-Object { $_ })) -join ' - ' }
 Out ('[{0}] [{1}] [scheduleit] run {2} finished: {3} in {4} s' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $(if ($code -eq 0) { 'OK' } else { 'ERROR' }), $runId, $rec.Status, $rec.DurationSec)

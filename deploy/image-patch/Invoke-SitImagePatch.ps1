@@ -281,6 +281,15 @@ function ConvertTo-SitReleasePruneTag([string]$TaskId, $Report) {
     if ($s.Length -gt 256) { $s = $p + "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted);more" }
     $s
 }
+function Resolve-SitReleasePruneCountsTag([string]$TaskId, $Report, [AllowEmptyString()][string]$Existing = '', [switch]$Keep) {
+    # B-L3 (lane l39d): the sit-patch-prune-counts tag for one release, beside sit-patch-prune (pure): 'v=<rel-id>;' + the
+    # counts (ConvertTo-SitPruneCountsTag; nothing after the ';' = none or not known yet). The same rules as the totals:
+    # this run's report wins, a record written again for a done release keeps the counts already there for THAT release.
+    $p = "v=$TaskId;"
+    if ($Report) { return ($p + (ConvertTo-SitPruneCountsTag $Report)) }
+    if ($Keep -and "$Existing" -like "$p*") { return "$Existing" }
+    $p
+}
 function Get-SitPatchWakeKind {
     <# Pure. The manifest kind a wake must carry: the install's OWN channel (SIT_CHANNEL, written by the image patch deploy) -
        'community' at a Community install, else 'code' (a Pro install, the vendor's, or a job deployed before 1.2.32 without
@@ -451,15 +460,24 @@ function New-SitImagePruneReport {
 }
 function ConvertTo-SitPruneTag($Report) {
     # the report on ONE resource tag (<= 256 characters), read by the updater (ScheduleIT.ImagePatch.ps1 ConvertFrom-SitPruneTag):
-    # d=<done 1|0>;x=<deleted>;<repo>=<before>/<kept>/<children>/<deleted>/<left>[/<unlocked>/<failedCount>][!];...
-    # ('!' = a kept image missing). The two counts of IMAGE-PRUNE amended 2026-12-08 (lane l38d) only when one is not 0, so a
-    # clean prune's tag is the same text an older updater reads.
+    # d=<done 1|0>;x=<deleted>;<repo>=<before>/<kept>/<children>/<deleted>/<left>[!];...  ('!' = a kept image missing).
+    # 1.2.38 review B-L3 (lane l39d): ALWAYS the 1.2.37 form - a 1.2.37 updater's regex ('^(sit-[a-z0-9-]+)=(\d+)/(\d+)/(\d+)/
+    # (\d+)/(\d+)(!?)$') drops a repository entry with more numbers, so the two counts of IMAGE-PRUNE amended 2026-12-08
+    # (unlocked / failedCount, lane l38d) travel on their own tag (ConvertTo-SitPruneCountsTag, sit-patch-prune-counts).
     $s = "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted)"
     foreach ($r in @($Report.repos)) {
-        $u = if ($r.Contains('unlocked')) { [int]$r.unlocked } else { 0 }; $fc = if ($r.Contains('failedCount')) { [int]$r.failedCount } else { 0 }
-        $s += ";$($r.repo)=$($r.before)/$($r.kept)/$($r.children)/$($r.deleted)/$($r.left)$(if ($u -or $fc) { "/$u/$fc" })$(if ($r.failed) { '!' })"
+        $s += ";$($r.repo)=$($r.before)/$($r.kept)/$($r.children)/$($r.deleted)/$($r.left)$(if ($r.failed) { '!' })"
     }
     if ($s.Length -gt 256) { $s = "d=$(if ($Report.done) { 1 } else { 0 });x=$($Report.deleted);more" }
+    $s
+}
+function ConvertTo-SitPruneCountsTag($Report) {
+    # B-L3 (lane l39d): the amended rule's two per-repository counts on their OWN tag (pure): '<repo>=<unlocked>/<failedCount>;...'
+    # for each repository where one is not 0; '' when none (a 1.2.37 updater never reads this tag). Over 256 characters: 'more'.
+    $s = @(foreach ($r in @($Report.repos)) {
+            $u = if ($r.Contains('unlocked')) { [int]$r.unlocked } else { 0 }; $fc = if ($r.Contains('failedCount')) { [int]$r.failedCount } else { 0 }
+            if ($u -or $fc) { "$($r.repo)=$u/$fc" } }) -join ';'
+    if ($s.Length -gt 240) { $s = 'more' }
     $s
 }
 function Merge-SitKeepSet {
@@ -1584,7 +1602,9 @@ function Set-SitReleaseRecord([string]$TaskId, [string]$State, [string]$Why, [sw
             # the version / sequence of THE RECORDED release, never the current wake's (product review round 2, F2): a left-over
             # release proven in this run is recorded with its own version and no sequence
             'sit-patch-release-version' = (ConvertFrom-SitPatchTaskId $TaskId); 'sit-patch-release-seq' = $(if ($TaskId -eq $script:tid) { "$($script:PatchSequence)" } else { '' })
-            'sit-patch-prune' = (Resolve-SitReleasePruneTag $TaskId $(if ($script:PruneReport -and $script:PruneFor -eq $TaskId) { $script:PruneReport } else { $null }) -Existing $(if ($u.tags -and $u.tags.PSObject.Properties['sit-patch-prune']) { "$($u.tags.'sit-patch-prune')" } else { '' }) -Keep:$KeepPrune) }
+            'sit-patch-prune' = (Resolve-SitReleasePruneTag $TaskId $(if ($script:PruneReport -and $script:PruneFor -eq $TaskId) { $script:PruneReport } else { $null }) -Existing $(if ($u.tags -and $u.tags.PSObject.Properties['sit-patch-prune']) { "$($u.tags.'sit-patch-prune')" } else { '' }) -Keep:$KeepPrune)
+            # B-L3 (lane l39d): the unlocked / failed counts on their own tag, so sit-patch-prune stays what a 1.2.37 updater reads
+            'sit-patch-prune-counts' = (Resolve-SitReleasePruneCountsTag $TaskId $(if ($script:PruneReport -and $script:PruneFor -eq $TaskId) { $script:PruneReport } else { $null }) -Existing $(if ($u.tags -and $u.tags.PSObject.Properties['sit-patch-prune-counts']) { "$($u.tags.'sit-patch-prune-counts')" } else { '' }) -Keep:$KeepPrune) }
         Set-Image 'jobs' 'caj-sit-updater' $img $t $img
     } catch { $e = (("$($_.Exception.Message)") -split "`n")[0]; Say "the release record could NOT be written on caj-sit-updater: $e"; throw "the release record could not be written: $e" }
 }

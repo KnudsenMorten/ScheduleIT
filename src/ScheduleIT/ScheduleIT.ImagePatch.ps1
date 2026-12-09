@@ -52,13 +52,17 @@ function ConvertFrom-SitReleaseRecord {
     $get = { param($k) if ($Tags -is [System.Collections.IDictionary]) { if ($Tags.Contains($k)) { "$($Tags[$k])" } } elseif ($Tags -and $Tags.PSObject.Properties[$k]) { "$($Tags.$k)" } }
     $r = "$(& $get 'sit-patch-release')"
     if ($r -notmatch '^(rel-[0-9-]{7,40});(running|released|rolledback|failed)$') { return $null }
-    [pscustomobject]@{ TaskId = $Matches[1]; State = $Matches[2]; Why = "$(& $get 'sit-patch-release-why')"; At = "$(& $get 'sit-patch-release-at')"; Prune = (ConvertFrom-SitPruneTag "$(& $get 'sit-patch-prune')") }
+    [pscustomobject]@{ TaskId = $Matches[1]; State = $Matches[2]; Why = "$(& $get 'sit-patch-release-why')"; At = "$(& $get 'sit-patch-release-at')"; Prune = (ConvertFrom-SitPruneTag "$(& $get 'sit-patch-prune')" -Counts "$(& $get 'sit-patch-prune-counts')") }
 }
 function ConvertFrom-SitPruneTag {
     <# the job's sit-patch-prune tag -> the imagePrune key of the update report (IMAGE-PRUNE point 5; the wire shape Invardia
        reads from PIM and SI): { done, deleted, repos: [ { repo, before, kept, children, deleted, left, failed } ] }; $null when
-       there is none (pure). 'd=1;x=7;sit-jobs=5/1/0/4/1;sit-web=3/1/1/2/1!' ('!' = a kept image missing in the read-back) #>
-    param([AllowEmptyString()][AllowNull()][string]$Tag)
+       there is none (pure). 'd=1;x=7;sit-jobs=5/1/0/4/1;sit-web=3/1/1/2/1!' ('!' = a kept image missing in the read-back)
+       -Counts (1.2.38 review B-L3, lane l39d): the job's sit-patch-prune-counts tag, 'v=<rel-id>;<repo>=<unlocked>/<failedCount>;...'
+       - the amended rule's two counts on their own tag, because a 1.2.37 updater's regex drops a repository entry that carries
+       them; read only when it names the same release as -Tag (or -Tag names none). The 1.2.38 job's form (the counts inside
+       -Tag after <left>) is still read. #>
+    param([AllowEmptyString()][AllowNull()][string]$Tag, [AllowEmptyString()][AllowNull()][string]$Counts = '')
     if (-not "$Tag".Trim()) { return $null }
     # 'v=<rel-id>;' = the release these totals belong to; 'pending' = its clean-up has no totals yet (product review round 2, F1)
     $o = [ordered]@{ done = $false; deleted = 0; repos = @(); for = ''; pending = $false }
@@ -71,6 +75,16 @@ function ConvertFrom-SitPruneTag {
         elseif ($p -match '^(sit-[a-z0-9-]+)=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)(?:/(\d+)/(\d+))?(!?)$') {
             $o.repos += [ordered]@{ repo = $Matches[1]; before = [int]$Matches[2]; kept = [int]$Matches[3]; children = [int]$Matches[4]; deleted = [int]$Matches[5]; left = [int]$Matches[6]; failed = $Matches[9] -eq '!'
                 unlocked = $(if ($Matches[7]) { [int]$Matches[7] } else { 0 }); failedCount = $(if ($Matches[8]) { [int]$Matches[8] } else { 0 }) }
+        }
+    }
+    if ("$Counts".Trim()) {
+        $cFor = ''; $cnt = @{}
+        foreach ($p in ("$Counts" -split ';')) {
+            if ($p -match '^v=(rel-[0-9-]{7,40})$') { $cFor = $Matches[1] }
+            elseif ($p -match '^(sit-[a-z0-9-]+)=(\d+)/(\d+)$') { $cnt[$Matches[1]] = @([int]$Matches[2], [int]$Matches[3]) }
+        }
+        if (-not $o.for -or $cFor -eq $o.for) {
+            foreach ($r in $o.repos) { if ($cnt.ContainsKey($r.repo)) { $r.unlocked = $cnt[$r.repo][0]; $r.failedCount = $cnt[$r.repo][1] } }
         }
     }
     $o

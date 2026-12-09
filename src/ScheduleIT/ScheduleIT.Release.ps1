@@ -37,6 +37,38 @@ function Reset-SitInvardiaRetry {
     $script:SitRetry = @{ BudgetSec = $BudgetSec; SpentSec = 0; Busy = ''
         Sleep = $(if ($Sleep) { $Sleep } else { { param($s) Start-Sleep -Seconds $s } }); Now = $(if ($Now) { $Now } else { { [datetime]::UtcNow } }) }
 }
+# 1.2.38 review A-L2 (lane l39d): an install that stays 'waiting' because Invardia stays busy (every run's check ended on a
+# 503 / 429, Get-SitInvardiaRetryState Busy) is said loudly after MORE THAN 8 runs in a row = 2 h at the updater's 15 minutes.
+# Why 8: Invardia's own deploy answers 503 + Retry-After 30 for minutes, not hours, so 1-2 busy runs are normal and are only a
+# WARN line each; a deploy plus a slow restart fits well inside 1 h; 2 h busy is beyond any planned window, and still finds a
+# stuck install the same morning (the owner reads the board by day). A longer limit hides a broken install for half a day.
+$script:SitBusyAlertRuns = 8
+$script:SitBusyStateBlob = 'invardia-busy.json'   # in the releases container (the updater writes, the watcher may read)
+function Step-SitBusyStreak {
+    <# Pure. One updater run's end: -Previous = the stored streak ({ runs; sinceUtc; lastWhy } or $null), -Busy = this run's
+       Get-SitInvardiaRetryState Busy ('' = Invardia answered). -> { State (to store); Alert ($true past -AlertAfter runs);
+       Line ($null or { Text; Level }) }. A run Invardia answered ends the streak (said once, OK). #>
+    param($Previous, [AllowEmptyString()][AllowNull()][string]$Busy = '', [datetime]$NowUtc = [datetime]::UtcNow, [int]$AlertAfter = $script:SitBusyAlertRuns)
+    $prev = 0; $since = ''
+    if ($Previous) {
+        $pr = if ($Previous -is [System.Collections.IDictionary]) { $Previous['runs'] } else { $Previous.runs }
+        $ps = if ($Previous -is [System.Collections.IDictionary]) { $Previous['sinceUtc'] } else { $Previous.sinceUtc }
+        $n = 0; if ([int]::TryParse("$pr", [ref]$n) -and $n -gt 0) { $prev = $n }
+        $since = if ($ps -is [datetime]) { $ps.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { "$ps" }
+    }
+    $now = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    if (-not "$Busy".Trim()) {
+        $line = if ($prev -gt 0) { [pscustomobject]@{ Text = "Invardia answers again - the update check ran after $prev busy run(s) in a row (since $since)"; Level = 'OK' } } else { $null }
+        return [pscustomobject]@{ State = [ordered]@{ runs = 0; sinceUtc = ''; lastWhy = ''; atUtc = $now }; Alert = $false; Line = $line }
+    }
+    $runs = $prev + 1
+    if (-not $since -or $prev -eq 0) { $since = $now }
+    $why = "$Busy".Trim(); if ($why.Length -gt 300) { $why = $why.Substring(0, 300) }
+    $alert = $runs -gt $AlertAfter
+    $text = if ($alert) { "ALERT: Invardia has been busy for $runs updater runs in a row (since $since; the limit is $AlertAfter runs = $([math]::Round($AlertAfter * 15 / 60, 1)) h) - no update check has finished since; updates wait until Invardia answers. Last: $why" }
+            else { "Invardia busy: run $runs in a row (since $since) - the update check ends 'waiting'; said loudly after $AlertAfter runs" }
+    [pscustomobject]@{ State = [ordered]@{ runs = $runs; sinceUtc = $since; lastWhy = $why; atUtc = $now }; Alert = $alert; Line = [pscustomobject]@{ Text = $text; Level = 'WARN' } }   # WARN: the run itself did not fail (the check waits); the ALERT word marks it
+}
 function Get-SitInvardiaRetryState {
     # this run's state: Busy ('' = Invardia has not said busy; else why the check ended), SpentSec, BudgetSec
     [pscustomobject]@{ Busy = "$($script:SitRetry.Busy)"; SpentSec = [int]$script:SitRetry.SpentSec; BudgetSec = [int]$script:SitRetry.BudgetSec }
@@ -84,6 +116,25 @@ function Get-SitLicenceBackoffSec {
        ($script:SitLicenceBackoffMaxSec); missing = 60 s (30 s raised to the floor), unreadable = 60 s. #>
     param([AllowNull()]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
     [int][math]::Min($script:SitLicenceBackoffMaxSec, [math]::Max(60, (ConvertFrom-SitRetryAfter -Value $Value -NowUtc $NowUtc -NoCap)))
+}
+function Limit-SitStoredBackoff {
+    <# Pure (changes only -State). A back-off time STORED in releases/licence-request.json (-Key retryAfterUtc /
+       renewRetryAfterUtc) is clamped ON READ to -NowUtc + 24 h ($script:SitLicenceBackoffMaxSec) - 1.2.38 review A-R2 (lane
+       l39d): a 1.2.37 updater stored the Retry-After uncapped (up to ~68 years for a hostile 2147483647 s), and the 1.2.38 cap
+       applies only to a NEW answer. The clamped time is written back into -State (the caller saves it), so the back-off then
+       ENDS 24 h later - a clamp that was not stored would be re-made every run and never expire. A time that cannot be read
+       is left as it is. -> $true when the state was changed. #>
+    param([Parameter(Mandatory)][hashtable]$State, [Parameter(Mandatory)][string]$Key, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not ($State.Contains($Key) -and "$($State[$Key])")) { return $false }
+    $v = $State[$Key]
+    $t = if ($v -is [datetime]) { $v.ToUniversalTime() } else {
+        $p = [datetime]::MinValue
+        if (-not [datetime]::TryParse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$p)) { return $false }
+        $p }
+    $max = $NowUtc.ToUniversalTime().AddSeconds($script:SitLicenceBackoffMaxSec)
+    if ($t -le $max) { return $false }
+    $State[$Key] = $max.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $true
 }
 function Get-SitAnswerRetryAfter {
     # the Retry-After of an answer: its RetryAfter (the -Http seams), else its Headers['Retry-After'] (Invoke-WebRequest); $null = none
@@ -137,6 +188,30 @@ function Get-SitInstallPackage {
     if ($r.PSObject.Properties['package'] -and $r.package) { $r = $r.package }
     foreach ($k in 'manifestB64', 'signature', 'keyId', 'downloadUrl') { if (-not "$($r.$k)") { throw "Invardia's install package answer has no $k" } }
     $r
+}
+function Get-SitInstallReleaseVerdict {
+    <# Pure. deploy/Set-SitInstallRelease.ps1's answer to Invoke-SitProPull's outcome (1.2.38 review B-L1, lane l39d) -> { Ok; Level;
+       Text }: Ok = the installer goes on (the cloud jobs are deployed from the release in the install's storage).
+         applied-new / applied  the ring's signed release is in its storage                                    Ok
+         ahead                  a NEWER signed release is in its storage already (a re-run after the updater
+                                took a later one); the offer is not installed and nothing is lost             Ok (WARN)
+         waiting                Invardia stayed busy (503 / 429 after its Retry-After) - run it again        stop
+         unparseable            a version that cannot be compared - nothing written; Invardia support         stop
+         held                   the release needs a manual step / a newer installed version first            stop
+         none / no-channel      nothing released to the ring (or no Community channel address) yet           stop #>
+    param([AllowEmptyString()][string]$Result, [Parameter(Mandatory)][string]$Install, [int]$Ring)
+    $o = { param($ok, $lvl, $t) [pscustomobject]@{ Ok = $ok; Level = $lvl; Text = "install '$Install': $t" } }
+    switch ("$Result") {
+        'applied-new' { & $o $true 'OK' "the signed ring $Ring release is in its storage" }
+        'applied' { & $o $true 'OK' "the signed ring $Ring release was already in its storage" }
+        'ahead' { & $o $true 'WARN' "its storage already holds a NEWER signed release than ring $Ring offers - it stays (the offer is older and not a signed rollback); the cloud jobs are deployed from the release it holds" }
+        'waiting' { & $o $false 'ERROR' "Invardia is busy (it answered 503 / 429 after waiting its Retry-After) - nothing was written; run the installer again in a few minutes" }
+        'unparseable' { & $o $false 'ERROR' "the ring $Ring release's version cannot be compared with the one in its storage (not x.y.z or x.y.z.w) - nothing was written; ask Invardia support" }
+        'held' { & $o $false 'ERROR' "the ring $Ring release is held (it needs a manual step, or a newer installed version first - the line above says which); nothing to deploy the cloud jobs from yet" }
+        'no-channel' { & $o $false 'ERROR' "the Community channel address is not an https address - nothing to deploy the cloud jobs from; give -Channel https://... or correct the facts' communityChannel" }
+        'none' { & $o $false 'ERROR' "nothing is released to ring $Ring yet - nothing to deploy the cloud jobs from; run the installer again once Invardia releases to that ring" }
+        default { & $o $false 'ERROR' "the release step answered '$Result' - nothing to deploy the cloud jobs from yet" }
+    }
 }
 function ConvertTo-SitInstallPackageError {
     # Invardia's install-package refusals in plain words (pure); anything else keeps its HTTP status
@@ -643,6 +718,8 @@ function Invoke-SitLicenceKnock {
     # 2. the licence: already here, or knock / pull
     $lic = Read-SitLicenceText -VaultName $VaultName -Account $Account -Auth $Auth -Channel 'pro'
     if (-not ($lic.Trim() -and $lic.Trim() -ne 'not-issued')) {
+        # A-R2 (lane l39d): a back-off a 1.2.37 updater stored uncapped is clamped to now + 24 h and saved, so it ends
+        if (Limit-SitStoredBackoff -State $st -Key 'retryAfterUtc' -NowUtc $NowUtc) { & $save; Write-SitLog "licence: the stored back-off was further than 24 h away - asked again at $($st['retryAfterUtc']) at the latest" WARN }
         $wait = & $at 'retryAfterUtc'
         if ($wait -and $NowUtc -lt $wait) {
             # a refused request is asked again after 1 h - and AT ONCE after a validation 422 when Invardia's back office has a
@@ -835,6 +912,8 @@ function Get-SitLicenceRenewalDue {
     $to = if ($Licence.ValidTo) { ([datetime]$Licence.ValidTo).ToUniversalTime() } else { $null }
     $reason = if ($hint -match $script:SitGuidPattern -and $hint -ne $id) { 'superseded' }
               elseif ("$($Licence.Status)" -in 'Grace', 'Expired' -or ($to -and $to -le $NowUtc.AddDays(30))) { 'renewal' } else { 'daily' }
+    # A-R2 (lane l39d): the caller (Invoke-SitLicenceRenewal) clamps a stored back-off to now + 24 h and SAVES it first
+    # (Limit-SitStoredBackoff) - a clamp made only here would move with the clock and never end
     $retry = & $at 'renewRetryAfterUtc'
     if ($retry -and $NowUtc -lt $retry) { return (& $o 'wait' $reason 'backoff') }
     if ($status -eq 'Rejected') { $rj = & $at 'renewRejectedUtc'; if ($rj -and ($NowUtc - $rj).TotalDays -lt 7) { return (& $o 'wait' $reason 'rejected') } }
@@ -928,6 +1007,8 @@ function Invoke-SitLicenceRenewal {
     # no newer licence, refused) - a forged note never keeps a reason alive; a genuine one is noted again by the next heartbeat
     $clearHint = { $st.Remove('supersededBy'); $st.Remove('supersededSeenUtc') }
     $hasTok = [bool](& $getTok)
+    # A-R2 (lane l39d): a renewal back-off a 1.2.37 updater stored uncapped is clamped to now + 24 h and saved, so it ends
+    if (Limit-SitStoredBackoff -State $st -Key 'renewRetryAfterUtc' -NowUtc $NowUtc) { & $save; Write-SitLog "licence: the stored renewal back-off was further than 24 h away - asked again at $($st['renewRetryAfterUtc']) at the latest" WARN }
     $due = Get-SitLicenceRenewalDue -Licence $cur -State $st -NowUtc $NowUtc -HasPullToken $hasTok
     $what = switch ($due.Reason) { 'superseded' { "the re-issued licence$(if ("$($st['supersededBy'])") { " $($st['supersededBy'])" })" } 'daily' { 'a newer licence (the daily check)' } default { 'a renewed licence' } }
     if ($due.Action -eq 'wait' -and $due.Why -eq 'backoff' -and "$($st['renewRefusedKind'])" -eq 'validation' -and "$($st['renewRefusedBoVersion'])") {

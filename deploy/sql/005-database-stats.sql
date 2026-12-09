@@ -3,8 +3,10 @@
 -- (deploy/Deploy-SitSql.ps1, every install - internal too - and every redeploy, after 003 / 004). Idempotent.
 --   * In its OWN schema sitstats, owned by dbo (1.2.33 release review round 1, M1; security review M2, the 004-support.sql
 --     header: dbo-owned code never goes in schema sit, where the updater holds ALTER). No sit_* role holds ALTER, CONTROL
---     or TAKE OWNERSHIP on sitstats (denied below; sit_watcher is denied ALTER / TAKE OWNERSHIP but not CONTROL, which
---     would also take its EXECUTE away), so no ScheduleIT identity can create, alter or drop anything in it.
+--     or TAKE OWNERSHIP on sitstats (denied below; sit_watcher, sit_updater and sit_commands - the roles that EXECUTE a
+--     procedure here - are denied ALTER / TAKE OWNERSHIP but not CONTROL, which would also take their EXECUTE away), so
+--     no ScheduleIT identity can create, alter or drop anything in it. 006-refresh-statistics.sql adds the second
+--     procedure, sitstats.usp_RefreshStatistics (owner decision 7469e135), by the same route.
 --   * The procedure is created, its denies set and its ONE grant given in ONE batch inside ONE transaction (no gap in
 --     which anything else could stand in its place). The earlier sit.usp_DatabaseStats is dropped in the same transaction.
 --   * WITH EXECUTE AS OWNER, owned by dbo (the schema owner): sys.dm_db_stats_properties answers only for a table the
@@ -18,19 +20,28 @@
 --       statsRefreshedUtc  the newest last_updated of those statistics, yyyy-MM-ddTHH:mm:ssZ (UTC on Azure SQL); NULL when
 --                          none was ever built.
 --   * Read back by Deploy-SitSql.ps1: the SHA-256 of OBJECT_DEFINITION equals the shipped text (the EXEC string below,
---     Get-SitDatabaseStatsDefinition), owner dbo, the one grant, the denies, and no other object in schema sitstats.
+--     Get-SitDatabaseStatsDefinition), owner dbo, the one grant, the denies, and no object in schema sitstats but this
+--     procedure and sitstats.usp_RefreshStatistics (006).
 IF SCHEMA_ID(N'sitstats') IS NULL EXEC (N'CREATE SCHEMA sitstats AUTHORIZATION dbo');
 GO
 IF (SELECT principal_id FROM sys.schemas WHERE name = N'sitstats') <> DATABASE_PRINCIPAL_ID(N'dbo') ALTER AUTHORIZATION ON SCHEMA::sitstats TO dbo;
 GO
--- the schema: no ScheduleIT role may change it, take it over or control it
+-- the schema: no ScheduleIT role may change it, take it over or control it. A role that EXECUTEs a procedure here
+-- (sit_watcher: this one; sit_updater / sit_commands: sitstats.usp_RefreshStatistics, 006, owner decision 7469e135) is
+-- denied ALTER / TAKE OWNERSHIP but not CONTROL - a DENY CONTROL on the schema would also deny its EXECUTE; the CONTROL
+-- deny an earlier 005 gave those roles is taken back (lane l39e). The SAME loop as 006.
 DECLARE @r sysname, @d nvarchar(400);
 DECLARE r CURSOR LOCAL FAST_FORWARD FOR SELECT name FROM sys.database_principals WHERE type = 'R' AND name LIKE N'sit[_]%';
 OPEN r; FETCH NEXT FROM r INTO @r;
 WHILE @@FETCH_STATUS = 0
 BEGIN
-    SET @d = N'DENY ALTER, TAKE OWNERSHIP' + CASE WHEN @r = N'sit_watcher' THEN N'' ELSE N', CONTROL' END + N' ON SCHEMA::sitstats TO ' + QUOTENAME(@r);
+    SET @d = N'DENY ALTER, TAKE OWNERSHIP' + CASE WHEN @r IN (N'sit_watcher', N'sit_updater', N'sit_commands') THEN N'' ELSE N', CONTROL' END + N' ON SCHEMA::sitstats TO ' + QUOTENAME(@r);
     EXEC (@d);
+    IF @r IN (N'sit_watcher', N'sit_updater', N'sit_commands') AND EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 3 AND major_id = SCHEMA_ID(N'sitstats') AND state = 'D' AND permission_name = N'CONTROL' AND grantee_principal_id = DATABASE_PRINCIPAL_ID(@r))
+    BEGIN
+        SET @d = N'REVOKE CONTROL ON SCHEMA::sitstats FROM ' + QUOTENAME(@r);
+        EXEC (@d);
+    END
     FETCH NEXT FROM r INTO @r;
 END
 CLOSE r; DEALLOCATE r;

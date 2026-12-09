@@ -1,0 +1,30 @@
+{
+  "version": "1.2.39",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "Database statistics stay fresh on every table, an alert when Invardia stays busy, and the installer no longer stops when your installation is ahead of its ring.",
+  "new": [
+    {
+      "title": "Database statistics kept fresh on every table",
+      "text": "One approved database procedure now refreshes the out-of-date statistics of every ScheduleIT table, daily and after large writes, without failing a run. Your installation gets it at the next installer run."
+    },
+    {
+      "title": "An alert when Invardia stays busy",
+      "text": "When Invardia answers busy for more than 2 hours in a row, the update job now raises an alert line. The update run itself is still not failed."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The installer goes on when you are ahead",
+      "text": "Running the installer again no longer stops when your installation already runs a newer version than its ring offers. It says so and goes on."
+    },
+    {
+      "title": "Clearer failure causes and a bounded rights check",
+      "text": "A run is named as an Azure platform error only from ScheduleIT's own calls, never from your job's output. The rights check on each update run now stops after 2 minutes at most."
+    },
+    {
+      "title": "Licence retry time capped at 24 hours",
+      "text": "A stored time to retry the licence or its renewal is never more than 24 hours ahead, so a licence check can never wait longer than a day."
+    }
+  ]
+}

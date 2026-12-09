@@ -50,6 +50,17 @@ function Write-SitLog {
         [Parameter(Position = 1)][ValidateSet('DEBUG', 'INFO', 'OK', 'WARN', 'ERROR')][string]$Level = 'INFO'
     )
     $line = '[{0}] [{1}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    # RS-12 (RELEASE-RUN-OBSERVABLE (a), lane l39c): inside a run that keeps its own log (SIT_RUN_LOG = the file,
+    # SIT_RUN_LOG_PID = the process that owns it - deploy/SitBuild.ps1 Start-SitRunLog) the line goes to PowerShell's
+    # information stream, so an in-process `*>&1 | Tee-Object` captures it (the console handle below bypasses every stream),
+    # and is appended to the run log. A child process inherits the variables but not the PID: it writes to its stdout as
+    # always, which the parent reads and logs itself.
+    $runLog = "$env:SIT_RUN_LOG"
+    if ($runLog -and "$env:SIT_RUN_LOG_PID" -eq "$PID") {
+        try { [IO.File]::AppendAllText($runLog, "$line`n", [Text.UTF8Encoding]::new($false)) } catch { }
+        Write-Information -MessageData $line -Tags 'SitLog' -InformationAction Continue
+        return
+    }
     if ($Level -eq 'ERROR') { [Console]::Error.WriteLine($line) } else { [Console]::Out.WriteLine($line) }
 }
 
@@ -1474,17 +1485,18 @@ function Get-SitDatabaseStatsDefinition {
     <# Pure. 1.2.33 release review round 1 (M1): the exact text of sitstats.usp_DatabaseStats as deploy/sql/005-database-stats.sql
        creates it (the EXEC string, its doubled quotes undone) and its hash (Get-SitSqlModuleHash) -> { Text; Sha256 }.
        Deploy-SitSql.ps1 reads OBJECT_DEFINITION back and compares Get-SitSqlModuleHash of it. Throws when the file has no
-       such EXEC string. #>
-    param([Parameter(Mandatory)][string]$SqlText)
-    $m = [regex]::Match($SqlText, "(?s)EXEC \(N'(CREATE OR ALTER PROCEDURE sitstats\.usp_DatabaseStats.*?\nEND)'\);")
-    if (-not $m.Success) { throw '005-database-stats.sql has no EXEC (N''CREATE OR ALTER PROCEDURE sitstats.usp_DatabaseStats ... END'') block' }
+       such EXEC string. -Name usp_RefreshStatistics (lane l39e, owner decision 7469e135): the same for
+       deploy/sql/006-refresh-statistics.sql. #>
+    param([Parameter(Mandatory)][string]$SqlText, [ValidateSet('usp_DatabaseStats', 'usp_RefreshStatistics')][string]$Name = 'usp_DatabaseStats')
+    $m = [regex]::Match($SqlText, "(?s)EXEC \(N'(CREATE OR ALTER PROCEDURE sitstats\.$Name\b.*?\nEND)'\);")
+    if (-not $m.Success) { throw "the SQL text has no EXEC (N'CREATE OR ALTER PROCEDURE sitstats.$Name ... END') block" }
     $text = $m.Groups[1].Value.Replace("''", "'")
     [pscustomobject]@{ Text = $text; Sha256 = (Get-SitSqlModuleHash $text) }
 }
 function Get-SitStatsAsyncStatement {
     <# Pure. The admin's statement (deploy/Deploy-SitSql.ps1; SQL-STATS-1238, lane l38e, ScheduleIT.SqlStatsRefresh.ps1): AUTO_UPDATE_STATISTICS_ASYNC ON when it is off, then its
        read back (one row: statsAsync 1/0). Never inside a transaction; a lock not given in 10 s fails the statement - the
-       deploy says so as a WARN and goes on, the next update / installer run tries again (as SI does; never a stopped deploy). #>
+       deploy says so as a WARN and goes on, the next installer / deploy run tries again (as SI does; never a stopped deploy). #>
     @'
 SET LOCK_TIMEOUT 10000;
 IF (SELECT is_auto_update_stats_async_on FROM sys.databases WHERE database_id = DB_ID()) = 0

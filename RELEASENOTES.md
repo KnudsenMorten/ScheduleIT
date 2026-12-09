@@ -3,6 +3,14 @@
 > What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
 > [docs/DESIGN.md](docs/DESIGN.md).
 
+## 1.2.39 - 2026-12-09
+- **Database statistics kept fresh on every table:** the statistics refresh now runs through one approved database procedure that reads every ScheduleIT table and refreshes only the statistics more than 10 % out of date - sampled, bounded in time, never failing a run. The update job runs it once a day and after it purges old audit rows; the command job runs it after it collects directory data. Your installation gets the procedure at the next installer run; until then the refresh is skipped with one warning.
+- **An alert when Invardia stays busy:** when Invardia answers "busy" for more than 2 hours in a row (8 update runs), the update job writes an alert line. The run itself is still not failed.
+- **The installer goes on when you are ahead of your ring:** running the installer again no longer stops when your installation already runs a newer version than its ring offers; it says so and goes on. A busy Invardia, an unreadable or held release still stops it, in plain words.
+- **Failure causes judged only from ScheduleIT's own error handling:** a run is named as an Azure platform error only from ScheduleIT's own calls to Azure - never from a line your job printed.
+- **The rights check has its own time limit:** the rights check on every update run stops after 2 minutes at most and keeps the last result, so it never holds up the rest of the run.
+- **Licence back-off capped at 24 hours:** a stored "try again later" time for the licence or its renewal is never more than 24 hours ahead, and the capped time is saved.
+
 ## 1.2.38 - 2026-12-09
 - **The rights check runs on every update run:** the update job now reads the rights each of ScheduleIT's own identities really holds in Azure and Microsoft Entra on every run (every 15 minutes) instead of once a day, so a right removed or added by hand between two days shows at once. It uses the same read-only rights as before - no new right - keeps one fixed-size record, and writes the full report only when the result changes (else one summary line with the read's cost).
 - **A busy Invardia never fails an update run:** every call the update job makes to Invardia - the release check, the release package, the licence and its renewal - honours Invardia's "busy, retry after" answer: at most three attempts, both forms of the answer, and one bounded wait per run. When Invardia stays busy, the run reports "waiting" and the next run tries again; it is never a failed run.
