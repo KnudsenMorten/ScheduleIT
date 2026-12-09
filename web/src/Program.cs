@@ -646,6 +646,19 @@ app.MapPost("/api/settings/webapp", async (HttpContext ctx) => {
         correlationId: waStored is { } wst ? AuditLog.SettingCorrelation("WebAppAlwaysOn", wst.setUtc) : null);
     return Results.Json(new { saved = wantOn, appliesAt = WebAppAppliesAt }, jsonOpts);
 });
+// CUSTOMER-TRUST-LAYER-1 v4 point 7 (owner 2026-12-09: "no gui option, but info and alerts should be shown in gui"; lane
+// l40a): the customer trust layer READ ONLY - on / off, each CA certificate's subject, SHA-256 thumbprint and expiry, and
+// its alerts (web/src/TrustLayer.cs). No write endpoint and no switch: only Invardia support sets it
+// (support/Set-ScheduleITCustomerTrustCa.ps1). From the updater's releases/trust-state.json (never the PEM).
+app.MapGet("/api/settings/trustlayer", async (HttpContext ctx) => {
+    var u = await Gate(ctx, "Reader"); if (u is null) return Results.Empty;
+    JsonNode? rec = null;
+    try {
+        var bc = blobs.GetBlobContainerClient("releases").GetBlobClient(TrustLayer.StateBlob);
+        if ((await bc.ExistsAsync()).Value) rec = JsonNode.Parse((await bc.DownloadContentAsync()).Value.Content.ToString());
+    } catch { rec = null; }   // not readable = "not known" on the card, never "off"
+    return Results.Json(TrustLayer.View(rec, DateTime.UtcNow), jsonOpts);
+});
 // BRAND-2.6 (1.2.21, lane l5): the install's Number format default (sit.settings NumberFormatDefault) - what everyone who has
 // not chosen their own format sees. Every role reads it (the page formats with it); a SuperAdmin sets it (Settings > Web
 // app), audited, the answer read back from the store. Its own endpoint, as every portal setting has (one value, one check).

@@ -725,6 +725,11 @@ function New-SitImagePatchBody {
     $t.containers = @($t.containers | Where-Object { $null -ne $_ })   # one container may come as one object
     if (@($t.containers).Count -ne 1) { throw "$Name has $(@($t.containers).Count) containers - expected 1" }
     $t.containers[0].image = $Image
+    # the customer trust layer (CUSTOMER-TRUST-LAYER-1 v4 point 5; lane l40a) is in the template as read - its secret volume,
+    # the mount and the TEMPLATE env go out unchanged with it, its Key Vault reference / value stays in the configuration (never
+    # sent). On the init-container route the helper's init container runs the app's OWN image: it is patched with it (ScheduleIT
+    # uses the env route today - no container calls a native-libssl tool - so this keeps the rule for any later one)
+    foreach ($ic in @($t['initContainers'] | Where-Object { $_ -is [System.Collections.IDictionary] -and "$($_['name'])" -eq 'customer-trust-init' })) { $ic['image'] = $Image }
     $t.Remove('revisionSuffix')
     $props = @{ template = $t }
     if ($Configuration) { $props.configuration = $Configuration }

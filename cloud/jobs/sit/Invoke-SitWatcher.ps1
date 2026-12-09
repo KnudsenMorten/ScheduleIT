@@ -395,6 +395,19 @@ if (($now.Hour * 60 + $now.Minute) -ge $dm -and -not $sent.ContainsKey("digest|$
 if ($scopeFailed) { Add-Alert $scopeAlert.Key 'SECURITY' $scopeAlert.Subject $scopeAlert.Body }
 # the same for the mail-send package runner's own scope check (ONE-SENDER-1 point 5): one open SECURITY alert while it says failed (ALERT-MAIL-1)
 if ($msView -and $msView.Alert) { Add-Alert $msView.Alert.Key 'SECURITY' $msView.Alert.Subject $msView.Alert.Body }
+# the customer trust layer (CUSTOMER-TRUST-LAYER-1 v4 point 7, owner 2026-12-09 "we must also get warnings when the cert
+# expire"; lane l40a): the customer's admins get ONE open alert per certificate - mailed at 30, 14 and 7 days before its
+# expiry and at expiry (the stage is the alert's variant: a new stage mails again at once), resolved when it is renewed or
+# removed - and one while the layer is set but not carried / has blocks it cannot use, and ONE per episode while the layer
+# itself cannot be read (CT-MAIL-5, lane l41a; one key + one variant, so the de-dup mails it once). From the updater's record
+# (releases/trust-state.json, no PEM); a record that cannot be read keeps the open ones (no evidence that they cleared).
+$trustRec = $null; $trustRead = $true
+try { $tb = Get-SitBlob -Account $acct -Container releases -Name (Get-SitTrustStateBlobName) -Auth $auth; if ($tb -and $tb.Content) { $trustRec = $tb.Content | ConvertFrom-Json } }
+catch { $trustRead = $false; Write-SitLog "customer trust layer: its record could not be read ($(("$_" -split "`n")[0])) - its open alerts are kept" WARN }
+foreach ($ta in @(Get-SitTrustAlerts -Record $trustRec -NowUtc $nowUtc)) {
+    # the framework's shared words (CT-MAIL-1..5), title / problem / to-do; never our own text (CUSTOMER-TRUST-LAYER-1 v4 "Text set")
+    Add-Alert $ta.Key 'SECURITY' $ta.Title $ta.Problem -Variant $ta.Variant -Info @{ What = $ta.Problem; Next = $ta.ToDo; Link = (Get-SitViewLink -PortalUrl $env:SIT_PORTAL_URL -View settings) }
+}
 
 # ---- ALERT-MAIL-1 points 2-4: the open alerts. A problem not seen now is resolved only on evidence; without evidence it
 # stays open (-Keep); a job deactivated / removed or a paused server closes its alerts without a mail (-Quiet) ----------
@@ -430,6 +443,11 @@ foreach ($o in @($openRows | Where-Object { "$($_.State)" -notin 'resolved', 'cl
         # a refused job list is no evidence of a fix while its agent is SILENT (the check raises only the silent alert then):
         # kept open until the agent reports again (1.2.22 review LOW, fixed in 1.2.24)
         elseif ($Matches[1] -eq 'agenterr' -and $curKeys.ContainsKey("agent|$($Matches[2])")) { $keep.Add($k) }
+    } elseif ($k -match '^trustca\|') {
+        # a customer CA alert resolves only on evidence: a FRESH record of the update job that no longer shows it (renewed,
+        # removed, carried again, readable again); no record, an unreadable or a stale one keeps it open - and while the layer
+        # itself is unreadable, the certificate alerts stay open too (nothing about them is known; lane l41a)
+        if (Test-SitTrustAlertKeep -Key $k -Record $trustRec -Read $trustRead -NowUtc $nowUtc) { $keep.Add($k) }
     }
 }
 $decisions = if (-not $openOk) { @() } else { @(Step-SitOpenAlerts -Open $openRows -Current @($alerts | Where-Object { -not $_.Report }) -Keep $keep.ToArray() -Quiet $quiet.ToArray() -NowUtc $nowUtc) }
@@ -485,7 +503,8 @@ foreach ($al in $work) {
                 Link = $(if ($info.Link) { $info.Link } elseif ($al.JobId) { Get-SitJobLink -PortalUrl $env:SIT_PORTAL_URL -JobId $al.JobId } else { Get-SitViewLink -PortalUrl $env:SIT_PORTAL_URL -View health }); LinkText = $info.LinkText; Extra = $info.Extra }
             # a mail-scope SECURITY alert: its own cause and next step - the watcher's sender, or the mail-send package runner and
             # its package mailbox (release review of 1.2.22, M2)
-            if ($al.Kind -eq 'SECURITY' -and -not $prob.Cause) { $si = Get-SitScopeAlertInfo -Key $al.Key -Mailbox $(if ($msView) { "$($msView.From)" } else { '' }); $prob.Cause = $si.Cause; $prob.Done = $si.Done; $prob.Next = $si.Next }
+            # (never a customer CA alert: its words are the framework's shared text set alone, CT-MAIL-1..5 - lane l41a)
+            if ($al.Kind -eq 'SECURITY' -and -not $prob.Cause -and $al.Key -notmatch '^trustca\|') { $si = Get-SitScopeAlertInfo -Key $al.Key -Mailbox $(if ($msView) { "$($msView.From)" } else { '' }); $prob.Cause = $si.Cause; $prob.Done = $si.Done; $prob.Next = $si.Next }
             $mm = New-SitAlertMail -Problem $prob -MailAction $res.MailAction -Row $d.Row -NowUtc $nowUtc
             $al.Kind = $mm.Kind; $al.Subject = $mm.What; $al.Body = $mm.Body; $al.Type = $mm.Type
         }
@@ -729,7 +748,12 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             # ('1' on, '0' off; unknown = left out), so Invardia judges the rights rows marked featureKey pkg-mail-send only when on.
             # 1.2.37 (RIGHTS-HANDOVER-CONVERTER): customer-install / vendor-install from the install kind the updater recorded
             # (releases/live-rights-state.json installKind: SIT_CHANNEL set = customer); none recorded = both left out
-            $oc = @(Get-SitHeartbeatOptionalComponents -MailSendFlag "$env:SIT_PKG_MAILSEND" -InstallKind (Get-SitLiveRightsInstallKind $liveRights)); if ($oc.Count) { $hb.optionalComponents = $oc }
+            $oc = @(Get-SitHeartbeatOptionalComponents -MailSendFlag "$env:SIT_PKG_MAILSEND" -InstallKind (Get-SitLiveRightsInstallKind $liveRights) -TrustLayer (Get-SitTrustOptionalState -Record $trustRec -NowUtc $nowUtc)); if ($oc.Count) { $hb.optionalComponents = $oc }
+            # TrustLayer (framework HEARTBEAT-FIELDS, CUSTOMER-TRUST-LAYER-1 point 6; lane l40a): the customer trust layer as the
+            # UPDATER read it (releases/trust-state.json) - never the PEM. SENT since lane l41a (Invardia 2026-12-09: live since
+            # back office 1.0.1726, state / reason with helper 1.0.3); the layer off = { enabled false, nothing listed }; left out
+            # when the record is older than 24 h or not known. Soft: in $SitHeartbeatResendDrop, so a refusal never costs the heartbeat.
+            $tl = ConvertTo-SitHeartbeatTrustLayer -Record $trustRec -NowUtc $nowUtc; if ($tl) { $hb.TrustLayer = $tl }
             $code = Send-Uplink $hb
             if ($code -ge 400 -and $code -lt 500) {
                 # §8.17: a refused heartbeat is lost - resend once without the optional fields, but KEEP LastRun (1.2.25: it

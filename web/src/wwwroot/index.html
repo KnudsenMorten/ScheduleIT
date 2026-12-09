@@ -320,6 +320,13 @@
         <p class="muted">A change takes effect within about 15 minutes, not at once, once ScheduleIT's update job has its right on the web app. An installation from before 1.2.21: run the installer again once to give it that right.</p>
         <p id="wa-state" class="warnbox hidden" role="status"></p>
       </div>
+      <!-- CUSTOMER-TRUST-LAYER-1 v4 point 7 (owner 2026-12-09, lane l40a): the customer trust layer, READ ONLY - no switch (Invardia support sets it up); the framework's shared words (CT-GUI-*) only -->
+      <div class="card" id="tl-card">
+        <h3>Customer CA certificate (firewall TLS inspection)</h3>
+        <p class="muted">Set up and changed only by Invardia support together with you (Set-ScheduleITCustomerTrustCa.ps1). There is no switch in ScheduleIT.</p>
+        <div class="bar"><span id="tl-now" class="muted">Loading…</span></div>
+        <div id="tl-body"></div>
+      </div>
       <!-- BRAND-2.6 (1.2.21): the install's number format for everyone who has not chosen their own (sit.settings NumberFormatDefault) -->
       <div class="card" id="nf-card">
         <h3>Number format (default for everyone) <button type="button" class="ghost info-btn" data-info="numberFormatDefault" aria-expanded="false">More info</button></h3>

@@ -147,6 +147,13 @@ $uri = "$arm$rgId/providers/Microsoft.App/jobs/caj-sit-imagepatch?api-version=20
 $prevImage = ''; $prevKnown = $true; $have = $null
 try { $have = Invoke-SitRest -Uri $uri -Auth $auth; $prevImage = "$($have.properties.template.containers[0].image)" }
 catch { if ("$_" -notmatch 'HTTP 404') { $prevKnown = $false; throw "caj-sit-imagepatch cannot be read: $_" } }   # 404 = a first deploy
+# the customer trust layer (CUSTOMER-TRUST-LAYER-1 v4 point 5, opt-in; lane l40a): this PUT replaces the job whole - while the
+# install setting is set it carries the layer (the Key Vault reference read by id-sit-imagepatch, /mnt/customer-trust,
+# SSL_CERT_DIR), so a setup re-run keeps it. Off = nothing added. Through the shared helper only (Add-SitTrustLayer).
+$trust = Get-SitTrustSetting -ResourceGroupId $rgId -VaultName "$(if ($base.PSObject.Properties['keyVault']) { $base.keyVault })" -Auth $auth
+$tl = Add-SitTrustLayer -Body $body -Name 'caj-sit-imagepatch' -Setting $trust -Identity $id.id -LiveHasLayer:([bool]($have -and (Test-SitTrustLiveLayer -Resource $have)))
+$body = $tl.Body; Write-SitLog $tl.Line $tl.Level
+if ($tl.Stop) { throw "NOT DONE: $($tl.Line)" }   # B-L3: never a PUT that drops the layer
 if ($have -and "$($have.properties.environmentId)" -ne $EnvironmentId) {
     # the move: only when nothing is in flight - no execution of the job runs, and no patched resource is in a proof
     $running = @((Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/jobs/caj-sit-imagepatch/executions?api-version=2024-03-01" -Auth $auth).value | Where-Object { "$($_.properties.status)" -in 'Running', 'Processing' })

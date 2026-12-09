@@ -400,11 +400,13 @@ function Get-SitInstallTags {
 function Get-SitListedAzureRows {
     <# Pure (1.2.37, RIGHTS-HANDOVER-CONVERTER (e)). The Azure rights the install's rights copy (-Rights, Get-SitInstallRights)
        lists for its id-sit-* identities, as { Identity; Role; Scope } with the scope still a placeholder (<st>/..., <caj>/...):
-       the rows the deploy grants. A '[when: ...]' row (never granted) and every bracketed note are left out. #>
+       the rows the deploy grants. A '[when: ...]' row (never granted) and every bracketed note are left out - except a
+       '[when: customer-trust]' row (lane l40a, CUSTOMER-TRUST-LAYER-1 v4 point 11): granted by the setup script while the
+       opt-in layer is set, so it IS listed and its assignment is never reported as unlisted. #>
     param([Parameter(Mandatory)]$Rights)
     @(foreach ($r in @($Rights.roles | Where-Object { "$($_.identity)" -like 'id-sit-*' })) {
         foreach ($a in @($r.rights.azure)) {
-            if (-not $a -or "$a" -match '\[when:') { continue }
+            if (-not $a -or ("$a" -match '\[when:' -and "$a" -notmatch '\[when:\s*customer-trust\]')) { continue }
             $name, $scope = ("$a" -replace '\s*\[[^\]]*\]', '').Trim() -split '@', 2
             [pscustomobject]@{ Identity = "$($r.identity)"; Role = "$name".Trim(); Scope = "$scope".Trim() }
         }

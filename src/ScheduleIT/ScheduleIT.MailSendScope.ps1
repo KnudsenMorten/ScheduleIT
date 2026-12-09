@@ -147,12 +147,17 @@ function Get-SitHeartbeatOptionalComponents {
        'customer' -> customer-install on + vendor-install off; 'vendor' (the vendor's own install) -> the reverse; anything
        else (no record yet, a record from before 1.2.37) = unknown -> both LEFT OUT. The kind is the updater's
        (SIT_CHANNEL set = a customer install, the same test its daily rights check uses), recorded in
-       releases/live-rights-state.json (installKind), which the watcher reads. #>
-    param([AllowNull()][AllowEmptyString()][string]$MailSendFlag, [AllowNull()][AllowEmptyString()][string]$InstallKind = '')
-    $f = "$MailSendFlag".Trim(); $k = "$InstallKind".Trim()
+       releases/live-rights-state.json (installKind), which the watcher reads.
+       lane l40a (CUSTOMER-TRUST-LAYER-1 v4 point 11): 'customer-trust' - the opt-in customer trust layer, whose rights rows
+       the hand-over writes as feature customer-trust - from -TrustLayer 'on' | 'off' (Get-SitTrustOptionalState: the updater's
+       fresh record); '' = LEFT OUT (no fresh known record). Sent since lane l41a: Invardia 2026-12-09 - the TrustLayer field is
+       live and customer-trust is THE feature key for all products. #>
+    param([AllowNull()][AllowEmptyString()][string]$MailSendFlag, [AllowNull()][AllowEmptyString()][string]$InstallKind = '', [AllowNull()][AllowEmptyString()][string]$TrustLayer = '')
+    $f = "$MailSendFlag".Trim(); $k = "$InstallKind".Trim(); $tl = "$TrustLayer".Trim()
     @(if ($f -eq '1') { [ordered]@{ key = 'pkg-mail-send'; state = 'on' } } elseif ($f -eq '0') { [ordered]@{ key = 'pkg-mail-send'; state = 'off' } }
       if ($k -ceq 'customer') { [ordered]@{ key = 'customer-install'; state = 'on' }; [ordered]@{ key = 'vendor-install'; state = 'off' } }
-      elseif ($k -ceq 'vendor') { [ordered]@{ key = 'customer-install'; state = 'off' }; [ordered]@{ key = 'vendor-install'; state = 'on' } })
+      elseif ($k -ceq 'vendor') { [ordered]@{ key = 'customer-install'; state = 'off' }; [ordered]@{ key = 'vendor-install'; state = 'on' } }
+      if ($tl -cin 'on', 'off') { [ordered]@{ key = 'customer-trust'; state = $tl } })
 }
 function Get-SitLiveRightsInstallKind {
     <# Pure (1.2.37). The install kind the updater recorded in releases/live-rights-state.json (-State, parsed): 'customer' |

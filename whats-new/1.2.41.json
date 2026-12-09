@@ -1,0 +1,29 @@
+{
+  "version": "1.2.41",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "ScheduleIT can now work behind a firewall that inspects TLS, with your company's CA certificate set up together with Invardia support.",
+  "new": [
+    {
+      "title": "Your company's CA certificate, set up with support",
+      "text": "Off by default. When your firewall inspects TLS, Invardia support sets up your company's CA certificate together with you during onboarding, through the Support app and Set-ScheduleITCustomerTrustCa.ps1. There is no switch in ScheduleIT."
+    },
+    {
+      "title": "The certificate and its expiry shown read-only",
+      "text": "ScheduleIT shows the certificate and its expiry under Settings > Web app, in the card \"Customer CA certificate (firewall TLS inspection)\": on or off, each certificate, its SHA-256 thumbprint and when it expires."
+    },
+    {
+      "title": "A mail before the certificate expires",
+      "text": "Your admins get a mail 30, 14 and 7 days before a customer CA certificate expires, and when it has expired. Get the renewed CA certificate from your firewall team and ask Invardia support to update it in ScheduleIT."
+    },
+    {
+      "title": "A mail when the certificate cannot be read",
+      "text": "Your admins get one mail, \"The customer CA certificate in ScheduleIT cannot be read\": ScheduleIT could not read your company's CA certificate on its last check, so it kept the current setup unchanged. Ask Invardia support to check it."
+    },
+    {
+      "title": "Updates keep the certificate",
+      "text": "Image updates keep the certificate: it lives outside the image. Running the installer again keeps it too; only Invardia support removes it, together with you."
+    }
+  ],
+  "fixes": []
+}

@@ -388,6 +388,13 @@ if ($cloud.Contains('sit-watcher')) {
 # customer never has is no "not granted" warning every 15 min (three customer installs, 2026-12-06)
 if ($cloud.Contains('sit-updater')) { $cloud['sit-updater'].extraEnv = @($cloud['sit-updater'].extraEnv) + @(@{ name = 'SIT_DEPLOYED_JOBS'; value = (@($jobsToDeploy | ForEach-Object { "$($_.containerJob)" } | Where-Object { $_ } | Sort-Object -Unique) -join ',') }) }
 $acaReadBack = [System.Collections.Generic.List[string]]::new()   # ACA-WRITE-API-1 pt 3: event jobs whose scale rule did not read back with its identity
+$trustStopped = [System.Collections.Generic.List[string]]::new()  # B-L3: parts NOT deployed because the PUT would have dropped the trust layer
+# the customer trust layer's install setting (CUSTOMER-TRUST-LAYER-1 v4, opt-in; lane l40a): read ONCE on ARM (no value is
+# needed for the jobs' Key Vault reference route; the bundle for caj-sit-updater's value route, readable while the deploy holds
+# its run-time vault right); each job below carries it while it is set or while it already carries it - a deploy never takes
+# it off (CUSTOMER-TRUST-LAYER-1 v4 point 12; Add-SitTrustLayer)
+$trust = Get-SitTrustSetting -ResourceGroupId $rgId -VaultName "$(if ($base.PSObject.Properties['keyVault']) { $base.keyVault })" -Auth $auth -ReadValue
+Write-SitLog "customer trust layer: $(if (-not $trust.Known) { "$($trust.ReadError) - each job keeps what it carries" } elseif ($trust.Set) { 'set - every job carries it (Key Vault reference; caj-sit-updater by its value; /mnt/customer-trust, SSL_CERT_DIR)' } else { 'not set (off; opt-in, onboarded by Invardia support)' })" $(if ($trust.Known) { 'OK' } else { 'WARN' })
 $imgSet = [ordered]@{}   # job -> the image this deploy set (1.2.31 review M1: read back and recorded after the loop)
 foreach ($j in $jobsToDeploy) {
     # the job list is the source (job.cloud.script / .identity, shown in the portal); the table above is the fallback
@@ -445,7 +452,7 @@ foreach ($j in $jobsToDeploy) {
     $jobUri = "$arm$rgId/providers/Microsoft.App/jobs/$name"
     # Key Vault references come from the job's GET (name + keyVaultUrl + identity); plain values only from listSecrets
     $have = $null; try { $have = Invoke-SitRest -Uri "$jobUri`?api-version=$api" -Auth $auth } catch { }
-    $secrets = @()
+    $secrets = @(); $vals = @{}
     if ($have -and $have.properties.configuration.secrets) {
         $vals = @{}; try { foreach ($s in (Invoke-SitRest -Method POST -Uri "$jobUri/listSecrets?api-version=2024-03-01" -Auth $auth).value) { $vals[$s.name] = $s.value } } catch { }
         $secrets = @(foreach ($s in $have.properties.configuration.secrets) {
@@ -486,6 +493,17 @@ foreach ($j in $jobsToDeploy) {
     # has copied them (a PUT replaces the tags)
     if ($have -and $have.tags) { foreach ($tp in $have.tags.PSObject.Properties) { if ($tp.Name -like 'sit-img-*') { $body.tags[$tp.Name] = "$($tp.Value)" } } }
     if ($j.Contains('environmentId')) { $body.properties.workloadProfileName = 'Consumption' }
+    # the customer trust layer (CUSTOMER-TRUST-LAYER-1 v4 point 5, opt-in; lane l40a): this PUT replaces the job whole, so
+    # the deploy writes the layer from the install setting (the Key Vault secret customer-trust-ca, read once above) - a
+    # setup re-run keeps it. The Key Vault reference is read by the job's OWN identity (Key Vault Secrets User on that one
+    # secret while the layer is set). Off = nothing added; through the shared helper only (Add-SitTrustLayer).
+    # caj-sit-updater takes the VALUE route (v4 point 13): the vault bundle, else the value it runs with (listSecrets above)
+    $tl = Add-SitTrustLayer -Body $body -Name $name -Setting $trust -Identity $idInfo.id -KeepPem "$($vals['customer-trust-ca'])" -LiveHasLayer:([bool]($have -and (Test-SitTrustLiveLayer -Resource $have)))
+    $body = $tl.Body
+    if ($tl.Added -or $tl.Level -ne 'INFO') { Write-SitLog $tl.Line $tl.Level }
+    # B-L3 (1.2.41 review): it carries the layer but no PEM could be read here - never a PUT that drops it (v4 point 12); the
+    # other jobs deploy on, and the step ends NOT DONE below naming this one
+    if ($tl.Stop) { $trustStopped.Add($name); continue }
     # a job's environment cannot change in place: one that sits in another environment is deleted first - only when none of
     # its executions runs - then created again (its secrets were read above and are carried into the new one)
     if ($have -and "$($have.properties.environmentId)" -ne $envId) {
@@ -550,6 +568,7 @@ if ($imgSet.Count) {
         if ($recs) { $null = Update-SitImageRecordBlob -Account $base.storageAccount -Auth $auth -Records $recs; Write-SitLog "image records: $(@($recs | ForEach-Object { "$($_.repo):$($_.tag) on $(if ($_.base) { $_.base.Substring(0, 19) } else { 'an unknown base (-SkipBuild)' }) x$(@($_.components).Count)" }) -join '; ')" OK }
     } catch { Write-SitLog "image records NOT written ($(("$($_.Exception.Message)" -split "`n")[0])) - the heartbeat may report earlier images for these jobs; re-run the deploy" ERROR }
 }
+if ($trustStopped.Count) { throw "NOT DONE: $($trustStopped -join ', ') NOT deployed - each carries the customer trust layer, but neither its bundle in the vault nor the value it runs with could be read, and a deploy without it would take the layer off (nothing was changed on them; the other jobs are deployed). Run the deploy again once the vault or the part can be read." }
 if ($acaReadBack.Count) { throw "ACA-WRITE-API-1: $($acaReadBack.Count) event job(s) did not read back with the scale rule's identity - their queue trigger would start nothing: $($acaReadBack -join ' | ')" }
 # the profiles whose shared runner is deployed: the portal offers only those (deploy/Deploy-SitWeb.ps1 -> SIT_RIGHTS_PROFILES)
 if ($sharedProfiles) {

@@ -1751,7 +1751,7 @@ lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z
 # HEARTBEAT-RESEND-KEEP-JOBS (1.2.38): Jobs and Alerts are NOT in it either - Invardia's SIT-2 KPI gate judges "no job got
 # worse" from Jobs (on 2026-12-09 a refused optionalComponents froze Jobs and held 1.2.37's gate). This list is only the
 # FALLBACK, for a 4xx whose answer names no field; a 4xx that names fields drops only those (Get-SitHeartbeatResend).
-$script:SitHeartbeatResendDrop = @('Pipeline', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'SignIn', 'WebApp', 'LastRunByVersion', 'optionalComponents', 'LicenceId')
+$script:SitHeartbeatResendDrop = @('Pipeline', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'SignIn', 'WebApp', 'LastRunByVersion', 'optionalComponents', 'TrustLayer', 'LicenceId')
 # never dropped, also when a 4xx names it: the envelope a heartbeat is not one without, and LastRun (the ring 0 proof)
 $script:SitHeartbeatResendKeep = @('Schema', 'Kind', 'Product', 'Version', 'Ring', 'InstallId', 'ClaimedTenantId', 'EnvironmentName', 'LastRun')
 $script:SitEdgeQuietMinutes = 15   # HB-EDGE-1 (Invardia 2026-12-08): at most ONE edge heartbeat per 15 min per install

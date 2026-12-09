@@ -1355,6 +1355,9 @@ $script:SitMinSignedVersion = [version]'1.2.3'
 # the canonical OS-update layer and IMAGE-PRUNE's keep rule (1.2.33): one definition for the Dockerfiles, the image patch job,
 # the deploys and the change label
 . (Join-Path $PSScriptRoot 'ScheduleIT.ImageBuild.ps1')
+# the customer trust layer (CUSTOMER-TRUST-LAYER-1 v4, opt-in; lane l40a): the shared helper vendored byte for byte under
+# vendor/customer-trust + ScheduleIT's glue (the deploys, the updater, the watcher, the image patch job and the agent use it)
+. (Join-Path $PSScriptRoot 'ScheduleIT.CustomerTrust.ps1')
 function ConvertFrom-SitBase64Url([string]$Text) {
     $t = $Text.Replace('-', '+').Replace('_', '/')
     switch ($t.Length % 4) { 2 { $t += '==' } 3 { $t += '=' } 1 { throw 'not base64url' } }
@@ -1558,3 +1561,8 @@ Export-ModuleMember -Function Test-SitAcrLocked, Get-SitLockedDeletes, Format-Si
 Export-ModuleMember -Function Test-SitPlatform5xx, Select-SitRunErrorLine
 # lane l38e (SQL-STATS-1238): the admin's AUTO_UPDATE_STATISTICS_ASYNC statement (deploy/Deploy-SitSql.ps1)
 Export-ModuleMember -Function Get-SitStatsAsyncStatement
+# lane l40a (CUSTOMER-TRUST-LAYER-1 v4): ScheduleIT's glue and the shared helper's own functions (ScheduleIT.CustomerTrust.ps1)
+Export-ModuleMember -Function Get-SitTrustHelperVersion, Get-SitTrustStateBlobName, Get-SitTrustSecretUrl, Get-SitTrustRoute, Get-SitTrustSetting, Get-SitTrustSecretValue, ConvertTo-SitTrustProperties, Add-SitTrustLayer,
+    Test-SitTrustLiveLayer, Sync-SitTrustValuePart, Get-SitTrustText, Get-SitTrustUnreadableReason, Get-SitTrustResourceNames, New-SitTrustState, Invoke-SitTrustCheck, Get-SitTrustStage, Get-SitTrustAlerts, Test-SitTrustAlertKeep, ConvertTo-SitTrustUtc, Format-SitTrustUtc, Test-SitTrustRecordFresh, ConvertTo-SitHeartbeatTrustLayer, Get-SitTrustOptionalState,
+    Get-SitTrustNoDecryptList, Test-SitHostCustomerTrust, Get-SitTrustPassEnv,
+    Test-CustomerTrustPem, Update-CustomerTrustTemplate, Test-CustomerTrustMounted, Get-CustomerTrustValueHash, Get-CustomerTrustHeartbeat, Get-CustomerTrustConstant, Get-CustomerTrustThumbprint

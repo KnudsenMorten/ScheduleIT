@@ -1374,11 +1374,15 @@ function New-SitIsolationCommand {
     param([Parameter(Mandatory)][string]$Pwsh, [Parameter(Mandatory)][string]$Bootstrap, [Parameter(Mandatory)][string]$Entry, [Parameter(Mandatory)][string]$Common,
         [string]$Library = '', [string]$CustomerLibrary = '', [Parameter(Mandatory)][string]$ValuesFile, [Parameter(Mandatory)][string]$RunHome, [string]$Setpriv = '/usr/bin/setpriv', [string]$EnvExe = '/usr/bin/env',
         [System.Collections.IDictionary]$RunParams, [string]$TokensFile,
+        # the customer trust layer's TEMPLATE env the package keeps (CUSTOMER-TRUST-LAYER-1; lane l40a): Get-SitTrustPassEnv -
+        # SSL_CERT_DIR / NODE_EXTRA_CA_CERTS only, with the layer's own non-secret paths; none while the layer is off
+        [string[]]$PassEnv = @(),
         [switch]$DryRun)   # phase 4: SIT_DRYRUN=1 on the PACKAGE's process only (never the runner's: its own records must be written)
     $u = $script:SitIsolationUid
     $envList = @('PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', "HOME=$RunHome", "TMPDIR=$RunHome", "SIT_VARIABLES_FILE=$ValuesFile",
         'POWERSHELL_TELEMETRY_OPTOUT=1', 'DOTNET_CLI_TELEMETRY_OPTOUT=1', 'DOTNET_NOLOGO=1', 'TZ=Europe/Copenhagen')
     if ($DryRun) { $envList += 'SIT_DRYRUN=1' }
+    foreach ($pe in @($PassEnv | Where-Object { $_ })) { if ("$pe" -cnotmatch '^(SSL_CERT_DIR|NODE_EXTRA_CA_CERTS)=[/A-Za-z0-9._:-]{1,200}$') { throw "'$pe' is not an environment value a package may keep" }; $envList += "$pe" }
     # a profile's API token (phase 3): only the PATH of a file in the run's own home, read and deleted by the bootstrap
     if ($TokensFile) { if (-not $TokensFile.StartsWith($RunHome.TrimEnd('/') + '/', [StringComparison]::Ordinal)) { throw 'the tokens file must be in the run home' }; $envList += "SIT_TOKENS_FILE=$TokensFile" }
     # run parameters (ADMIN-UX-1 phase 3 fix; already allow-listed by the job, Test-SitRunParams): as on a server, the entry
@@ -1422,7 +1426,7 @@ function Invoke-SitIsolatedPackage {
         & chmod 600 $tokFile
     }
     $cmd = New-SitIsolationCommand -Pwsh (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source -Bootstrap $Run.Bootstrap -Entry $Run.Entry -Common $Common `
-        -Library ($Run.Libraries -join ';') -CustomerLibrary (@($Run.CustomerLibraries) -join ';') -ValuesFile $Run.ValuesFile -RunHome $homeDir -Setpriv $setpriv -EnvExe $envExe -RunParams $RunParams -TokensFile $tokFile `
+        -Library ($Run.Libraries -join ';') -CustomerLibrary (@($Run.CustomerLibraries) -join ';') -ValuesFile $Run.ValuesFile -RunHome $homeDir -Setpriv $setpriv -EnvExe $envExe -RunParams $RunParams -TokensFile $tokFile -PassEnv @(Get-SitTrustPassEnv) `
         -DryRun:([bool]($Run.PSObject.Properties['DryRun'] -and $Run.DryRun))
     $psi = [Diagnostics.ProcessStartInfo]::new($cmd[0]); foreach ($a in $cmd[1..($cmd.Count - 1)]) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.WorkingDirectory = $homeDir   # the package writes only in its own home (HOME / TMPDIR); its code folder is read-only to it

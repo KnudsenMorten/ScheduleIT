@@ -56,7 +56,8 @@
           "ScheduleIT SQL Audit Writer (<t>)@<sql>",
           "Container Apps Jobs Contributor@<caj>/caj-sit-updater",
           "Container Apps Jobs Contributor@<caj>/caj-sit-events",
-          "Reader@<rg>"
+          "Reader@<rg>",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [
           "Application.Read.All",
@@ -90,7 +91,8 @@
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-graph-read",
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-intune-read",
           "Storage Queue Data Message Sender@<st>/queues/sit-pkg-azure-reader",
-          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-mail-send"
+          "Storage Queue Data Message Sender@<st>/queues/sit-pkg-mail-send",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [
           "User.ReadBasic.All"
@@ -139,7 +141,8 @@
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Table Data Contributor@<st>/tables/alerts",
           "Storage Table Data Contributor@<st>/tables/runs",
-          "Key Vault Secrets User@<kv>/secrets/invardia-install-key"
+          "Key Vault Secrets User@<kv>/secrets/invardia-install-key",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [],
         "exchange": [
@@ -174,7 +177,8 @@
           "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-intune-read",
           "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-azure-reader",
           "Container Apps Jobs Contributor@<caj>/caj-sit-pkg-mail-send",
-          "Container Apps Jobs Contributor@<caj>/caj-sit-imagepatch"
+          "Container Apps Jobs Contributor@<caj>/caj-sit-imagepatch",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [],
         "exchange": []
@@ -196,7 +200,8 @@
           "Storage Blob Data Reader@<st>/containers/releases",
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Queue Data Message Processor@<st>/queues/sit-pkg-none",
-          "Storage Queue Data Reader@<st>/queues/sit-pkg-none"
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-none",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [],
         "exchange": []
@@ -226,7 +231,8 @@
           "AcrPull@<acr>",
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Queue Data Message Processor@<st>/queues/sit-pkg-graph-read",
-          "Storage Queue Data Reader@<st>/queues/sit-pkg-graph-read"
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-graph-read",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [
           "User.Read.All",
@@ -266,7 +272,8 @@
           "AcrPull@<acr>",
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Queue Data Message Processor@<st>/queues/sit-pkg-intune-read",
-          "Storage Queue Data Reader@<st>/queues/sit-pkg-intune-read"
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-intune-read",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [
           "DeviceManagementManagedDevices.Read.All",
@@ -307,7 +314,8 @@
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Queue Data Message Processor@<st>/queues/sit-pkg-azure-reader",
           "Storage Queue Data Reader@<st>/queues/sit-pkg-azure-reader",
-          "Reader@<pkg-reader-rgs>"
+          "Reader@<pkg-reader-rgs>",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [],
         "exchange": []
@@ -340,7 +348,8 @@
           "AcrPull@<acr>",
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Queue Data Message Processor@<st>/queues/sit-pkg-mail-send",
-          "Storage Queue Data Reader@<st>/queues/sit-pkg-mail-send"
+          "Storage Queue Data Reader@<st>/queues/sit-pkg-mail-send",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [],
         "exchange": [
@@ -379,7 +388,8 @@
           "Storage Blob Data Contributor@<st>/containers/logs",
           "Storage Table Data Contributor@<st>/tables/runs",
           "Storage Queue Data Message Processor@<st>/queues/sit-support",
-          "Storage Queue Data Reader@<st>/queues/sit-support"
+          "Storage Queue Data Reader@<st>/queues/sit-support",
+          "Key Vault Secrets User@<kv>/secrets/customer-trust-ca [when: customer-trust]"
         ],
         "graph": [],
         "exchange": []

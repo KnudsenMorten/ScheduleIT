@@ -60,7 +60,7 @@ function Get-SitRightsProfiles {
         foreach ($a in @($r.rights.azure)) { if ("$a" -match '@<sub>') { throw "rights file role $($r.role): '$a' is subscription-wide - a profile reads named resource groups only (<pkg-reader-rgs>)" } }
         [pscustomobject]@{ Name = $p; Role = "$($r.role)"; Identity = "$($r.identity)"; Queue = "$($s.queue)"; ContainerJob = "$($s.containerJob)"; Tokens = $tok
             Cpu = [double]$s.cpu; Memory = "$($s.memory)"; MemoryGiB = [double]("$($s.memory)" -replace 'Gi$', ''); Plain = "$($s.plain)"; PlainRights = @($s.plainRights | ForEach-Object { "$_" })
-            Graph = @($r.rights.graph); Azure = @($r.rights.azure); Exchange = @($r.rights.exchange) }
+            Graph = @($r.rights.graph); Azure = @($r.rights.azure | Where-Object { "$_" -notmatch '\[when: customer-trust\]' }); Exchange = @($r.rights.exchange) }
     }
 }
 

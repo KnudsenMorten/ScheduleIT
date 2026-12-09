@@ -1486,8 +1486,24 @@ $('#wa-save').onclick = async () => {
     cardSay('#wa-card', `Saved: ${back.chosen ? '24x7' : 'on demand'} - it takes effect ${r.appliesAt}.`, true);
   } catch (e) { cardSay('#wa-card', `Not saved: ${e.message}`, false); toast(esc(e.message), 'bad'); }
 };
-async function loadRoles() {
+// CUSTOMER-TRUST-LAYER-1 v4 point 7 (owner 2026-12-09: "no gui option, but info and alerts should be shown in gui"; lane l40a):
+// the customer trust layer READ ONLY - on / off, each certificate's subject, SHA-256 thumbprint and expiry, and its alerts, in
+// the framework's shared words the server returns (web/src/TrustLayer.cs). No switch and no save: only Invardia support sets it
+// (support/Set-ScheduleITCustomerTrustCa.ps1). Every value is escaped.
+async function loadTrustLayer() {
+  const now = $('#tl-now'), body = $('#tl-body'); if (!now || !body) return;
+  try {
+    const t = await api('/api/settings/trustlayer');
+    now.textContent = t.now || '';
+    now.classList.toggle('warnbox', t.state === 'unreadable');
+    const alerts = (t.alerts || []).map(a => `<p class="${a.severity === 'red' ? 'warnbox' : 'muted'}" role="status">${esc(a.text)}</p>`).join('');
+    const cols = t.columns || [];
+    const rows = (t.certs || []).map(c => `<tr><td>${esc(c.subject)}</td><td class="mono">${esc(c.thumbprint)}</td><td class="${c.stage === 'expired' ? 'bad' : ''}">${esc(c.expires)}</td></tr>`).join('');
+    body.innerHTML = alerts + (rows ? `<table><thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>` : '');
+  } catch (e) { now.textContent = 'not readable'; body.innerHTML = ''; }
+}async function loadRoles() {
   loadWebApp();
+  loadTrustLayer();
   const rows = await api('/api/roles');
   $('#roles-table').innerHTML = `<thead><tr><th>User</th><th>Role</th><th>Set by</th><th></th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(r.RowKey)}${r.Pending ? ' <span class="muted" title="Keyed by the address until this person first signs in, then by the Entra object id">(not signed in yet)</span>' : ''}${r.Duplicate ? ' <span class="badge b-Warning" title="Two rows show this address: one may be left from a renamed sign-in address or a failed clean-up. Remove the one that is wrong.">duplicate</span>' : ''}</td><td>${badge(r.Role === 'SuperAdmin' ? 'Running' : 'none', r.Role)}</td><td class="muted">${esc(r.By || '')}</td><td>${(r.Oid ? r.Oid !== S.me.oid : r.RowKey !== S.me.upn) ? `<a data-del="${esc(r.RowKey)}" data-oid="${esc(r.Oid || '')}">Remove</a>` : '<span class="muted">you</span>'}</td></tr>`).join('')}</tbody>`;
   return rows;

@@ -314,6 +314,22 @@ $body = @{
                     @{ name = 'SIT_WEBAPP_ALWAYSON'; value = $(if ($wao.Value) { 'true' } else { 'false' }) }) + @(if ($waSeed) { @{ name = 'SIT_WEBAPP_ALWAYSON_SEED'; value = $waSeed } }) + $releaseEnv + $storeEnv })
             scale = @{ minReplicas = $minReplicas; maxReplicas = 1 } } }
 }
+# the customer trust layer (CUSTOMER-TRUST-LAYER-1 v4 points 5 + 10, opt-in; lane l40a): this PUT replaces the app whole, so
+# while the install setting is set the deploy carries the layer by the VALUE route - the vault bundle (readable while the
+# deploy holds its run-time Key Vault right), else the value the running app holds (listSecrets) - as the app's secret value,
+# mounted at /mnt/customer-trust with SSL_CERT_DIR. id-sit-web holds NO Key Vault right. The updater keeps it in step on
+# every check. Off = nothing added (a PUT without it takes it off). Through the shared helper only (Add-SitTrustLayer).
+$trust = Get-SitTrustSetting -ResourceGroupId $rgId -VaultName "$(if ($base.PSObject.Properties['keyVault']) { $base.keyVault })" -Auth $auth -ReadValue
+$keepPem = ''
+if ($liveApp -and (Test-SitTrustLiveLayer -Resource $liveApp) -and -not "$($trust.Pem)") {
+    try { $keepPem = Get-SitTrustSecretValue -Secrets @((Invoke-SitRest -Method POST -Uri "$arm$appPath/listSecrets?api-version=2024-03-01" -Auth $auth).value) }
+    catch { Write-SitLog "customer trust layer: the running portal's value could not be read ($(("$_" -split "`n")[0]))" WARN }
+}
+$tl = Add-SitTrustLayer -Body $body -Name 'ca-sit-web' -Setting $trust -KeepPem $keepPem -LiveHasLayer:([bool]($liveApp -and (Test-SitTrustLiveLayer -Resource $liveApp)))
+$body = $tl.Body; Write-SitLog $tl.Line $tl.Level
+# B-L3 (1.2.41 review): the portal carries the layer but no PEM could be read (setting unknown / bundle unreadable AND the
+# running value's listSecrets failed) - the whole PUT would take the layer off (v4 point 12). The step ends NOT DONE here.
+if ($tl.Stop) { throw "NOT DONE: $($tl.Line)" }
 Retry409 { Invoke-SitRest -Method PUT -Uri "$arm$appPath`?api-version=2025-01-01" -Body $body -Auth $auth } | Out-Null
 for ($i = 0; $i -lt 60; $i++) { $s = (Invoke-SitRest -Uri "$arm$appPath`?api-version=2025-01-01" -Auth $auth).properties.provisioningState; if ($s -eq 'Succeeded') { break }; if ($s -eq 'Failed') { throw 'ca-sit-web provisioning failed' }; Start-Sleep 5 }
 Write-SitLog "ca-sit-web running image $Tag" OK

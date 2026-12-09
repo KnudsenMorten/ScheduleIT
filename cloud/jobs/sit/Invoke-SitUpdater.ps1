@@ -271,6 +271,24 @@ try {
     }
 } catch { Write-SitLog "sign-in layer / web app restarts: not read ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
+# ---- the customer trust layer (framework CUSTOMER-TRUST-LAYER-1 v4, opt-in; lane l40a, target 1.2.41) --------------------
+# OFF until Invardia support sets the install setting (Key Vault secret customer-trust-ca) with the customer through the
+# Support app + support/Set-ScheduleITCustomerTrustCa.ps1. On every check: the setting read (ARM, Reader on the resource
+# group) and the bundle read through the API (Key Vault Secrets User on that ONE secret, only while set - owner decision
+# 1b081f4f); the VALUE-route parts kept in step - ca-sit-web (point 10) and this job itself (point 13: the self-heal path
+# never depends on the secret it repairs) - whole PATCH, read back by SHA-256, with the rights the job already holds; while
+# set (or it was), every app / job read into the shared helper's TrustLayer block. NEVER a removal: a failed / denied vault
+# read or a secret gone while a part carries the layer changes nothing and is recorded as state 'unreadable' + reason.
+# Recorded in releases/trust-state.json (NEVER the PEM) for the portal's read-only card, the watcher's expiry mails and - once
+# Invardia says live - the heartbeat. A failure is a WARN, never a failed run; the next check tries again.
+try {
+    $tPrev = $null; try { $tp = Get-SitBlob -Account $acct -Container releases -Name (Get-SitTrustStateBlobName) -Auth $auth; if ($tp -and $tp.Content) { $tPrev = $tp.Content | ConvertFrom-Json } } catch { }
+    $tc = Invoke-SitTrustCheck -ResourceGroupId $rgId -VaultName "$kv" -Names (Get-SitTrustResourceNames -DeployedJobs "$env:SIT_DEPLOYED_JOBS") -Auth $auth -Audit ${function:Audit} -Previous $tPrev
+    foreach ($l in $tc.Lines) { Write-SitLog $l.Text $l.Level }
+    try { Set-SitBlob -Account $acct -Container releases -Name (Get-SitTrustStateBlobName) -Content ($tc.Record | ConvertTo-Json -Compress -Depth 6) -Auth $auth | Out-Null }
+    catch { Write-SitLog "trust-state.json not written: $(("$_" -split "`n")[0])" WARN }
+} catch { Write-SitLog "customer trust layer: not checked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+
 # ---- the SQL audit (framework SECURITY-BASELINE-1 §12.23 P8; owner 2026-12-05 "Approve (Recommended)", 1.2.22) -------------
 # The SAME converge the deploy runs (src/ScheduleIT/ScheduleIT.SqlAudit.ps1): the 10 groups to the install's Log Analytics
 # workspace and the principal-AND-action predicate that leaves out only the batch / RPC-completed traffic of id-sit-web,

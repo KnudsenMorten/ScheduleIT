@@ -442,6 +442,22 @@ function Send-Pending {
         [ordered]@{ jobId = "$($_.JobId)"; runId = "$($_.RunId)"; tries = [int]$_.Tries; sinceUtc = "$($_.FirstUtc)"; rowDone = [bool]$_.RowDone; lastError = "$($_.LastError)" } }))
 }
 
+# the customer trust layer on a Windows host (CUSTOMER-TRUST-LAYER-1 point 8; lane l40a): a server uses the Windows
+# certificate store, never the layer - the agent only CHECKS that the customer's CA certificates of the install setting (the
+# update job's releases/trust-state.json: thumbprints and subjects, never the PEM) are in LocalMachine\Root (an intermediate
+# also counts in LocalMachine\CA) and SAYS so in its log, once per change; the customer imports them. Hourly, read only.
+$script:TrustLine = ''
+function Invoke-TrustCheck {
+    try {
+        $b = Get-SitBlob -Account $acct -Container releases -Name (Get-SitTrustStateBlobName)
+        $rec = if ($b -and $b.Content) { $b.Content | ConvertFrom-Json } else { $null }
+        $read = { param($n) $s = [Security.Cryptography.X509Certificates.X509Store]::new($n, [Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine)
+            try { $s.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly); @($s.Certificates) } finally { $s.Close() } }
+        $r = Test-SitHostCustomerTrust -Record $rec -Root @(& $read 'Root') -Intermediate @(& $read 'CA')
+        if ($r.Line -ne $script:TrustLine) { $script:TrustLine = $r.Line; if ($r.State -ne 'unknown' -or $r.Level -ne 'INFO') { Log $r.Line $(if ($r.Level -eq 'OK') { 'INFO' } else { $r.Level }) } }
+    } catch { Log "customer trust layer: not checked ($(("$($_.Exception.Message)" -split "`n")[0]))" 'WARN' }
+}
+
 function Invoke-Hygiene {
     $cut = (Get-Date).AddDays(-$retention)
     Step-Watchdog -NeedSec 600 -Phase 'hygiene'   # many old files on a big server
@@ -512,7 +528,7 @@ while ($true) {
             # what this server offers (ADMIN-UX-1 phase 2): allowed script folders, package opt-in, verified run-as accounts
             Capabilities = (New-SitCapabilities -Config $cfg -Registry $script:RunAsReg -AgentVersion $ver | ConvertTo-Json -Depth 8 -Compress)
         }
-        if (((Get-Date) - $state.lastHygiene).TotalHours -ge 1) { $state.lastHygiene = Get-Date; Invoke-Hygiene }
+        if (((Get-Date) - $state.lastHygiene).TotalHours -ge 1) { $state.lastHygiene = Get-Date; Invoke-Hygiene; Invoke-TrustCheck }
         if (((Get-Date) - $state.lastUpdateCheck).TotalMinutes -ge 30) { $state.lastUpdateCheck = Get-Date; try { Update-Agent } catch { Log "update check failed: $($_.Exception.Message)" 'WARN' } }
     } catch { Log "loop error: $($_.Exception.Message)" 'ERROR' }
     if ($Once) { break }
