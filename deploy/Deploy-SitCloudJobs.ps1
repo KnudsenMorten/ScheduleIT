@@ -20,7 +20,8 @@ param(
     [switch]$SetupReport,                    # switch the setup report back ON after an earlier -NoSetupReport (a deploy keeps a live 'off' otherwise; review round 1 A4)
     [string]$UplinkKeyVaultUrl,               # versionless secret URI of the install key; default: kv-sit-<t>/invardia-install-key (the install's facts)
     [ValidatePattern('^[a-z0-9-]{2,40}$')][string]$Install = 'internal',
-    [string]$Reason = 'ScheduleIT install: converge the cloud jobs'
+    [string]$Reason = 'ScheduleIT install: converge the cloud jobs',
+    [switch]$PatchJobFollows                  # RERUN-PATCH-SCOPE (1.2.45): support\Install-ScheduleIT.ps1 deploys caj-sit-imagepatch right after this step (customer install only; see the scope check at the end)
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -350,6 +351,11 @@ if (@($rightsDoc.roles | Where-Object role -eq 'support-read').Count) {
     $cloud['sit-support-query'] = @{ identity = 'id-sit-support-read'; script = ''; args = ''
         extraEnv = @(@{ name = 'SIT_SUPPORT_QUERY_QUEUE'; value = 'sit-support-query' }) }
     $jobsToDeploy += @{ id = 'sit-support-query'; name = 'ScheduleIT support query'; group = 'ScheduleIT'; enabled = $true; containerJob = 'caj-sit-support-query'; timeoutMinutes = 15; schedule = @{ type = 'event'; queue = 'sit-support-query' }; supportQuery = $true }
+} else {
+    # supportQuery off (the default, or back from on: 1.2.44 review A-M1, lane l45a): caj-sit-support-query is deleted when it
+    # exists and read back as gone - an 'off' install never keeps a job its queue could still wake
+    $sqJob = Remove-SitSupportQueryJob -Auth $auth -JobId "$rgId/providers/Microsoft.App/jobs/caj-sit-support-query"
+    Write-SitLog "support-query off: caj-sit-support-query $(if ($sqJob -eq 'removed') { 'deleted (read back)' } else { 'is not there' })" OK
 }
 # the events job (framework EVENTS-WAKE-1; Invardia 2026-11-30): EVENT-triggered by Invardia's doorbell on ITS queue account
 # (its queue on Invardia's queue account, deploy\internal\SitInternalInstall.ps1; Invardia grants this job's identity Processor + Reader on that queue only),
@@ -622,6 +628,19 @@ if ($inst.Kind -ne 'internal') {
     $pjNow = try { Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/jobs/caj-sit-imagepatch?api-version=2025-01-01" -Auth $auth } catch { $null }
     if (-not $pjNow) { Write-SitLog 'caj-sit-imagepatch is not deployed yet - deploy\Deploy-SitImagePatchJob.ps1 deploys it and ends with the scope check' WARN; return }
 }
-$scope = @(Test-SitPatchScopeLive -Auth $auth -Repo $repo -Install $inst)
+# RERUN-PATCH-SCOPE (1.2.45; a customer install re-run 2026-12-10 stopped here on "caj-sit-pkg-proof is in the deployed SIT_PATCH_JOBS
+# but not in the rights file"): a customer installer re-run deploys caj-sit-imagepatch right AFTER this step (-PatchJobFollows),
+# and that step re-writes the patch job's env from the rights file and ends with its own scope check - a hard stop. So here a
+# finding that only a stale env makes is said (WARN) and left to that step; every finding that remains once the env is what
+# that step writes (a job that runs our image outside the rights file, ...) still stops now. The internal install, and a run
+# by hand, keep the full hard stop.
+$deferred = @()
+if ($PatchJobFollows -and $inst.Kind -ne 'internal') {
+    $sp = Test-SitPatchScopeLive -Auth $auth -Repo $repo -Install $inst -Split
+    $scope = @($sp.Stop); $deferred = @($sp.Deferred)
+    $deferred | ForEach-Object { Write-SitLog "PATCH SCOPE (the image patch job step that follows re-writes caj-sit-imagepatch's env from the rights file and checks the scope again): $_" WARN }
+}
+else { $scope = @(Test-SitPatchScopeLive -Auth $auth -Repo $repo -Install $inst) }
 if ($scope.Count) { $scope | ForEach-Object { Write-SitLog "PATCH SCOPE: $_" ERROR }; throw "the jobs deployed, but the image patch's scope is NOT in step ($($scope.Count) finding(s)) - run deploy\Deploy-SitImagePatchJob.ps1 -Install $($inst.Name) -SkipBuild -Tag <its tag> (after Deploy-ScheduleITBase if the rights file changed)" }
-Write-SitLog 'patch scope OK: caj-sit-imagepatch covers every job and app that runs our images' OK
+if ($deferred.Count) { Write-SitLog "patch scope: $($deferred.Count) finding(s) left to the image patch job step that follows (its env only); nothing else to fix" OK }
+else { Write-SitLog 'patch scope OK: caj-sit-imagepatch covers every job and app that runs our images' OK }

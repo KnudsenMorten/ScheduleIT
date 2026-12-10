@@ -7,7 +7,8 @@
   The journal procedure, its two append-only ledger tables and the customer's audit view are the SHARED helper's
   (src\ScheduleIT.Common\vendor\support-query\SupportQuery.ps1, Get-SupportQueryJournalSql) - deployed verbatim, never here.
   Everything here runs ONLY while the install setting supportQuery is on (Test-SitSupportQueryOn); the new rights wait
-  on the owner's decision 15f4b90b.
+  on the owner's decision 15f4b90b. The one exception is the off teardown (1.2.44 review A-M1, lane l45a):
+  Get-SitSupportQueryReaderDropSql / -GoneSql drop the read identity's user while the setting is off.
 #>
 
 $script:SitSupportQueryProduct = 'sit'
@@ -48,6 +49,18 @@ function Get-SitSupportQueryReaderSql {
         $l.Add("DENY SELECT, INSERT, UPDATE, DELETE, ALTER ON SCHEMA::[sitsupport] TO $u;")
     }
     $l -join "`n"
+}
+
+function Get-SitSupportQueryReaderDropSql {
+    <# Pure. supportQuery off (1.2.44 review A-M1, lane l45a): the read identity's database user is dropped when it exists -
+       DROP USER takes every grant and deny it held with it. Nothing else: the views, the journal procedure and its
+       append-only ledger tables stay (the customer's audit of past reads). #>
+    "IF DATABASE_PRINCIPAL_ID(N'$script:SitSupportQueryReader') IS NOT NULL DROP USER [$script:SitSupportQueryReader];"
+}
+
+function Get-SitSupportQueryReaderGoneSql {
+    # the read-back of Get-SitSupportQueryReaderDropSql: users = 0 when the read identity has no database user (and so no right)
+    "SELECT COUNT(*) AS users FROM sys.database_principals WHERE name = N'$script:SitSupportQueryReader';"
 }
 
 function Get-SitSupportQueryReaderExpected {

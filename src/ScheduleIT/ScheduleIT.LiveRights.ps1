@@ -70,7 +70,10 @@ function Get-SitExpectedRights {
        marked customerOnly and its 'customer installs' rows count; the vendor's install drops them, as Get-SitInstallRights
        does). Graph rows lose their reason; a '[when: ...]' row is optional. Roles an install does not deploy (vendor-only)
        are dropped later by the live identity list.
-       -> [ { Role; Identity; InternetFacing; Azure = [ { Name; Scope; When } ]; Graph = [names]; GraphOptional = [names] } ] #>
+       AzureByInvardia (1.2.45 RIGHTS-LIST-INVARDIA-GRANTED): the role's rights.azureByInvardia rows - roles Invardia grants on
+       its OWN resources outside the install; never expected (never 'missing'), only listed (Compare-SitIdentityRights).
+       -> [ { Role; Identity; InternetFacing; Azure = [ { Name; Scope; When } ]; AzureByInvardia = [ { Name; Scope; When } ];
+              Graph = [names]; GraphOptional = [names] } ] #>
     param([Parameter(Mandatory)]$Rights, [switch]$Customer)
     @(foreach ($r in @($Rights.roles)) {
         if ("$($r.identity)" -cnotmatch '^id-sit-[a-z0-9-]+$') { continue }
@@ -79,10 +82,14 @@ function Get-SitExpectedRights {
             if (-not $Customer -and "$x" -match '\bcustomer installs\b') { continue }
             $p = ConvertFrom-SitRightRow -Row "$x"; if ($p) { $p }
         })
+        $byInv = @(foreach ($x in @($(if ($r.rights -and $r.rights.PSObject.Properties['azureByInvardia']) { $r.rights.azureByInvardia }) | Where-Object { $_ })) {
+            $p = ConvertFrom-SitRightRow -Row "$x"; if ($p) { $p }
+        })
         $g = @($r.rights.graph | Where-Object { $_ })
         [pscustomobject]@{ Role = "$($r.role)"; Identity = "$($r.identity)"
             InternetFacing = [bool]($r.PSObject.Properties['internetFacing'] -and $r.internetFacing -eq $true)
             Azure = $az
+            AzureByInvardia = $byInv
             Graph = @($g | Where-Object { "$_" -notmatch '\[when:' } | ForEach-Object { ("$_" -replace '\s*\[.*$', '').Trim() } | Where-Object { $_ })
             GraphOptional = @($g | Where-Object { "$_" -match '\[when:' } | ForEach-Object { ("$_" -replace '\s*\[.*$', '').Trim() } | Where-Object { $_ }) }
     })
@@ -242,6 +249,19 @@ function Compare-SitIdentityRights {
                 # held at the scope or above it (a broader assignment also answers it; it is then reported as also held)
                 $cover = @($held | Where-Object { (Test-SitRoleNameMatch -Want $row.Name -Have $_.RoleName) -and ($_.Scope -eq $id -or $id.StartsWith("$($_.Scope)/")) })
                 if (-not $cover.Count) { $missing.Add("$($row.Name)@$($row.Scope)"); $ids.Add((ConvertTo-SitPermissionId -Role $Expected.Role -Kind azure -Right "$($row.Name)@$($row.Scope)")) }
+            }
+        }
+        # RIGHTS-LIST-INVARDIA-GRANTED (1.2.45, lane l45b): a role Invardia grants on its OWN resource (rights.azureByInvardia)
+        # is listed, never expected: a held role of the same name in ANOTHER resource group answers it (never reported as
+        # also held); none held is never 'missing' from the product side (Invardia grants it and reads it itself). A held one
+        # in the install's own group, at the subscription or above is NOT answered by it (it stays 'also held').
+        $rgL = $rg.ToLowerInvariant()
+        foreach ($row in @($(if ($Expected.PSObject.Properties['AzureByInvardia']) { $Expected.AzureByInvardia }) | Where-Object { $_ })) {
+            if (-not $rgL) { continue }
+            for ($i = 0; $i -lt $held.Count; $i++) {
+                $s = $held[$i].Scope
+                if ($s -notmatch '^/subscriptions/[^/]+/resourcegroups/[^/]+(/|$)' -or $s -eq $rgL -or $s.StartsWith("$rgL/")) { continue }
+                if (Test-SitRoleNameMatch -Want $row.Name -Have $held[$i].RoleName) { $listed[$i] = $true }
             }
         }
         for ($i = 0; $i -lt $held.Count; $i++) {

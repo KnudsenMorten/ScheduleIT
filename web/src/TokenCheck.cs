@@ -54,9 +54,16 @@ public static class TokenCheck {
     // (application) claim - an ID token carries neither. Checked FIRST on the person path (VerifyAsync), whatever the audience.
     // (The enrollment proof is no bearer for this API: it is judged with the ARM audience only, which no ID token carries, and
     // EnrollRefusal refuses an ID token's shape there as well.)
+    // 1.2.45 SB1-APP-CALL-WORDING (framework SECURITY-BASELINE-1 v2 at Invardia df2e6726b + 092666a72: "an application call
+    // needs idtyp=app AND roles; a nonce is refused; roles alone never proves an application"): a bearer without scp passes
+    // ONLY with roles AND idtyp=app - so the wording holds here by construction, not by the person check behind it (the portal
+    // API accepts no application call today: PersonRefusal still needs scp user_impersonation). The portal's registration
+    // asks for the idtyp optional claim on its access tokens (deploy/Deploy-SitWeb.ps1), so a real application token has it.
     public static string? ApiBearerRefusal(ClaimsIdentity id) {
         var scp = (Claim(id, "scp") ?? "").Trim();
-        if (scp == "" && !id.FindAll("roles").Any(c => !string.IsNullOrWhiteSpace(c.Value))) return "no scp or roles claim - not an access token for this API (an ID token?)";
+        if (scp != "") return null;
+        if (!id.FindAll("roles").Any(c => !string.IsNullOrWhiteSpace(c.Value))) return "no scp or roles claim - not an access token for this API (an ID token?)";
+        if ((Claim(id, "idtyp") ?? "").Trim() != "app") return "roles without idtyp=app - roles alone never prove an application token";
         return null;
     }
 
@@ -72,6 +79,11 @@ public static class TokenCheck {
     // 1.2.43 ID-TOKEN-AS-BEARER-TEST (framework SECURITY-BASELINE-1 v2 point 2): an ID token is never an app-only token - it
     // has no scp either, so without these two lines a person's ID token passed this check alone. An ID token carries a nonce
     // and no app id (appid / azp - every access token names its client); both are refused here.
+    // 1.2.45 SB1-APP-CALL-WORDING: idtyp stays OPTIONAL here on purpose (unlike ApiBearerRefusal). The one caller is a server's
+    // enrollment proof - its managed identity's token for Azure Resource Manager - and ARM's access tokens carry only the
+    // optional claims ARM's own registration asks for; whether they carry idtyp is not proven, and requiring it unproven could
+    // refuse every enrollment. A present idtyp must be 'app'; a nonce, an scp or a missing app id is refused either way.
+    // A live read of a managed-identity ARM token on the internal install decides later whether it becomes required (DESIGN).
     public static string? AppOnlyRefusal(ClaimsIdentity id, string tenantId) {
         if (Claim(id, "tid") != tenantId) return "not this tenant";
         if (id.FindFirst("scp") is not null || (Claim(id, "idtyp") is { } t && t != "app")) return "not an app-only token";

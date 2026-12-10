@@ -1324,8 +1324,30 @@ function Remove-SitSupportSender {
         Where-Object { "$($_.properties.scope)" -eq $QueueId -and "$($_.properties.roleDefinitionId)" -match "/$([regex]::Escape($SenderRoleId))$" }) }
     $have = & $list
     foreach ($a in $have) { try { $null = Invoke-SitRest -Method DELETE -Uri "https://management.azure.com$($a.id)?api-version=2022-04-01" -Auth $Auth } catch { if ("$_" -notmatch 'HTTP 404') { throw } } }
-    if (@(& $list).Count) { throw 'the Support app''s sender right on sit-support did not read back as removed - run the install again' }
+    if (@(& $list).Count) { throw "the Support app's sender right on $(("$QueueId" -split '/')[-1]) did not read back as removed - run the install again" }
     @($have).Count
+}
+function Remove-SitSupportQuerySender {
+    <# supportQuery off (PRIVATE-SUPPORT-READ-1 v2; 1.2.44 review A-M1, lane l45a - the decision 15f4b90b promises the sender
+       goes at off): the Support app's Storage Queue Data Message Sender on the queue sit-support-query is taken away and read
+       back (Remove-SitSupportSender), whatever the customer's support level. The queue not there = nothing to take: -1. #>
+    param([Parameter(Mandatory)][hashtable]$Auth, [Parameter(Mandatory)][string]$QueueId, [Parameter(Mandatory)][string]$SenderRoleId)
+    $q = try { Invoke-SitRest -Uri "https://management.azure.com$QueueId`?api-version=2023-05-01" -Auth $Auth -MaxRetries 1 } catch { if ("$_" -match 'HTTP 404') { $null } else { throw } }
+    if (-not $q) { return -1 }
+    Remove-SitSupportSender -Auth $Auth -QueueId $QueueId -SenderRoleId $SenderRoleId
+}
+function Remove-SitSupportQueryJob {
+    <# supportQuery off (PRIVATE-SUPPORT-READ-1 v2; 1.2.44 review A-M1, lane l45a): the container job caj-sit-support-query is
+       deleted when it exists and read back as gone (GET until 404). -> 'removed' | 'none'. A job still there after the wait
+       throws (never a silent 'off' while the job can still be woken). #>
+    param([Parameter(Mandatory)][hashtable]$Auth, [Parameter(Mandatory)][string]$JobId, [int]$Tries = 30, [int]$WaitSec = 10)
+    $uri = "https://management.azure.com$JobId`?api-version=2025-01-01"
+    $get = { try { Invoke-SitRest -Uri $uri -Auth $Auth -MaxRetries 1 } catch { if ("$_" -match 'HTTP 404') { $null } else { throw } } }
+    if (-not (& $get)) { return 'none' }
+    try { $null = Invoke-SitRest -Method DELETE -Uri $uri -Auth $Auth } catch { if ("$_" -notmatch 'HTTP 404') { throw } }
+    if (Test-SitDryRun) { return 'removed' }
+    for ($i = 0; $i -lt $Tries; $i++) { if (-not (& $get)) { return 'removed' }; if ($WaitSec) { Start-Sleep -Seconds $WaitSec } }
+    throw "$(("$JobId" -split '/')[-1]) did not read back as deleted - run the install again"
 }
 function Set-SitWebAppOwner {
     <# The app registration's owner becomes the install's updater (added, read back); then the Invardia Support app is

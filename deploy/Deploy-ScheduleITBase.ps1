@@ -332,7 +332,8 @@ foreach ($role in $rights.roles) {
         # the customer's level is none (kept by deploy\Deploy-SitSql.ps1, which also removes the right): never granted again
         $lvlNow = if (Test-Path -LiteralPath $inst.FactsPath) { "$((Get-Content -LiteralPath $inst.FactsPath -Raw | ConvertFrom-Json).PSObject.Properties['supportLevel'].Value)" } else { '' }
         if ($lvlNow -eq 'none') { Write-SitLog 'support-app: the customer''s support level is none - no sender right on sit-support' INFO; continue }
-        foreach ($r in @($role.rights.azure)) { $name, $scope = ($r -replace '\s*\[[^\]]*\]\s*$', '') -split '@', 2; Grant (Resolve-Scope $scope.Trim()) $ia.ObjectId $name.Trim() -Standing }
+        # every [note] off (lane l45a: the support-query row carries two - [when: support-query] [approvalDecision: ...])
+        foreach ($r in @($role.rights.azure)) { $name, $scope = ($r -replace '\s*\[[^\]]*\]', '') -split '@', 2; Grant (Resolve-Scope $scope.Trim()) $ia.ObjectId $name.Trim() -Standing }
         continue
     }
     $p = if ($role.PSObject.Properties['principalId'] -and $role.principalId) { $role.principalId } else { $ids[$role.identity].principalId }

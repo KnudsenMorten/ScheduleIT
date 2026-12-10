@@ -58,6 +58,24 @@ function Get-SitPatchScopeDrift {
     @($f)
 }
 
+function Split-SitPatchScopeDrift {
+    <# RERUN-PATCH-SCOPE (1.2.45; a customer install re-run 2026-12-10): a customer install's re-run deploys the cloud jobs BEFORE it
+       redeploys caj-sit-imagepatch, so the patch job's env may still carry an earlier deploy's list (a vendor-only
+       caj-sit-pkg-proof). Deploy-SitImagePatchJob re-writes SIT_PATCH_JOBS / SIT_PATCH_APP / SIT_PATCH_KEEP from the rights
+       file and the excluded jobs' images, then ends with its own scope check (a hard stop). This splits the findings:
+         Stop     = the drift that is STILL there once the env is what Deploy-SitImagePatchJob writes (a job that runs our image
+                    outside the rights file, an excluded job in the rights file, ...): never fixed by that step - a stop now
+         Deferred = the rest: only the patch job's env is stale, and the image patch job step that follows fixes it
+       Same parameters as Get-SitPatchScopeDrift. -> [pscustomobject]@{ Stop; Deferred } #>
+    param([Parameter(Mandatory)]$Rights, [string[]]$DeployedJobs, [string]$DeployedApp, [object[]]$InRg, [Parameter(Mandatory)][string]$Registry,
+          [string[]]$Excluded = @(), [string[]]$DeployedKeep = @())
+    $all = @(Get-SitPatchScopeDrift -Rights $Rights -DeployedJobs $DeployedJobs -DeployedApp $DeployedApp -InRg $InRg -Registry $Registry -Excluded $Excluded -DeployedKeep $DeployedKeep)
+    # what Deploy-SitImagePatchJob writes: the rights file's jobs + app, and what the excluded jobs run (Get-SitPatchKeepImages)
+    $keepAfter = @($InRg | Where-Object { $_ -and $_.kind -ne 'containerApps' -and $_.name -in $Excluded } | ForEach-Object { "$($_.image)" } | Where-Object { $_ } | Sort-Object -Unique)
+    $stop = @(Get-SitPatchScopeDrift -Rights $Rights -DeployedJobs @($Rights.Jobs) -DeployedApp "$(@($Rights.Apps)[0])" -InRg $InRg -Registry $Registry -Excluded $Excluded -DeployedKeep $keepAfter)
+    [pscustomobject]@{ Stop = @($stop); Deferred = @($all | Where-Object { $_ -notin $stop }) }
+}
+
 function Get-SitPatchKeepImages {
     # what the jobs the image patch may never touch run now (a customer's caj-sit-support): the images its clean-up keeps
     param([Parameter(Mandatory)]$Auth, [Parameter(Mandatory)][string]$ResourceGroupId, [string[]]$Excluded = @())
@@ -89,8 +107,9 @@ function Sync-SitPatchKeep {
 
 function Test-SitPatchScopeLive {
     # the live check with the deploy identity ($Auth); returns the findings. -Install: the install's profile
-    # (deploy\SitInstall.ps1), default the internal install
-    param([Parameter(Mandatory)]$Auth, [Parameter(Mandatory)][string]$Repo, $Install)
+    # (deploy\SitInstall.ps1), default the internal install. -Split (RERUN-PATCH-SCOPE, 1.2.45): returns
+    # Split-SitPatchScopeDrift's { Stop; Deferred } instead - only for a caller that deploys caj-sit-imagepatch next
+    param([Parameter(Mandatory)]$Auth, [Parameter(Mandatory)][string]$Repo, $Install, [switch]$Split)
     if (-not $Install) { $Install = Get-SitInstallProfile -Install internal -Repo $Repo }
     $base = Read-SitInstallFacts $Install
     $rights = Get-SitPatchScopeFromRights (Get-SitInstallRights -Profile $Install -Rights (Get-Content (Join-Path $Repo 'deploy\sit-identity-rights.json') -Raw | ConvertFrom-Json))
@@ -102,12 +121,18 @@ function Test-SitPatchScopeLive {
             }
         })
     $pj = @($inRg | Where-Object name -eq 'caj-sit-imagepatch')[0]
-    if (-not $pj) { return @('caj-sit-imagepatch is not deployed: nothing patches the images') }
+    if (-not $pj) {
+        $none = 'caj-sit-imagepatch is not deployed: nothing patches the images'
+        if ($Split) { return [pscustomobject]@{ Stop = @($none); Deferred = @() } }
+        return @($none)
+    }
     $envv = { param($n) "$(@($pj.env | Where-Object name -eq $n)[0].value)" }
     # a customer's caj-sit-support is never patched (Invardia ruling 2026-12-05): kept by the clean-up instead
     $excl = if ($Install.Kind -ne 'internal') { @($script:SitPatchExcludedJobs) } else { @() }
-    Get-SitPatchScopeDrift -Rights $rights -DeployedJobs ((& $envv 'SIT_PATCH_JOBS') -split ',') -DeployedApp (& $envv 'SIT_PATCH_APP') -InRg $inRg -Registry $base.registry `
-        -Excluded $excl -DeployedKeep ((& $envv 'SIT_PATCH_KEEP') -split ',')
+    $da = @{ Rights = $rights; DeployedJobs = ((& $envv 'SIT_PATCH_JOBS') -split ','); DeployedApp = (& $envv 'SIT_PATCH_APP'); InRg = $inRg; Registry = $base.registry
+        Excluded = $excl; DeployedKeep = ((& $envv 'SIT_PATCH_KEEP') -split ',') }
+    if ($Split) { return (Split-SitPatchScopeDrift @da) }
+    Get-SitPatchScopeDrift @da
 }
 
 if ($Check) {

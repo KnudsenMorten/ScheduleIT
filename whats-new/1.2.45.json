@@ -1,0 +1,26 @@
+{
+  "version": "1.2.45",
+  "date": "2026-12-10",
+  "type": "feature",
+  "summary": "Running the installer again goes through, a steadier security image update, and a stricter check of application calls.",
+  "new": [
+    {
+      "title": "A stricter check of application calls",
+      "text": "A call that presents roles is taken as an application only when its token also says it was issued to an application. Roles alone never prove an application."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Running the installer again goes through",
+      "text": "Running the installer again on an existing installation no longer stops at the security image update job's scope check. The same run puts that job's settings right."
+    },
+    {
+      "title": "A queued OS check is waited for",
+      "text": "The security image update job now waits for an operating-system check that the registry still holds in its queue, and decides it on the next run instead of failing."
+    },
+    {
+      "title": "Support queries, still off, safer when switched off",
+      "text": "The prepared support query path is removed cleanly when it is switched off again, and it reads long run details in full. It stays off: nothing is created in your installation until it is enabled."
+    }
+  ]
+}

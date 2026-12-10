@@ -128,12 +128,43 @@ function Resolve-SitOsCheck {
          error    = a real ACR end (Failed / Canceled / Error / Timeout / anything else), or a Succeeded run without an answer
                     (a failed apt-get update, no marker line): the run's failure, as before #>
     param([string]$Status, [AllowNull()][AllowEmptyString()][string]$Log, [bool]$LogRead = $true)
-    if (-not $Status -or $Status -in 'Queued', 'Started', 'Running') { return [pscustomobject]@{ Outcome = 'checking'; Pending = $null; Why = $(if ($Status) { "still $Status" } else { 'status not read' }) } }
+    # IMAGEPATCH-ACR-QUEUE-WAIT (1.2.45): a Queued run has not started - it waits in the ACR queue, said so
+    if ($Status -eq 'Queued') { return [pscustomobject]@{ Outcome = 'checking'; Pending = $null; Why = 'still Queued in the ACR queue (not started yet)' } }
+    if (-not $Status -or $Status -in 'Started', 'Running') { return [pscustomobject]@{ Outcome = 'checking'; Pending = $null; Why = $(if ($Status) { "still $Status" } else { 'status not read' }) } }
     if ($Status -ne 'Succeeded') { return [pscustomobject]@{ Outcome = 'error'; Pending = $null; Why = "ended $Status" } }
     if (-not $LogRead) { return [pscustomobject]@{ Outcome = 'checking'; Pending = $null; Why = 'Succeeded, its log could not be read' } }
     $n = Get-SitOsPending $Log
     if ($null -eq $n) { return [pscustomobject]@{ Outcome = 'error'; Pending = $null; Why = 'ended Succeeded' } }
     [pscustomobject]@{ Outcome = 'answer'; Pending = [int]$n; Why = '' }
+}
+# IMAGEPATCH-ACR-QUEUE-WAIT (1.2.45, Invardia task 00d9f970): internal's run ll9vm (2026-12-10 06:33Z) gave up on ACR run cb8m
+# while ACR held it QUEUED 5 min (created 06:34:31Z, started 06:39:32Z, succeeded 06:39:58Z). The wait now counts from the
+# run's START: a Queued run may wait in the ACR queue up to $OsCheckQueueMinutes from its creation, and once started it gets
+# its own $OsCheckMinutes from the start. Never shorter than the caller's bound (-Until).
+$script:OsCheckQueueMinutes = 15
+function ConvertTo-SitUtcTime($T) {
+    # an ARM time (string / DateTime / DateTimeOffset) -> UTC [datetime], $null when it cannot be read (pure)
+    if ($null -eq $T -or "$T" -eq '') { return $null }
+    if ($T -is [datetime]) { return $T.ToUniversalTime() }
+    if ($T -is [DateTimeOffset]) { return $T.UtcDateTime }
+    $o = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse("$T", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$o)) { return $o.UtcDateTime }
+    $null
+}
+function Get-SitOsCheckBound {
+    <# The end of the wait for one OS check run (pure): -Until = the caller's bound; -Run = the ARM GET of the ACR run.
+         Queued (not started) -> at least its createTime + $OsCheckQueueMinutes (the ACR queue)
+         started              -> at least its startTime + $OsCheckMinutes (its own run time, counted from its START)
+       A time that cannot be read leaves -Until. -> [datetime] UTC #>
+    param([Parameter(Mandatory)][datetime]$Until, $Run)
+    $b = $Until   # the job passes a UTC time ([datetime]::UtcNow-based)
+    $p = if ($Run) { $Run.properties } else { $null }
+    if (-not $p) { return $b }
+    $st = "$($p.status)"
+    $start = ConvertTo-SitUtcTime $p.startTime
+    if ($st -ne 'Queued' -and $start) { $s = $start.AddMinutes($script:OsCheckMinutes); if ($s -gt $b) { $b = $s } }
+    elseif ($st -eq 'Queued') { $c = ConvertTo-SitUtcTime $p.createTime; if ($c) { $q = $c.AddMinutes($script:OsCheckQueueMinutes); if ($q -gt $b) { $b = $q } } }
+    $b
 }
 # IMAGEPATCH-OSCHECK-BOUND (1.2.40 review A M1 + B L1-L3): "not decided" has an end. The OS check's state is kept across wakes on
 # caj-sit-updater's tag sit-patch-oscheck = 't=<task>;d=<deferred builds>;<repo>=<ACR run id>/<running digest, 12>/<undecided
@@ -271,8 +302,13 @@ function Select-SitPatchTask([object[]]$Tasks, [string]$Held, [string]$PreferId)
     $ours = @($mine | Where-Object { "$($_.status)" -eq 'claimed' -and "$($_.claimedBy)" -in $Held, $script:Holder })   # ($Held is a [string] parameter)
     if ($PreferId) { return @($mine | Where-Object { "$($_.taskId)" -eq $PreferId -and ("$($_.status)" -eq 'open' -or $_ -in $ours) }) | Select-Object -First 1 }
     $due = { [datetime]"$($_.dueAt ?? $_.createdAt)" }
-    if ($ours) { return @($ours | Sort-Object $due)[0] }
-    @($mine | Where-Object { "$($_.status)" -eq 'open' } | Sort-Object $due) | Select-Object -First 1
+    # CVE-TASK-CLOSE-ON-RESCAN-1 (1.2.46): a held task Invardia's image scan owns (it closes it, never this job) never blocks
+    # newer work: held plain tasks first, then the oldest-due open one, then a held scan-owned one
+    $plain = @($ours | Where-Object { -not (Test-SitScanOwnedTask $_) }); $scan = @($ours | Where-Object { Test-SitScanOwnedTask $_ })
+    if ($plain) { return @($plain | Sort-Object $due)[0] }
+    $open = @($mine | Where-Object { "$($_.status)" -eq 'open' } | Sort-Object $due) | Select-Object -First 1
+    if ($open) { return $open }
+    if ($scan) { return @($scan | Sort-Object $due)[0] }
 }
 function Get-SitPatchState([System.Collections.IDictionary]$Resources) {
     # $Resources: name -> @{ Kind; Image; Tags (hashtable) }. -> the live patch (its task, resources, images) and the tasks
@@ -874,6 +910,32 @@ public static class SitHardStop {
     $ms = [long][Math]::Max(0, ($At.ToUniversalTime() - [datetime]::UtcNow).TotalMilliseconds)
     [pscustomobject]@{ Timer = [SitHardStop]::Arm($ms, $Why, $Code) }
 }
+# CVE-TASK-CLOSE-ON-RESCAN-1 (1.2.46): the close rules ABOVE the -Library return, so the Pester suite loads them (Invoke-Inv / Say are
+# resolved at call time)
+function Test-SitScanOwnedTask($Task) {
+    # CVE-TASK-CLOSE-ON-RESCAN-1 (1.2.46, Invardia 2026-12-10): a task Invardia's image scan opened (source
+    # agent:security:image-scan*) is closed by that scan on a clean rescan of the running digest (0 High / 0 Critical),
+    # never by this job - "already on the newest base" or our own proof is not a scan (PIM / SI / EPS closed CVE tasks
+    # falsely that way). Pure.
+    "$(if ($Task) { $Task.source })" -like 'agent:security:image-scan*'
+}
+function Test-SitScanOwnsCloseAnswer([int]$Status, $Body) {
+    # the back office's guard (Invardia 1.0.1756): a 'done' close of an image-scan task answers 409 { error: 'scanOwnsClose' }. Pure.
+    $Status -eq 409 -and "$(if ($Body) { $Body.error })" -eq 'scanOwnsClose'
+}
+function Close-Task([string]$Id, [string]$Evidence, [switch]$Cancelled) {
+    # a customer install has no Invardia board: the outcome is this line + the resources' tags (the updater audits them)
+    if ($script:Mode -eq 'customer') { Say "OUTCOME $Id$(if ($Cancelled) { ' (not released)' }): $Evidence"; return }
+    # CVE-TASK-CLOSE-ON-RESCAN-1: an image-scan task is never closed done by this job - the outcome is said, the claim stays
+    if (-not $Cancelled -and (Test-SitScanOwnedTask $script:CurrentTask) -and "$($script:CurrentTask.taskId)" -eq $Id) {
+        Say "OUTCOME $Id (the claim stays - Invardia's image scan closes it on a clean rescan of the running digest): $Evidence"; return
+    }
+    $b = [ordered]@{ evidence = (Get-SitCheckEvidence $Evidence); holder = $script:Holder }; if ($Cancelled) { $b.cancelled = $true }
+    $r = Invoke-Inv POST "/api/tasks/$Id/close" $b
+    if (Test-SitScanOwnsCloseAnswer $r.Status $r.Body) { Say "task $Id stays claimed: Invardia's image scan owns its close (409 scanOwnsClose) - not retried as a failure; outcome: $Evidence"; return }
+    if ($r.Status -ge 300) { throw "close $Id -> HTTP $($r.Status)" }
+    Say "task $Id closed$(if ($Cancelled) { ' (cancelled)' }): $Evidence"
+}
 if ($Library) { return }
 
 # ---------------------------------------------------------------- the run
@@ -940,14 +1002,6 @@ function Add-ReleaseStep([string]$TaskId, [string]$Step, $AtUtc, [string]$Detail
         Invoke-SitSql -NonQuery -Auth $mi -Retries 1 -Parameters $row -Query 'INSERT sit.security_releases (TaskId, Step, AtUtc, Detail) VALUES (@t, @s, @a, @d)' | Out-Null
         Say "release step recorded: $Step $($row.a.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
     } catch { Say "release step '$Step' not recorded: $((("$($_.Exception.Message)") -split "`n")[0])" }
-}
-function Close-Task([string]$Id, [string]$Evidence, [switch]$Cancelled) {
-    # a customer install has no Invardia board: the outcome is this line + the resources' tags (the updater audits them)
-    if ($script:Mode -eq 'customer') { Say "OUTCOME $Id$(if ($Cancelled) { ' (not released)' }): $Evidence"; return }
-    $b = [ordered]@{ evidence = (Get-SitCheckEvidence $Evidence); holder = $script:Holder }; if ($Cancelled) { $b.cancelled = $true }
-    $r = Invoke-Inv POST "/api/tasks/$Id/close" $b
-    if ($r.Status -ge 300) { throw "close $Id -> HTTP $($r.Status)" }
-    Say "task $Id closed$(if ($Cancelled) { ' (cancelled)' }): $Evidence"
 }
 function Open-Task([string]$Title, [string]$Evidence, [string]$Dedupe) {
     # a customer install: never silent (NO-SILENT-ACTION-1) - an ACTION line in the job's log; the rollback / failure itself
@@ -1122,7 +1176,9 @@ function Wait-OsCheck([string]$Repo, [string]$RunId, [datetime]$Until, [switch]$
     # as before. 'checking' (still running at the bound, or the log not readable) is never "0" and never a failure by itself:
     # decided next wake, at most $OsCheckMaxWakes wakes in a row (IMAGEPATCH-OSCHECK-BOUND). -Reused: an earlier wake's run
     # (read at once; 'gone' = it is not there any more).
-    $st = ''; $first = $true; $vetted = -not $Reused
+    # IMAGEPATCH-ACR-QUEUE-WAIT (1.2.45): the bound moves with the run - a Queued run waits in the ACR queue up to
+    # $OsCheckQueueMinutes from its creation, a started one gets $OsCheckMinutes from its START (Get-SitOsCheckBound)
+    $st = ''; $first = $true; $vetted = -not $Reused; $bound = $Until
     do {
         # a REUSED run (an earlier wake's) is read at once: it has usually ended long ago
         if (-not ($first -and $Reused)) { Start-Sleep 10 }; $first = $false
@@ -1136,13 +1192,14 @@ function Wait-OsCheck([string]$Repo, [string]$RunId, [datetime]$Until, [switch]$
                 $vetted = $true
             }
             $st = "$($rr.properties.status)"
+            $bound = Get-SitOsCheckBound -Until $Until -Run $rr
         } catch {
             $em = ((("$($_.Exception.Message)") -split "`n")[0])
             # the earlier wake's run is gone (purged / unknown): no answer to read - a new run is started for it
             if ($Reused -and $em -match '404|NotFound') { Say "$Repo OS check: the earlier ACR run $RunId is not there any more ($em) - a new run"; return [pscustomobject]@{ Outcome = 'gone'; Pending = $null; RunId = $RunId; Status = '' } }
             Say "$Repo OS check (ACR run $RunId): status not read ($em) - reading again"
         }
-    } while ((-not $st -or $st -in 'Queued', 'Started', 'Running') -and [datetime]::UtcNow -lt $Until)
+    } while ((-not $st -or $st -in 'Queued', 'Started', 'Running') -and [datetime]::UtcNow -lt $bound)
     $log = $null; $read = $false; $logWhy = ''
     if ($st -eq 'Succeeded') {
         try {
@@ -1153,7 +1210,7 @@ function Wait-OsCheck([string]$Repo, [string]$RunId, [datetime]$Until, [switch]$
     $o = Resolve-SitOsCheck -Status $st -Log $log -LogRead $read
     if ($o.Outcome -eq 'error') { throw "the OS check of $Repo (ACR run $RunId) $($o.Why) without an answer" }
     if ($o.Outcome -eq 'checking') {
-        Say "OS check of $Repo still running (ACR run $RunId$(if ($st -in 'Succeeded', '') { ": $($o.Why)$(if ($logWhy) { " - $logWhy" })" } else { ", $st" })) - decided on the next wake"
+        Say "OS check of $Repo still running (ACR run $RunId$(if ($st -in 'Succeeded', '') { ": $($o.Why)$(if ($logWhy) { " - $logWhy" })" } elseif ($st -eq 'Queued') { ": $($o.Why), waited until $($bound.ToString('HH:mm:ss'))Z" } else { ", $st" })) - decided on the next wake"
         return [pscustomobject]@{ Outcome = 'checking'; Pending = $null; RunId = $RunId; Status = $st; Why = $o.Why }
     }
     Say "$Repo OS check (ACR run $RunId$(if ($Reused) { ', from an earlier wake' })): $($o.Pending) pending Ubuntu security update(s)"
@@ -2026,6 +2083,7 @@ try {
         exit 4
     }
     if (-not $task) { Say 'no open image-patch task: nothing to do'; exit 0 }
+    $script:CurrentTask = $task
     $tid = "$($task.taskId)"
     Say "image-patch task $tid ($($task.status), due $($task.dueAt)): $($task.title)"
     # IMAGEPATCH-OSCHECK-BOUND: the earlier wakes' OS check runs and counts; a partial release keeps its task for the held repo
@@ -2080,6 +2138,9 @@ try {
     if (-not $plan) {
         $age = ($now - ([datetime]"$($task.createdAt ?? $task.dueAt)").ToUniversalTime()).TotalMinutes
         if ($age -lt 60) { Say "nothing moved yet ($([int]$age) min after the task) - MCR may lag; next run"; exit 0 }
+        # CVE-TASK-CLOSE-ON-RESCAN-1: an image-scan task here is NOT fixable image-only (the finding is not in the base or an
+        # Ubuntu package this job can update - e.g. a NuGet / SDK-tool DLL): said, never closed, no release step per wake; a code release fixes it
+        if (Test-SitScanOwnedTask $task) { Say "NOT FIXABLE IMAGE-ONLY: task $tid ($($task.title)) - every running image is already on Microsoft's newest base and no Ubuntu security update is pending, so a rebuild cannot clear its findings; a code release must (the claim stays, Invardia's scan closes it on a clean rescan)"; exit 0 }
         Add-ReleaseStep $tid nothing ([datetime]::UtcNow) 'every running image is already on the newest base, no Ubuntu security update pending'
         Close-Task $tid "nothing to release: every running image is already on Microsoft's newest base ($(@($script:Images.Keys | ForEach-Object { "$_ $($script:Images[$_].base):$($script:Images[$_].tag)" }) -join ', ')) and no Ubuntu security update is pending"
         exit 0

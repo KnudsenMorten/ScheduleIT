@@ -278,6 +278,15 @@ SELECT OBJECT_DEFINITION(OBJECT_ID(N'sitstats.usp_RefreshStatistics')) AS def,
         $sqRights = Test-SitSupportQueryReaderRights -Rows @(Invoke-SitSql -Auth $auth -Query (Get-SitSupportQueryReaderReadSql)) -WithSupportSchema $sqSupportSchema
         if (-not $sqRights.Ok) { throw "support-query: $script:SitSupportQueryReader does not hold exactly its listed rights: $($sqRights.Errors -join '; ')" }
         Write-SitLog "support-query: sitsupportread (views + the helper's journal, owned by schema sit's owner, ledger tables as shipped, no synonym / function) and $script:SitSupportQueryReader's exact rights (SELECT on sitsupportread, EXECUTE on the journal$(if ($sqSupportSchema) { ' and sitsupport.usp_SupportLevel' }), VIEW DEFINITION, DENY on the base schemas) read back" OK
+    } else {
+        # supportQuery off (the default, or back from on: 1.2.44 review A-M1, lane l45a): the read identity's database user is
+        # dropped when it exists - and with it every grant and deny it held - and read back as gone. The views, the journal and
+        # its append-only ledger tables stay (the customer's audit of past reads; nobody else can read sitsupportread).
+        . (Join-Path $PSScriptRoot 'SitSupportQuery.ps1')
+        Invoke-SitSql -NonQuery -Auth $auth -Query (Get-SitSupportQueryReaderDropSql) | Out-Null
+        $sqGone = @(Invoke-SitSql -Auth $auth -Query (Get-SitSupportQueryReaderGoneSql))[0]
+        if ("$($sqGone.users)" -ne '0') { throw "support-query off: the database user $script:SitSupportQueryReader did not read back as dropped - run the install again" }
+        Write-SitLog "support-query off: no database user $script:SitSupportQueryReader (dropped if it was there, read back)" OK
     }
     # read back: every member is in its role and in nothing broad
     $rb = Invoke-SitSql -Auth $auth -Query "SELECT r.name AS role, m.name AS member FROM sys.database_role_members x JOIN sys.database_principals r ON r.principal_id = x.role_principal_id JOIN sys.database_principals m ON m.principal_id = x.member_principal_id WHERE m.type = 'E'"
@@ -354,6 +363,14 @@ if ($inst.Kind -ne 'internal' -and $supportLevel) {
             Write-SitLog "support level none: the Support app's sender right on sit-support-query is not there ($n removed, read back)" OK
         }
     }
+}
+# supportQuery off (1.2.44 review A-M1, lane l45a; the decision 15f4b90b promises the sender goes at off): the Support app's
+# sender right on sit-support-query is taken away whatever the support level, when the queue is there, and read back
+if ($inst.Kind -ne 'internal' -and -not @($rights.roles | Where-Object role -eq 'support-read').Count) {
+    $f = [uri]::EscapeDataString("roleName eq 'Storage Queue Data Message Sender'")
+    $sqSenderId = @((Invoke-SitRest -Uri "$arm/subscriptions/$($base.subscriptionId)/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01&`$filter=$f" -Auth $auth).value)[0].name
+    $n = Remove-SitSupportQuerySender -Auth $auth -QueueId "$rgId/providers/Microsoft.Storage/storageAccounts/$($base.storageAccount)/queueServices/default/queues/sit-support-query" -SenderRoleId "$sqSenderId"
+    Write-SitLog "support-query off: the Support app's sender right on sit-support-query is not there ($(if ($n -lt 0) { 'no queue' } else { "$n removed, read back" }))" OK
 }
 if ($adminGroup) { $base | Add-Member -NotePropertyName sqlLoginWaitSeconds -NotePropertyValue ([int]$loginWait.seconds) -Force }
 $base | Add-Member -NotePropertyName sqlServer -NotePropertyValue "$server.database.windows.net" -Force

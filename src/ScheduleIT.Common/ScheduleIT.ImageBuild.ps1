@@ -39,6 +39,10 @@ $script:SitOsUpdateRunHead = @(
     ' && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends -o Dpkg::Options::=--force-confold \'
     ' && apt-get clean \'
     ' && rm -rf /var/lib/apt/lists/* \'
+    # CVE-2026-128145 (1.2.46): the SDK's unused developer tools carry Microsoft.Bcl.Cryptography 10.0.2 - removed, and the
+    # build fails on any copy of the DLL left in the image (a rebuild by caj-sit-imagepatch carries the same two lines)
+    ' && rm -rf /usr/share/dotnet/sdk/*/DotnetTools \'
+    ' && if [ -n "$(find / -xdev -name ''Microsoft.Bcl.Cryptography*.dll'' -print -quit)" ]; then find / -xdev -name ''Microsoft.Bcl.Cryptography*.dll'' >&2; echo ''Microsoft.Bcl.Cryptography is still in the image (CVE-2026-128145)'' >&2; exit 1; fi \'
 )
 $script:SitOsUpdateGuard = @(
     ' && for p in <PACKAGES>; do \'
@@ -55,6 +59,9 @@ $script:SitOsUpdateGuardNow = [ordered]@{
         '# 1.2.32.1: Defender High on the util-linux family (bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux),'
         '# CVE-2026-76642, fixed in 2.39.3-9ubuntu6.7 (noble-security): the guard fails the build below that version. The build'
         '# then proves pwsh starts. The guard can go when Microsoft''s base ships the fix; the upgrade stays (the rule).'
+        '# CVE-2026-128145 (1.2.46, Invardia 2026-12-10 from EPS''s fix): Microsoft.Bcl.Cryptography 10.0.2 ships only in the SDK''s'
+        '# unused developer tools (DotnetTools: dotnet-user-jwts ...) - removed in this RUN, and the build fails if any copy of'
+        '# the DLL is left in the merged filesystem (the base layer keeps its bytes; a per-layer scan would need a flattened image).'
     )
 }
 

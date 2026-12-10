@@ -1,0 +1,17 @@
+{
+  "version": "1.2.46",
+  "date": "2026-12-10",
+  "type": "security",
+  "summary": "A security fix: an old cryptography library removed from the images, and security findings closed only by the scan.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Unused SDK tools removed from the images",
+      "text": "The job images no longer carry the .NET SDK's unused developer tools, which held a vulnerable cryptography library. Every build, including security rebuilds, fails if a copy is left. The portal uses the fixed library."
+    },
+    {
+      "title": "Security findings are closed by the security scan",
+      "text": "The security image update no longer marks a finding as solved itself. Invardia's scan of the running image closes it once the finding is gone. When a newer base image cannot clear it, the update says so."
+    }
+  ]
+}

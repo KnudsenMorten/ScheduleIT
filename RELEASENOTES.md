@@ -3,6 +3,18 @@
 > What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
 > [docs/DESIGN.md](docs/DESIGN.md).
 
+## 1.2.46 - 2026-12-10
+- **Security: an unused SDK tool removed from the job images:** the job images no longer carry the .NET SDK's developer tools, which held an old cryptography library (Microsoft.Bcl.Cryptography, a published vulnerability); the build now fails if any copy of it is left, also when the security image update job rebuilds an image. The portal uses the fixed version of that library.
+- **Security image update tasks are closed by the security scan:** the security image update job no longer marks a finding as solved itself - Invardia's scan of the running image closes it once the finding is gone. When a newer base image cannot clear a finding, the job says so plainly instead of failing.
+
+## 1.2.45 - 2026-12-10
+- **Running the installer again goes through:** on an existing installation, running the installer again no longer stops at the security image update job's scope check - a job name an earlier deploy left in that job's settings is put right by the same run. A job that runs ScheduleIT's image outside the rights list still stops the run.
+- **A queued OS check is waited for:** the security image update job counts its wait from the moment the registry's operating-system check starts, waits up to 15 minutes for a check still in the registry's queue, and decides a check still queued after that on its next run - never a failure.
+- **A stricter check of application calls:** a call that presents roles is taken as an application only when its token also says it was issued to an application; roles alone never prove one.
+- **Support queries, still off, safer when switched off:** the prepared support query path is taken down cleanly when it is switched off again (its database user, job and support sender right removed and checked), and it reads long run details in full. It stays off until it is enabled.
+- **Every feature or fix release takes a new version:** a release that changes code, features or security fixes always takes the next three-part version number.
+- **Rights Invardia grants on its own services are listed:** the rights Invardia grants to ScheduleIT's own identities on Invardia's services are named on the rights list, so they are no longer reported as extra.
+
 ## 1.2.44 - 2026-12-10
 - **A stricter portal sign-in:** the portal's built-in sign-in accepts only access tokens issued for ScheduleIT's own API; a person's sign-in (ID) token is never taken as access. Setup sets it, and every update run checks it and puts it back.
 - **Support queries for private installations - prepared, off:** a read-only way for Invardia support to read a fixed set of troubleshooting views when the database is not reachable from outside. It is built but switched off: nothing is created in your installation until it is enabled.
