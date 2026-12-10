@@ -31,13 +31,26 @@
 #   Get-CustomerTrustHeartbeat     builds the heartbeat field TrustLayer { enabled, certs[<=10] { subject, thumbprint, notAfter },
 #                                  notMounted[<=40], invalidBlocks, readUtc } - NEVER the PEM. 1.0.3 (framework v4 point 6):
 #                                  -Unreadable [-Reason] when the secret cannot be read - state 'unreadable' + reason.
+#   1.0.4 (framework v5, Invardia rulings 2026-12-09):
+#   carry-as-is                    Update-CustomerTrustTemplate -Route Value: a stored value BYTE-IDENTICAL to the vault bundle is
+#                                  carried on every re-write WITHOUT re-checking expiry (an expired certificate never blocks an
+#                                  update - stability first; it is listed in Expired and the expiry warning stays red); a NEW value
+#                                  is still fully checked.
+#   Get-CustomerTrustReadState     classifies a read of the secret: 'ok', 'absent' (ONLY SecretNotFound / ResourceNotFound, or a
+#                                  bare 404 naming no other cause, on the secret's own path) or 'unreadable' (everything else:
+#                                  SubscriptionNotFound, ResourceGroupNotFound, a missing vault, 403, throttling, 5xx) - never strip
+#                                  on 'unreadable'.
+#   Update-CustomerTrustRemovalTag / Test-CustomerTrustRemovalTag   the deliberate-removal marker: -Remove writes the tag
+#                                  <product>-customer-trust-removed = removed-<UTC> on the install's own vault (every other tag kept);
+#                                  setting up again clears it.
+#   Get-CustomerTrustUpdaterDecision   read state + marker -> carry / strip (deliberate removal or deleted outside setup) / keep.
 # Note: the template copy round-trips through JSON; on PowerShell before 7.5 ConvertFrom-Json turns ISO-date-looking strings into
 # dates - pass the properties exactly as your own ConvertFrom-Json -AsHashtable returned them (the same conversion both ways).
 
 # Strict mode is set INSIDE each public function (never at file level: dot-sourcing would switch it on in the product's script).
 
 $script:CustomerTrustConst = [ordered]@{
-  Version           = '1.0.3'
+  Version           = '1.0.4'
   SecretName        = 'customer-trust-ca'                      # the Key Vault secret AND the Container Apps secret name
   VolumeName        = 'customer-trust'
   MountPath         = '/mnt/customer-trust'
@@ -54,6 +67,8 @@ $script:CustomerTrustConst = [ordered]@{
   MaxSubject        = 256
   MinRsaBits        = 2048                                     # OpenSSL security level 2 (the Ubuntu / Debian default)
   MinEcBits         = 256                                      #   refuses anything weaker AT RUNTIME - refused here first
+  RemovalTagSuffix  = '-customer-trust-removed'                # 1.0.4: the deliberate-removal marker on the install's own vault
+  RemovalTagPrefix  = 'removed-'                               #   its value: removed-<UTC ISO>
 }
 
 function Get-CustomerTrustConstant {
@@ -272,15 +287,22 @@ function Test-CustomerTrustPem {
     Ubuntu / Debian default) refuses a weaker certificate at runtime, so it is refused here with the subject and the reason.
   .OUTPUTS
     [pscustomobject] Ok, Errors[], Certs[] { Subject, Thumbprint (SHA-256), NotAfter (ISO UTC), NotBefore }, NormalizedPem
-    (LF, one clean block per certificate - the ONLY text a cmdlet writes to the secret; $null when not Ok).
+    (LF, one clean block per certificate - the ONLY text a cmdlet writes to the secret; $null when not Ok), Expired[] (the
+    subjects + expiry of certificates past -Now; only filled with -AllowExpired).
+  .PARAMETER AllowExpired
+    1.0.4, the carry-as-is path ONLY (Update-CustomerTrustTemplate on a stored value byte-identical to the vault bundle): an
+    expired certificate is no error - it is kept and listed in Expired. Every other check still applies. A setup cmdlet NEVER
+    passes it: a NEW value is fully checked.
   #>
   [CmdletBinding()]
   param(
     [Parameter(Mandatory)][AllowEmptyString()][string]$Pem,
-    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow,
+    [switch]$AllowExpired
   )
   Set-StrictMode -Version 3.0
   $K = $script:CustomerTrustConst
+  $expired = [System.Collections.Generic.List[object]]::new()
   $errors = [System.Collections.Generic.List[string]]::new()
   $parsed = ConvertFrom-CustomerTrustPemBlock -Pem $Pem
   foreach ($e in $parsed.TextErrors) { $errors.Add($e) }
@@ -290,7 +312,10 @@ function Test-CustomerTrustPem {
     if ($b.Error) { $errors.Add($b.Error); continue }
     $c = $b.Cert; $tp = Get-CustomerTrustThumbprint -Certificate $c
     if (-not (Test-CustomerTrustIsCa -Certificate $c)) { $errors.Add("block $($b.Index): $($c.Subject) is not a CA certificate (basicConstraints CA:true, and keyCertSign when keyUsage is present) - only root / intermediate CA certificates are trusted"); continue }
-    if ($c.NotAfter.ToUniversalTime() -le $Now.UtcDateTime) { $errors.Add("block $($b.Index): $($c.Subject) expired $(Format-CustomerTrustTime $c.NotAfter)"); continue }
+    if ($c.NotAfter.ToUniversalTime() -le $Now.UtcDateTime) {
+      if (-not $AllowExpired) { $errors.Add("block $($b.Index): $($c.Subject) expired $(Format-CustomerTrustTime $c.NotAfter)"); continue }
+      $expired.Add([pscustomobject]@{ Subject = $c.Subject; NotAfter = (Format-CustomerTrustTime $c.NotAfter) })
+    }
     $weak = Get-CustomerTrustStrengthError -Certificate $c
     if ($weak) { $errors.Add("block $($b.Index): $($c.Subject): $weak"); continue }
     if ($seen.ContainsKey($tp)) { $errors.Add("block $($b.Index): $($c.Subject) repeats block $($seen[$tp])"); continue }
@@ -305,7 +330,7 @@ function Test-CustomerTrustPem {
     [pscustomobject]@{ Subject = $_.Subject; Thumbprint = (Get-CustomerTrustThumbprint -Certificate $_)
       NotAfter = (Format-CustomerTrustTime $_.NotAfter); NotBefore = (Format-CustomerTrustTime $_.NotBefore) } })
   $ok = $errors.Count -eq 0
-  return [pscustomobject]@{ Ok = $ok; Errors = $errors.ToArray(); Certs = $certs; NormalizedPem = $(if ($ok) { $normalized } else { $null }) }
+  return [pscustomobject]@{ Ok = $ok; Errors = $errors.ToArray(); Certs = $certs; NormalizedPem = $(if ($ok) { $normalized } else { $null }); Expired = $expired.ToArray() }
 }
 
 # ---------------------------------------------------------------------------------------------------------------- the template
@@ -380,6 +405,9 @@ function Update-CustomerTrustTemplate {
     (no keyVaultUrl, no identity - the web identity gets NO Key Vault right; -KeyVaultSecretUrl / -Identity are refused), with the
     same Secret volume, mount and TEMPLATE env as the Env route. Read it back with Test-CustomerTrustMounted -Route Value -Pem.
     Remove: takes off exactly what Add puts on (an env var only when it holds the layer's value).
+    Carry-as-is (1.0.4, -Route Value): when the app / job already stores a value byte-identical to -Pem (pass the properties with
+    the secret values filled from listSecrets), it is carried WITHOUT re-checking expiry - Carried = $true, Expired lists any
+    expired certificate (the expiry warning stays red; the update is never blocked). A NEW value is fully checked.
     NeedsSecretValues: ARM GET never returns a plain secret's value - the caller MUST fill those (POST .../listSecrets) before the
     PATCH, or the PATCH fails / loses them. Key Vault references need nothing; the value route's own secret is filled by the helper.
   #>
@@ -400,13 +428,30 @@ function Update-CustomerTrustTemplate {
   Set-StrictMode -Version 3.0
   $K = $script:CustomerTrustConst
   $valuePem = $null
+  $carried = $false
+  $expiredCerts = @()
   if ($Action -eq 'Add' -and $Route -eq 'Value') {
     if ($KeyVaultSecretUrl -or $Identity) {
       throw 'Route Value (the web app) takes no Key Vault reference and no identity: the web identity never gets a Key Vault right (CUSTOMER-TRUST-LAYER-1 point 10)'
     }
-    $check = Test-CustomerTrustPem -Pem ([string]$Pem) -Now $Now
-    if (-not $check.Ok) { throw "Route Value: the PEM is refused, nothing was changed - $($check.Errors -join '; ')" }
-    $valuePem = $check.NormalizedPem
+    # 1.0.4 carry-as-is: the value already stored on this app / job, when it is byte-identical to the vault bundle, is carried
+    # WITHOUT re-checking expiry (an expired certificate must never block an update - stability first). Every other check still
+    # runs (public CA certificates only, never a key). A NEW value is fully checked below.
+    $stored = $null
+    $cfgIn = $Properties['configuration']
+    if ($cfgIn -is [System.Collections.IDictionary]) {
+      $sIn = @((Get-CustomerTrustList $cfgIn 'secrets') | Where-Object { $_ -is [System.Collections.IDictionary] -and $_['name'] -eq $K.SecretName })
+      if ($sIn -and -not $sIn[0]['keyVaultUrl'] -and -not $sIn[0]['identity'] -and $sIn[0]['value'] -is [string]) { $stored = [string]$sIn[0]['value'] }
+    }
+    if (-not [string]::IsNullOrEmpty($stored) -and $stored -ceq [string]$Pem) {
+      $check = Test-CustomerTrustPem -Pem $stored -Now $Now -AllowExpired
+      if (-not $check.Ok) { throw "Route Value: the stored value is refused, nothing was changed - $($check.Errors -join '; ')" }
+      $valuePem = $stored; $carried = $true; $expiredCerts = @($check.Expired)
+    } else {
+      $check = Test-CustomerTrustPem -Pem ([string]$Pem) -Now $Now
+      if (-not $check.Ok) { throw "Route Value: the PEM is refused, nothing was changed - $($check.Errors -join '; ')" }
+      $valuePem = $check.NormalizedPem
+    }
   } elseif ($Action -eq 'Add') {
     if ($KeyVaultSecretUrl -cnotmatch "^https://([a-z0-9-]{3,24})\.vault\.azure\.net/secrets/$([regex]::Escape($K.SecretName))/?\z") {
       throw "KeyVaultSecretUrl must be the VERSIONLESS URL of the install vault's secret '$($K.SecretName)' (https://<vault>.vault.azure.net/secrets/$($K.SecretName)) - got '$KeyVaultSecretUrl'"
@@ -515,7 +560,8 @@ function Update-CustomerTrustTemplate {
   if ($inits.Count -or $tpl.Contains('initContainers')) { $tpl['initContainers'] = $inits.ToArray() }
 
   $needs = @((Get-CustomerTrustList $cfg 'secrets') | Where-Object { -not $_['keyVaultUrl'] -and $null -eq $_['value'] } | ForEach-Object { $_['name'] })
-  return [pscustomobject]@{ Properties = $p; Changed = ($changes.Count -gt 0); Changes = $changes.ToArray(); NeedsSecretValues = $needs }
+  return [pscustomobject]@{ Properties = $p; Changed = ($changes.Count -gt 0); Changes = $changes.ToArray(); NeedsSecretValues = $needs
+    Carried = $carried; Expired = $expiredCerts }
 }
 
 function Test-CustomerTrustMounted {
@@ -567,6 +613,193 @@ function Get-CustomerTrustValueHash {
   param([AllowNull()][AllowEmptyString()][string]$Value)
   Set-StrictMode -Version 3.0
   return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes([string]$Value))).ToLowerInvariant()
+}
+
+# ------------------------------------------------------------------------------------- 1.0.4: the read result and the removal marker
+function Test-CustomerTrustSecretPath {
+  # $true when the URI is the secret customer-trust-ca's OWN path: the Key Vault data plane (https://<vault>.vault.azure.net/secrets/
+  # customer-trust-ca[/<version>]) or ARM (.../providers/Microsoft.KeyVault/vaults/<vault>/secrets/customer-trust-ca)
+  param([AllowEmptyString()][string]$Uri)
+  $u = $null
+  if (-not [Uri]::TryCreate([string]$Uri, [UriKind]::Absolute, [ref]$u) -or $u.Scheme -ne 'https') { return $false }
+  $path = $u.AbsolutePath
+  $name = [regex]::Escape($script:CustomerTrustConst.SecretName)
+  if ($u.Host -match '^[a-z0-9-]{3,24}\.vault\.azure\.net$') { return $path -match "^/secrets/$name(/[0-9a-fA-F]{32})?/?\z" }
+  if ($u.Host -eq 'management.azure.com') {
+    return $path -match "(?i)^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.KeyVault/vaults/[a-z0-9-]{3,24}/secrets/$name/?\z"
+  }
+  return $false
+}
+function Get-CustomerTrustErrorCode {
+  # every error code in an ARM / Key Vault error body: error.code and each nested innererror.code (a JSON string or an object)
+  param($Body)
+  $codes = [System.Collections.Generic.List[string]]::new(); $message = ''
+  $o = $Body
+  if ($o -is [string]) {
+    if ([string]::IsNullOrWhiteSpace($o)) { return [pscustomobject]@{ Codes = @(); Message = '' } }
+    try { $o = $o | ConvertFrom-Json -AsHashtable -Depth 16 -ErrorAction Stop } catch { return [pscustomobject]@{ Codes = @(); Message = [string]$Body } }
+  }
+  if ($null -eq $o) { return [pscustomobject]@{ Codes = @(); Message = '' } }
+  $e = Get-CustomerTrustMember $o 'error'
+  if ($null -ne $e) { $message = [string](Get-CustomerTrustMember $e 'message') }
+  $depth = 0
+  while ($null -ne $e -and $depth -lt 8) {
+    $c = [string](Get-CustomerTrustMember $e 'code'); if ($c) { $codes.Add($c) }
+    $e = Get-CustomerTrustMember $e 'innererror'; $depth++
+  }
+  return [pscustomobject]@{ Codes = $codes.ToArray(); Message = $message }
+}
+
+function Get-CustomerTrustReadState {
+  <#
+  .SYNOPSIS
+    1.0.4 (CUSTOMER-TRUST-LAYER-1 v5 point 14): classifies ONE read of the secret customer-trust-ca. 'absent' ONLY when the
+    secret itself is gone: HTTP 404 on the secret's OWN path (Test: data plane /secrets/customer-trust-ca or ARM .../vaults/<v>/
+    secrets/customer-trust-ca) whose error codes are only SecretNotFound / ResourceNotFound (a ResourceNotFound that names the
+    vault and not the secret is the VAULT gone - 'unreadable'), or a bare 404 naming no other cause. Everything else -
+    SubscriptionNotFound, ResourceGroupNotFound, VaultNotFound, 401 / 403, 429 throttling, 5xx, a 404 on another path, no answer
+    (StatusCode 0) - is 'unreadable': the updater NEVER strips on it. 2xx = 'ok'.
+  .OUTPUTS
+    [pscustomobject] State ('ok' | 'absent' | 'unreadable'), Absent (bool), StatusCode, Code (the first error code or ''),
+    Reason (plain short words for the heartbeat's reason - no secret value, no vault name, no URL).
+  #>
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)][int]$StatusCode,
+    [Parameter(Mandatory)][AllowEmptyString()][string]$Uri,
+    [AllowNull()]$Body
+  )
+  Set-StrictMode -Version 3.0
+  $K = $script:CustomerTrustConst
+  $err = Get-CustomerTrustErrorCode $Body
+  $codes = @($err.Codes)
+  $first = if ($codes.Count) { [string]$codes[0] } else { '' }
+  $said = if ($first -match '^[A-Za-z][A-Za-z0-9.]{0,63}$') { " ($first)" } else { '' }
+  $result = { param($state, $reason) [pscustomobject]@{ State = $state; Absent = ($state -eq 'absent'); StatusCode = $StatusCode; Code = $first; Reason = $reason } }
+  if ($StatusCode -ge 200 -and $StatusCode -lt 300) { return (& $result 'ok' '') }
+  if ($StatusCode -eq 404 -and (Test-CustomerTrustSecretPath $Uri)) {
+    $msg = [string]$err.Message
+    if ($codes.Count -eq 0) {
+      # a bare 404: absent unless its words name another cause (the subscription, the resource group, the vault)
+      if ($msg -notmatch '(?i)subscription|resource ?group|vault\b.*\bnot (be )?found|VaultNotFound') {
+        return (& $result 'absent' "the secret $($K.SecretName) is not there (Key Vault answered 404)")
+      }
+    } elseif (@($codes | Where-Object { $_ -notin 'SecretNotFound', 'ResourceNotFound' }).Count -eq 0) {
+      # ResourceNotFound naming the vault but not the secret = the vault is gone, not the secret
+      $vaultOnly = $msg -match '(?i)vaults/[a-z0-9-]+' -and $msg -notmatch "(?i)secrets/$([regex]::Escape($K.SecretName))|\b$([regex]::Escape($K.SecretName))\b"
+      if (-not $vaultOnly) { return (& $result 'absent' "the secret $($K.SecretName) is not there (Key Vault answered 404$said)") }
+    }
+  }
+  $what = switch ($StatusCode) { 0 { 'no answer from Key Vault' } 401 { 'Key Vault answered 401' } 403 { 'Key Vault answered 403' } 429 { 'Key Vault answered 429 (throttled)' } default { "Key Vault answered $StatusCode" } }
+  if ($StatusCode -ne 429 -and $said) { $what += $said }
+  return (& $result 'unreadable' "$what on the secret $($K.SecretName) - the layer is kept unchanged")
+}
+
+function Get-CustomerTrustRemovalTagName {
+  <# .SYNOPSIS 1.0.4: the deliberate-removal marker's tag name for a product: <product>-customer-trust-removed (product = its
+     lower-case code: si, pim, eps, sit). #>
+  [CmdletBinding()] param([Parameter(Mandatory)][string]$Product)
+  Set-StrictMode -Version 3.0
+  if ($Product -cnotmatch '^[a-z][a-z0-9]{1,15}\z') { throw "Product must be the product's lower-case code (si, pim, eps, sit) - got '$Product'" }
+  return "$Product$($script:CustomerTrustConst.RemovalTagSuffix)"
+}
+function ConvertTo-CustomerTrustTagTable {
+  # vault tags (a hashtable, an ordered dictionary, a pscustomobject from ConvertFrom-Json, or $null) as an ordered hashtable
+  param($Tags)
+  $t = [ordered]@{}
+  if ($null -eq $Tags) { return $t }
+  if ($Tags -is [System.Collections.IDictionary]) { foreach ($k in $Tags.Keys) { $t[[string]$k] = [string]$Tags[$k] }; return $t }
+  foreach ($p in $Tags.PSObject.Properties) { $t[[string]$p.Name] = [string]$p.Value }
+  return $t
+}
+function Update-CustomerTrustRemovalTag {
+  <#
+  .SYNOPSIS
+    1.0.4 (v5 point 15): the vault's tags with the deliberate-removal marker set (-Action Mark: `<product>-customer-trust-removed`
+    = `removed-<UTC>`, what -Remove writes) or taken off (-Action Clear: what a new setup does). EVERY other tag is kept (a Key
+    Vault PATCH replaces the whole tags object - send Tags whole). Pure: the caller (the product's cmdlet, through the Support-app
+    session) PATCHes { tags = <Tags> } on its OWN vault and reads it back with Test-CustomerTrustRemovalTag.
+  .OUTPUTS
+    [pscustomobject] Tags (ordered), Changed (bool), Name, Value ($null on Clear).
+  #>
+  [CmdletBinding()]
+  param(
+    [AllowNull()]$Tags,
+    [Parameter(Mandatory)][string]$Product,
+    [Parameter(Mandatory)][ValidateSet('Mark', 'Clear')][string]$Action,
+    [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+  )
+  Set-StrictMode -Version 3.0
+  $name = Get-CustomerTrustRemovalTagName -Product $Product
+  $in = ConvertTo-CustomerTrustTagTable $Tags
+  $out = [ordered]@{}
+  $had = $null
+  # tag names are case-insensitive in Azure: any spelling of the marker is the marker
+  foreach ($k in $in.Keys) { if ($k -ieq $name) { $had = $in[$k] } else { $out[$k] = $in[$k] } }
+  $value = $null
+  if ($Action -eq 'Mark') {
+    $value = "$($script:CustomerTrustConst.RemovalTagPrefix)$(Format-CustomerTrustTime $Now.UtcDateTime)"
+    $out[$name] = $value
+    $changed = $true
+  } else { $changed = $null -ne $had }
+  return [pscustomobject]@{ Tags = $out; Changed = $changed; Name = $name; Value = $value }
+}
+function Test-CustomerTrustRemovalTag {
+  <# .SYNOPSIS 1.0.4: does the vault carry the deliberate-removal marker (a read-back, and the updater's check)? Marked only when
+     the tag holds removed-<yyyy-MM-ddTHH:mm:ssZ>. Returns { Marked; RemovedUtc ($null when not marked) }. #>
+  [CmdletBinding()] param([AllowNull()]$Tags, [Parameter(Mandatory)][string]$Product)
+  Set-StrictMode -Version 3.0
+  $name = Get-CustomerTrustRemovalTagName -Product $Product
+  $t = ConvertTo-CustomerTrustTagTable $Tags
+  foreach ($k in $t.Keys) {
+    if ($k -ieq $name -and $t[$k] -cmatch "^$([regex]::Escape($script:CustomerTrustConst.RemovalTagPrefix))(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\z") {
+      return [pscustomobject]@{ Marked = $true; RemovedUtc = $Matches[1] }
+    }
+  }
+  return [pscustomobject]@{ Marked = $false; RemovedUtc = $null }
+}
+
+function Get-CustomerTrustUpdaterDecision {
+  <#
+  .SYNOPSIS
+    1.0.4 (v5 points 13-15): what the updater does with the layer, from its read of the secret (Get-CustomerTrustReadState) and
+    the install vault's tags.
+  .OUTPUTS
+    [pscustomobject] Action, Deliberate, Heartbeat, Reason:
+      'carry'  - the secret was read: carry it (Heartbeat 'on'; a stray marker is reported in Reason - setup clears it).
+      'strip'  + Deliberate $true  - absent AND the marker: a removal through -Remove. Take the layer off what still carries it and
+                 send a READABLE off (Heartbeat 'off'); "deleted outside setup" is cleared.
+      'strip'  + Deliberate $false - absent, NO marker: deleted outside setup. Take the layer off (an app / job with a Key Vault
+                 reference to a missing secret does not start) and report what was REALLY removed (rightsRemoved: the updater
+                 holds no right to remove rights, so false unless it truly removed one); the warning stays open (Heartbeat
+                 'unreadable') until a read shows no product read right on the item.
+      'keep'   - unreadable (403, throttled, the subscription / resource group / vault gone, no answer): change NOTHING anywhere;
+                 Heartbeat 'unreadable' with Reason.
+  #>
+  [CmdletBinding()]
+  param(
+    [Parameter(Mandatory)]$ReadState,
+    [AllowNull()]$Tags,
+    [Parameter(Mandatory)][string]$Product
+  )
+  Set-StrictMode -Version 3.0
+  $state = [string](Get-CustomerTrustMember $ReadState 'State')
+  $mark = Test-CustomerTrustRemovalTag -Tags $Tags -Product $Product
+  $out = { param($a, $d, $h, $r) [pscustomobject]@{ Action = $a; Deliberate = $d; Heartbeat = $h; Reason = $r } }
+  switch ($state) {
+    'ok' {
+      $r = if ($mark.Marked) { "the secret is set but the vault still carries the removal marker from $($mark.RemovedUtc) - a new setup clears it" } else { '' }
+      return (& $out 'carry' $false 'on' $r)
+    }
+    'absent' {
+      if ($mark.Marked) { return (& $out 'strip' $true 'off' "removed through support on $($mark.RemovedUtc)") }
+      return (& $out 'strip' $false 'unreadable' 'the secret customer-trust-ca was deleted outside setup')
+    }
+    default {
+      $r = [string](Get-CustomerTrustMember $ReadState 'Reason'); if (-not $r) { $r = 'the secret customer-trust-ca could not be read - the layer is kept unchanged' }
+      return (& $out 'keep' $false 'unreadable' $r)
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------------------------------------------- the heartbeat
@@ -643,6 +876,7 @@ function Get-CustomerTrustHeartbeat {
 function Get-CustomerTrustMember {
   # a key of a hashtable or a property of an object ($null when absent - never a strict-mode error)
   param($Object, [string]$Name)
+  if ($null -eq $Object -or $Object -is [string] -or $Object -is [ValueType]) { return $null }
   if ($Object -is [System.Collections.IDictionary]) { if ($Object.Contains($Name)) { return $Object[$Name] } return $null }
   $p = $Object.PSObject.Properties[$Name]
   if ($p) { return $p.Value }

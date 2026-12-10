@@ -271,20 +271,40 @@ try {
     }
 } catch { Write-SitLog "sign-in layer / web app restarts: not read ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
-# ---- the customer trust layer (framework CUSTOMER-TRUST-LAYER-1 v4, opt-in; lane l40a, target 1.2.41) --------------------
+# ---- the sign-in's allowed audiences (framework SECURITY-BASELINE-1 v2 point 2, Invardia 11bdd108b + e2f00080c; 1.2.44 l44b) --
+# ca-sit-web's built-in sign-in allows ONLY api://<client id> (never the bare client id, an ID token's audience) unless the app
+# registration issues v2 access tokens (requestedAccessTokenVersion 2: kept and reported). Converged here on every run with
+# the rights this job already holds - Container Apps Contributor on ca-sit-web alone (authConfigs/current) and the read-only
+# Graph Application.Read.All (the registration's api) - and read back (src/ScheduleIT/ScheduleIT.WebApp.ps1
+# Invoke-SitWebAudience). A refused write is reported drift (WARN), never a failed run; a failed write / read-back fails it.
+try {
+    $wau = Invoke-SitWebAudience -AppId "$rgId/providers/Microsoft.App/containerApps/ca-sit-web" -Auth $auth -Audit ${function:Audit}
+    Write-SitLog $wau.Line $wau.Level
+    if ($wau.Action -eq 'failed' -and $wau.Level -eq 'ERROR') { $failed++ }
+} catch { Write-SitLog "sign-in allowed audiences: not checked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+
+# ---- the customer trust layer (framework CUSTOMER-TRUST-LAYER-1 v5, opt-in; lane l40a, target 1.2.41; v5 lane l42d) ------
 # OFF until Invardia support sets the install setting (Key Vault secret customer-trust-ca) with the customer through the
 # Support app + support/Set-ScheduleITCustomerTrustCa.ps1. On every check: the setting read (ARM, Reader on the resource
 # group) and the bundle read through the API (Key Vault Secrets User on that ONE secret, only while set - owner decision
 # 1b081f4f); the VALUE-route parts kept in step - ca-sit-web (point 10) and this job itself (point 13: the self-heal path
-# never depends on the secret it repairs) - whole PATCH, read back by SHA-256, with the rights the job already holds; while
-# set (or it was), every app / job read into the shared helper's TrustLayer block. NEVER a removal: a failed / denied vault
-# read or a secret gone while a part carries the layer changes nothing and is recorded as state 'unreadable' + reason.
+# never depends on the secret it repairs) - whole PATCH, read back by SHA-256, with the rights the job already holds; a
+# stored value byte-identical to the vault bundle is carried as it is, its expiry never re-checked (v5 point 14); while
+# set (or it was), every app / job read into the shared helper's TrustLayer block. A read that is not ABSENT (403, 429,
+# 5xx, SubscriptionNotFound, ResourceGroupNotFound, the vault gone) changes nothing and is recorded as state 'unreadable' +
+# reason. Only an ABSENT secret (SecretNotFound / ResourceNotFound, helper 1.0.4) is taken off what still carries it, with
+# the rights this job already holds and no right removed: with the setup script's removal marker a readable off, without
+# it "deleted outside setup" until no part carries it and no read right is left on the item (v5 points 15 / 16).
 # Recorded in releases/trust-state.json (NEVER the PEM) for the portal's read-only card, the watcher's expiry mails and - once
 # Invardia says live - the heartbeat. A failure is a WARN, never a failed run; the next check tries again.
+$script:SitTrustCheckMaxSec = 75
 try {
     $tPrev = $null; try { $tp = Get-SitBlob -Account $acct -Container releases -Name (Get-SitTrustStateBlobName) -Auth $auth; if ($tp -and $tp.Content) { $tPrev = $tp.Content | ConvertFrom-Json } } catch { }
-    $tc = Invoke-SitTrustCheck -ResourceGroupId $rgId -VaultName "$kv" -Names (Get-SitTrustResourceNames -DeployedJobs "$env:SIT_DEPLOYED_JOBS") -Auth $auth -Audit ${function:Audit} -Previous $tPrev
+    # 1.2.41 review B-L2 (lane l42c): the check's OWN time cap - 75 s - so a slow ARM day never spends the Retry-After budget
+    # of the Invardia calls below (Get-SitRetryBudget). A capped check writes no record: the last complete one stays.
+    $tc = Invoke-SitTrustCheck -ResourceGroupId $rgId -VaultName "$kv" -Names (Get-SitTrustResourceNames -DeployedJobs "$env:SIT_DEPLOYED_JOBS") -Auth $auth -Audit ${function:Audit} -Previous $tPrev -MaxSec $script:SitTrustCheckMaxSec
     foreach ($l in $tc.Lines) { Write-SitLog $l.Text $l.Level }
+    if ($tc.Capped) { throw 'stopped at its time cap - the last complete record stays' }
     try { Set-SitBlob -Account $acct -Container releases -Name (Get-SitTrustStateBlobName) -Content ($tc.Record | ConvertTo-Json -Compress -Depth 6) -Auth $auth | Out-Null }
     catch { Write-SitLog "trust-state.json not written: $(("$_" -split "`n")[0])" WARN }
 } catch { Write-SitLog "customer trust layer: not checked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }

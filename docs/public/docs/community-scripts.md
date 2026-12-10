@@ -1,4 +1,3 @@
-# Community edition: the scripts you run
 
 ScheduleIT Community is free and needs no license. It installs in your own Azure subscription, in one resource group, with the same installer, the same portal, the same sign-in and the same updates as Pro. Only the licensed features differ: Community runs your jobs on up to 2 Windows servers, and the Pro features (script packages, jobs in Azure, advanced scheduling and alerting, run with options) are shown but not available. See [Editions compared](features-platform#editions-compared).
 
@@ -33,7 +32,9 @@ Invoke-WebRequest https://invardia.com/support/sit/Install-ScheduleIT.ps1 -OutFi
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\Install-ScheduleIT.ps1 -TenantId <tenant id> -SubscriptionId <subscription id> -Edition Community
 ```
 
-The installer takes the release approved for your update ring from Invardia's signed Community channel and checks it before it uses anything in it: the signature with Invardia's update key built into the installer, then the size and the SHA-256. Every other setting (region, resource group, update ring, alert mail) is a parameter of line 2 with a default - see [Setup](setup#install-two-lines). A stopped install continues where it stopped when you run the same two lines again; every step is safe to repeat.
+The installer takes the release approved for your update ring from Invardia's signed Community channel and checks it before it uses anything in it: the signature with Invardia's update key built into the installer, then the size and the SHA-256. A Community release is Invardia's signed public release; the installer builds the Community parts from it only after these checks. Every other setting (region, resource group, update ring, alert mail) is a parameter of line 2 with a default - see [Setup](setup#install-two-lines). A stopped install continues where it stopped when you run the same two lines again; every step is safe to repeat.
+
+A Community installation completes from ScheduleIT 1.2.32: the step that deploys the cloud jobs accepts the signed Community release, and the installation reports the version it runs. When that step finds no Community release it can use yet, the installer says so and names the next step: wait until the update job has applied the Community release, then run the same two lines again.
 
 A Community installation takes update ring 2 or 3 (3, the default, gets each release last). The installer records the edition: a later run without `-Edition` keeps it.
 
@@ -54,7 +55,7 @@ Invoke-WebRequest https://invardia.com/support/sit/Install-SitAgent.ps1 -OutFile
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\Install-SitAgent.ps1 -Portal https://<your ScheduleIT portal> -Code <one-time code>
 ```
 
-The server signs in with its own managed identity: no password or secret is created or stored. The agent release is checked the same way as the installer's (signature, size, SHA-256). A third server is refused with a plain message; a Pro license includes more.
+The server signs in with its own managed identity: no password or secret is created or stored. The agent is built from the same signed public release, checked the same way as the installer's (signature, size, SHA-256). A third server is refused with a plain message; a Pro license includes more.
 
 | Script | What it is for | When you run it | Rights to run it |
 |---|---|---|---|

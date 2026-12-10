@@ -1,0 +1,26 @@
+{
+  "version": "1.2.42",
+  "date": "2026-12-10",
+  "type": "feature",
+  "summary": "Your company's CA certificate keeps working when it expires, switches off cleanly through support, and a certificate deleted by hand no longer stops ScheduleIT.",
+  "new": [
+    {
+      "title": "An expired certificate in use keeps working",
+      "text": "The CA certificate ScheduleIT already carries is kept as it is, also after it has expired, so it never stops an update or an installer re-run. You still get the expiry mails. A new certificate is checked in full."
+    },
+    {
+      "title": "A clean switch-off through support",
+      "text": "When Invardia support removes your company's CA certificate with you, the setup script marks the removal in your installation's key vault, and ScheduleIT then shows the certificate as off. No warning stays open."
+    },
+    {
+      "title": "A certificate deleted by hand stops nothing",
+      "text": "If the certificate is deleted from the key vault outside the setup script, ScheduleIT takes it off every app and job that still carries it, so they keep starting. It removes no right; a warning stays open until support finishes."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Steadier security image updates",
+      "text": "The security image update job waits with a build that could not finish in time, says clearly when part of an update was already released, and reads its own saved state back at once."
+    }
+  ]
+}

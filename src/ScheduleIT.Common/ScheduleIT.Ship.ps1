@@ -16,7 +16,7 @@ $script:SitShipAllow = @(
     '^VERSION$', '^RELEASENOTES\.md$', '^docs/FEATURES\.md$', '^whats-new/[^/]+\.json$'
     '^src/ScheduleIT/', '^src/ScheduleIT\.Common/', '^cloud/'
     '^web/Dockerfile$', '^web/src/'
-    '^deploy/(Deploy-ScheduleITBase|Deploy-SitSql|Deploy-SitCloudJobs|Deploy-SitWeb|Deploy-SitImagePatchJob|Grant-SitGraphRoles|Test-SitMailSendScope|Test-SitPatchScope|Get-SitSqlServerName|Get-SitSqlAuditSetting|Get-SitReleaseVersion|SitInstall|Set-SitInstallRelease|Close-SitInstallGrants|Write-SitDeployReport|SitImagePrune)\.ps1$'
+    '^deploy/(Deploy-ScheduleITBase|Deploy-SitSql|Deploy-SitCloudJobs|Deploy-SitWeb|Deploy-SitImagePatchJob|Grant-SitGraphRoles|Test-SitMailSendScope|Test-SitPatchScope|Get-SitSqlServerName|Get-SitSqlAuditSetting|Get-SitReleaseVersion|SitInstall|Set-SitInstallRelease|Close-SitInstallGrants|Write-SitDeployReport|SitImagePrune|SitSupportQuery)\.ps1$'
     # every install's own image patch job (1.2.23, Invardia ruling 2026-12-05): its image's build inputs
     '^deploy/image-patch/(Dockerfile|Invoke-SitImagePatch\.ps1)$'
     '^deploy/sit-identity-rights\.json$', '^deploy/sql/[^/]+$'

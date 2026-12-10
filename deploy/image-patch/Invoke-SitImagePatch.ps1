@@ -145,6 +145,24 @@ function Resolve-SitOsCheck {
 $script:OsCheckMaxWakes = 3
 $script:OsCheckTagName = 'sit-patch-oscheck'
 $script:BuildWindowMaxMinutes = 12   # the build window may stretch by the OS checks' own wait, never past this (B L3)
+$script:BuildMinMinutes = 8          # a build starts only with at least this long left before the swap deadline (1.2.40 review B-L1)
+# 1.2.40 review A-L1 (lane l42c): an earlier wake's OS check run is reused only when ACR says it is an encoded task run
+# (runType QuickRun - what Start-OsCheck schedules; a build is QuickBuild) created no earlier than the task (internal: the
+# task's createdAt, 5 min clock slack) and at most 3 h ago (every legitimate reuse is within the bound of 3 waiting wakes;
+# a customer release names no start time). Anything else is not read: a new run is started, as for a run that is gone.
+$script:OsCheckReuseMaxMinutes = 180
+function Test-SitOsCheckRunReusable {
+    # pure: -> '' when the run (ARM GET of the ACR run) may be reused, else the reason
+    param($Run, [Nullable[datetime]]$NotBefore, [datetime]$NowUtc)
+    $p = $Run.properties
+    if ("$($p.runType)" -ne 'QuickRun') { return "it is not an encoded task run (runType '$($p.runType)')" }
+    $ct = $p.createTime
+    $c = if ($ct -is [datetime]) { $ct.ToUniversalTime() } elseif ($ct -is [DateTimeOffset]) { $ct.UtcDateTime } else { $o = [DateTimeOffset]::MinValue; if ([DateTimeOffset]::TryParse("$ct", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$o)) { $o.UtcDateTime } else { $null } }
+    if ($null -eq $c) { return 'its create time could not be read' }
+    if ($null -ne $NotBefore -and $c -lt ([datetime]$NotBefore).ToUniversalTime().AddMinutes(-5)) { return "it was created $($c.ToString('yyyy-MM-ddTHH:mm:ssZ')), before the task ($(([datetime]$NotBefore).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')))" }
+    if (($NowUtc.ToUniversalTime() - $c).TotalMinutes -gt $script:OsCheckReuseMaxMinutes) { return "it was created $($c.ToString('yyyy-MM-ddTHH:mm:ssZ')), more than $($script:OsCheckReuseMaxMinutes) min ago" }
+    ''
+}
 function Get-SitDigestShort([string]$Digest) { $h = ("$Digest" -replace '^sha256:', '') -replace '[^A-Za-z0-9-]', ''; $h.Substring(0, [math]::Min(12, $h.Length)) }
 function ConvertFrom-SitOsCheckTag([AllowNull()][AllowEmptyString()][string]$Tag) {
     # the tag -> { Task; Deferred; Repos: repo -> { RunId; Digest; Undecided } } (pure; a part that does not parse is dropped)
@@ -181,16 +199,42 @@ function Get-SitOsCheckHeldState($State, [switch]$ResetDeferred) {
     foreach ($r in $State.Repos.Keys) { if ($State.Repos[$r].Undecided -gt 0) { $n.Repos[$r] = $State.Repos[$r] } }
     $n
 }
+# 1.2.40 review A-L2 (lane l42c): a PARTIAL release also says so on the resources it marked released - tag sit-patch-held =
+# '<task>:<repo>,<repo>' (the repos whose OS check was not decided) - so a lost sit-patch-oscheck tag (or a decided check
+# whose build was deferred) never ends the release early: the held repos are decided anew.
+$script:HeldTagName = 'sit-patch-held'
+function Get-SitPartialHeld([System.Collections.IDictionary]$Res, [string]$TaskId) {
+    <# pure: the repos a partial release of -TaskId still holds, from the resources' sit-patch-held marks - a repo that has a
+       resource released on THIS task (it was rebuilt and proven since) is no longer held. -> repo names #>
+    if (-not $Res -or -not $TaskId) { return @() }
+    $rx = '^' + [regex]::Escape($TaskId) + ':(.*)$'
+    $held = @(foreach ($n in $Res.Keys) { $t = $Res[$n].Tags; if ($t -and $t['sit-patch-task'] -eq $TaskId -and "$($t[$script:HeldTagName])" -match $rx) { $Matches[1] -split ',' } }) | Where-Object { $_ -cmatch '^sit-[a-z0-9-]{1,40}$' } | Select-Object -Unique
+    @($held | Where-Object {
+            $repo = $_
+            -not @($Res.Keys | Where-Object { $t = $Res[$_].Tags; $img = try { (Split-SitImage "$($Res[$_].Image)").Repo } catch { '' }; $img -eq $repo -and $t -and $t['sit-patch-task'] -eq $TaskId -and $t['sit-patch-state'] -eq 'released' }).Count })
+}
+function Get-SitPartialNote([System.Collections.IDictionary]$Res, [string]$TaskId, [string[]]$Held) {
+    <# pure, 1.2.40 review B-L2 (lane l42c): what a failure of a partial release's later wake must say - part of it IS out:
+       the repos released on -TaskId (the resources' sit-patch-repos) and the held ones. '' when nothing was released. #>
+    $rel = @(foreach ($n in $Res.Keys) { $t = $Res[$n].Tags; if ($t -and $t['sit-patch-task'] -eq $TaskId -and $t['sit-patch-state'] -eq 'released') { "$($t['sit-patch-repos'])" -split ',' } }) | Where-Object { $_ } | Select-Object -Unique
+    if (-not @($rel).Count) { return '' }
+    "partly released - $(@($rel) -join ', ') rebuilt, proven and running; $(if (@($Held).Count) { "$(@($Held) -join ', ') not released" } else { 'the rest not released' })"
+}
 function Test-SitBuildWindow {
     <# B L2 / L3 (pure): may a build start now? -> 'build' | 'defer' | 'late'. In the window (9 min) = build. Past it, only the
        time the OS checks themselves waited is excused: without it the run is still in the window -> 'build' while the run is
        within $BuildWindowMaxMinutes (12), else 'defer' (the next wake reads the same runs at once); any other lateness = 'late'
-       (a failure, as before). #>
-    param([double]$ElapsedMinutes, [double]$OsWaitMinutes = 0)
-    if ($ElapsedMinutes -le $script:BuildWindowMinutes) { return 'build' }
-    if ($ElapsedMinutes - [math]::Max(0, $OsWaitMinutes) -gt $script:BuildWindowMinutes) { return 'late' }
-    if ($ElapsedMinutes -le $script:BuildWindowMaxMinutes) { return 'build' }
-    'defer'
+       (a failure, as before).
+       -SwapLeftMinutes (1.2.40 review B-L1, lane l42c): the minutes left until the swap deadline (the build must be done and
+       swapped by then). A build that would start with less than $BuildMinMinutes (8) left is deferred instead - a build
+       started at minute 10-12 had only 6-8 min before the minute-18 deadline and failed as "took too long". #>
+    param([double]$ElapsedMinutes, [double]$OsWaitMinutes = 0, [double]$SwapLeftMinutes = [double]::MaxValue)
+    $w = if ($ElapsedMinutes -le $script:BuildWindowMinutes) { 'build' }
+    elseif ($ElapsedMinutes - [math]::Max(0, $OsWaitMinutes) -gt $script:BuildWindowMinutes) { 'late' }
+    elseif ($ElapsedMinutes -le $script:BuildWindowMaxMinutes) { 'build' }
+    else { 'defer' }
+    if ($w -eq 'build' -and $SwapLeftMinutes -lt $script:BuildMinMinutes) { return 'defer' }
+    $w
 }
 function Get-SitPatchReason([bool]$BaseCurrent, $OsPending) {
     # why an image is rebuilt: 'base moved' (Microsoft's base), 'OS security updates only' (same base, Ubuntu security
@@ -300,6 +344,26 @@ function Get-SitKeepRunning([System.Collections.IDictionary]$Res, [string[]]$Nam
         if ($i.Tag -notin $k[$i.Repo]) { $k[$i.Repo].Add($i.Tag) }
     }
     $k
+}
+function Get-SitPatchTagValue([string]$Key, [AllowNull()]$Value) {
+    <# 1.2.40 review A-L3 (lane l42c, pure): the value Set-Image writes for one tag. ARM keeps at most 256 characters: a free-text
+       reason (a key ending in 'why', sit-patch-reason) is cut to 253 + '...'; ANY other value over 256 is REFUSED (a throw
+       before the PATCH, nothing written) - a cut state, record or image would read back as something else. #>
+    $v = "$Value"
+    if ($v.Length -le 256) { return $v }
+    if ($Key -match '(^|-)why$' -or $Key -eq 'sit-patch-reason') { return $v.Substring(0, 253) + '...' }
+    throw "the tag $Key is $($v.Length) characters, more than the 256 a tag value holds - refused, nothing written"
+}
+function Test-SitTagsRead($Resource, [System.Collections.IDictionary]$Want) {
+    # 1.2.40 review B-L5 (pure): does the resource as read carry every wanted tag value (case-sensitive)? A wanted '' (a record
+    # cleared) is also met by no tag at all.
+    $t = $Resource.tags
+    foreach ($k in $Want.Keys) {
+        $have = if ($null -eq $t) { $null } elseif ($t -is [System.Collections.IDictionary]) { if ($t.Contains($k)) { "$($t[$k])" } else { $null } } elseif ($t.PSObject.Properties[$k]) { "$($t.$k)" } else { $null }
+        if ($null -eq $have) { if ("$($Want[$k])" -eq '') { continue }; return $false }
+        if ($have -cne "$($Want[$k])") { return $false }
+    }
+    $true
 }
 function Get-SitCheckEvidence([string]$Text) { if ($Text.Length -gt 2000) { $Text.Substring(0, 1997) + '...' } else { $Text } }
 function Get-SitJwtClaims([string]$Token) {
@@ -838,7 +902,7 @@ $script:KeepPending = @()   # a pending self-update image (Update-SitSelfKeep; k
 $script:ReadGaps = [System.Collections.Generic.List[string]]::new()   # in-scope resources that could not be read: no image is deleted then
 $script:PruneSwitch = ''   # the message's SIT_Updater_ImagePrune (customer); empty = the job's env, default on
 $script:PruneReport = $null; $script:PatchVersion = ''
-$script:PartialRelease = $false; $script:OsCheckState = $null; $script:OsWaitMinutes = 0; $script:OsUndecided = [System.Collections.Generic.List[string]]::new()
+$script:PartialRelease = $false; $script:PartialNote = ''; $script:OsCheckState = $null; $script:OsWaitMinutes = 0; $script:OsUndecided = [System.Collections.Generic.List[string]]::new()
 # the code this job runs (1.2.31 review L1): the VERSION baked into its image (deploy/image-patch/Dockerfile; Deploy-SitImagePatchJob
 # and the self-update write it into the build context); '' for an image built before 1.2.31
 $script:OwnVersion = $(try { $vf = Join-Path $PSScriptRoot 'VERSION'; if (Test-Path -LiteralPath $vf -PathType Leaf) { "$(Get-Content -LiteralPath $vf -TotalCount 1)".Trim() } else { '' } } catch { '' })
@@ -950,17 +1014,26 @@ function Set-Image([string]$Kind, [string]$Name, [string]$Image, [hashtable]$Pat
     # ScheduleIT.Common - the updater's own body) and the read-back requires it (Test-SitRunLimitApplied). ScheduleIT names no
     # timer job (the 2026-12-08 timer-job exception is not taken: the runner's watchdog ends a stuck short-timer run), so every
     # job is raised to 604800; a job already there gets no configuration in the PATCH. An app has no run limit.
+    # 1.2.40 review B-L5 (lane l42c): a TAG-ONLY save (the image stays) whose every value already reads as wanted, with no run
+    # limit to raise, sends nothing; any other tag-only save is read back at once (no first 5 s wait) and only when its tags
+    # read back as sent too. An image swap is read back exactly as before.
     $r = Get-Resource $Kind $Name
     if ($Expect -and "$($r.properties.template.containers[0].image)" -ne $Expect) { throw "$Name changed meanwhile (runs $($r.properties.template.containers[0].image), expected $Expect) - nothing written" }
     $tags = @{}; if ($r.tags) { foreach ($p in $r.tags.PSObject.Properties) { $tags[$p.Name] = "$($p.Value)" } }
-    foreach ($k in $PatchTags.Keys) { $v = "$($PatchTags[$k])"; $tags[$k] = $v.Substring(0, [math]::Min(256, $v.Length)) }
+    # 1.2.40 review A-L3 (lane l42c): a value over ARM's 256 characters is never cut silently (Get-SitPatchTagValue)
+    $want = @{}; foreach ($k in $PatchTags.Keys) { $want[$k] = Get-SitPatchTagValue $k $PatchTags[$k] }
+    $tagOnly = "$($r.properties.template.containers[0].image)" -eq $Image
+    $same = $tagOnly -and -not @($want.Keys | Where-Object { -not $tags.ContainsKey($_) -or $tags[$_] -cne $want[$_] }).Count
+    foreach ($k in $want.Keys) { $tags[$k] = $want[$k] }
     $rl = if ($Kind -eq 'jobs') { New-SitRunLimitPatch -Job $r } else { $null }
+    if ($same -and -not $rl -and "$($r.properties.provisioningState)" -eq 'Succeeded') { return }
     $body = New-SitImagePatchBody -Resource $r -Image $Image -Tags $tags -Configuration $(if ($rl) { $rl.Body.properties.configuration }) -Name $Name
     Invoke-SitRest -Method PATCH -Uri "$arm$rgId/providers/Microsoft.App/$Kind/$Name`?api-version=2025-01-01" -Auth $mi -Body $body | Out-Null
     for ($i = 0; $i -lt 18; $i++) {
-        Start-Sleep 5
+        if ($i -or -not $tagOnly -or $rl) { Start-Sleep 5 }
         $b = Get-Resource $Kind $Name; $st = "$($b.properties.provisioningState)"
         if ($st -eq 'Failed') { throw "$Name provisioning Failed on $Image" }
+        if ($tagOnly -and -not (Test-SitTagsRead $b $want)) { continue }
         if ("$($b.properties.template.containers[0].image)" -eq $Image -and $st -eq 'Succeeded') {
             # ACA-WRITE-API-1 pt 3: every scale rule that had an identity before the PATCH still reads back with it (GET at 2025-01-01)
             $exp = @{}; foreach ($x in @(Get-SitScaleRuleIdentity $r | Where-Object { $_.Identity })) { $exp[$x.Rule] = $x.Identity }
@@ -972,7 +1045,7 @@ function Set-Image([string]$Kind, [string]$Name, [string]$Image, [hashtable]$Pat
             Say "$Name -> $Image (read back$(if ($exp.Count) { "; scale rule identity kept: $(@($exp.Keys) -join ', ')" })$(if ($rl) { "; run limit raised: $($rl.Changes -join ', ')" }))"; return
         }
     }
-    throw "$Name does not read back Succeeded on $Image"
+    throw "$Name does not read back Succeeded on $Image$(if ($tagOnly) { ' with the tags as sent' })"
 }
 function Test-NothingOld([string]$Image) {
     # SEC-PATCH-PIPELINE-1 point 6, the same check as deploy/Deploy-SitWeb.ps1 step 6, + the active revision runs $Image.
@@ -1043,18 +1116,27 @@ function Start-OsCheck([string]$Repo, [string]$Digest) {
         type = 'EncodedTaskRunRequest'; encodedTaskContent = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($yaml)); platform = @{ os = 'Linux'; architecture = 'amd64' }; timeout = 600 }
     "$($r.properties.runId)"
 }
-function Wait-OsCheck([string]$Repo, [string]$RunId, [datetime]$Until, [switch]$Reused) {
+function Wait-OsCheck([string]$Repo, [string]$RunId, [datetime]$Until, [switch]$Reused, [Nullable[datetime]]$NotBefore = $null) {
     # IMAGEPATCH-OSCHECK-WAIT (lane l40b): waits for the run until it ENDS, bounded by -Until (its start + the run's own
     # timeout + 1 min). -> { Outcome answer | checking | gone; Pending; RunId; Status }; a real ACR failure / no answer THROWS,
     # as before. 'checking' (still running at the bound, or the log not readable) is never "0" and never a failure by itself:
     # decided next wake, at most $OsCheckMaxWakes wakes in a row (IMAGEPATCH-OSCHECK-BOUND). -Reused: an earlier wake's run
     # (read at once; 'gone' = it is not there any more).
-    $st = ''; $first = $true
+    $st = ''; $first = $true; $vetted = -not $Reused
     do {
         # a REUSED run (an earlier wake's) is read at once: it has usually ended long ago
         if (-not ($first -and $Reused)) { Start-Sleep 10 }; $first = $false
         # one status read that fails (ARM blip) is not the run's end: read again until the bound
-        try { $st = "$((Invoke-SitRest -Uri "$arm$acrId/runs/$RunId`?api-version=2019-06-01-preview" -Auth $mi).properties.status)" } catch {
+        try {
+            $rr = Invoke-SitRest -Uri "$arm$acrId/runs/$RunId`?api-version=2019-06-01-preview" -Auth $mi
+            # A-L1 (1.2.40 review, lane l42c): an earlier wake's run is read only when it is an OS check run of this task
+            if (-not $vetted) {
+                $why = Test-SitOsCheckRunReusable -Run $rr -NotBefore $NotBefore -NowUtc ([datetime]::UtcNow)
+                if ($why) { Say "$Repo OS check: the earlier ACR run $RunId is not reused ($why) - a new run"; return [pscustomobject]@{ Outcome = 'gone'; Pending = $null; RunId = $RunId; Status = '' } }
+                $vetted = $true
+            }
+            $st = "$($rr.properties.status)"
+        } catch {
             $em = ((("$($_.Exception.Message)") -split "`n")[0])
             # the earlier wake's run is gone (purged / unknown): no answer to read - a new run is started for it
             if ($Reused -and $em -match '404|NotFound') { Say "$Repo OS check: the earlier ACR run $RunId is not there any more ($em) - a new run"; return [pscustomobject]@{ Outcome = 'gone'; Pending = $null; RunId = $RunId; Status = '' } }
@@ -1153,7 +1235,10 @@ function Invoke-Proof([System.Collections.IDictionary]$Res, [string[]]$Live, [st
     $ev = "released ($summary): first green executions $(@($proof.Green.Keys | ForEach-Object { "$_ $($proof.Green[$_])" }) -join ', ')$(if ($script:WebProof) { "; $($script:WebProof)" })"
     # mark 'released' BEFORE the close: a resource left in 'proof' after a close would read as a lost task (see the start)
     $marked = 0; $markedLive = [System.Collections.Generic.List[string]]::new()
-    foreach ($n in $Live) { try { Set-Image $Res[$n].Kind $n $Res[$n].Image @{ 'sit-patch-state' = 'released' } $Res[$n].Image; $marked++; $markedLive.Add($n) } catch { Say "marking $n released: $_ (the start treats a done task's live patch as released)" } }
+    # A-L2 (1.2.40 review, lane l42c): a PARTIAL release marks the repos it still holds with the same write (sit-patch-held)
+    $heldNow = @($Hold | Where-Object { $_ })
+    $relTags = @{ 'sit-patch-state' = 'released' }; if ($heldNow.Count) { $relTags[$script:HeldTagName] = "$($TaskId):$($heldNow -join ',')" }
+    foreach ($n in $Live) { try { Set-Image $Res[$n].Kind $n $Res[$n].Image $relTags $Res[$n].Image; $marked++; $markedLive.Add($n); foreach ($k in $relTags.Keys) { $Res[$n].Tags[$k] = $relTags[$k] } } catch { Say "marking $n released: $_ (the start treats a done task's live patch as released)" } }
     # 1.2.31 review M1: the image record - ONLY now, after the green proof and the read-back (Set-Image reads every resource back
     # on its image): a failed or rolled-back patch records nothing, so the heartbeat keeps reporting the base that still runs.
     # Review round 2: only the components whose 'released' marking (and read-back) went through are recorded
@@ -1386,7 +1471,8 @@ function Get-SitPatchPlanLive {
     # -TaskId / -OsState (ConvertFrom-SitOsCheckTag of caj-sit-updater's sit-patch-oscheck): the earlier wakes' OS check runs
     # and counts (IMAGEPATCH-OSCHECK-BOUND); -Only: just these repos (the held ones after a partial release).
     # -> the plan; $script:OsUndecided, $script:OsCheckState (the state to keep), $script:OsWaitMinutes (the checks' own wait)
-    param([System.Collections.IDictionary]$Res, [datetime]$Now, [System.Collections.IDictionary]$ReleaseBases, [string]$TaskId = '', $OsState = $null, [string[]]$Only = @())
+    # -NotBefore (1.2.40 review A-L1): the task's start - an earlier wake's run created before it is never reused
+    param([System.Collections.IDictionary]$Res, [datetime]$Now, [System.Collections.IDictionary]$ReleaseBases, [string]$TaskId = '', $OsState = $null, [string[]]$Only = @(), [Nullable[datetime]]$NotBefore = $null)
     $res = $Res; $now = $Now
     $plan = @()
     # IMAGEPATCH-OSCHECK-WAIT (lane l40b): pass 1 reads every image and STARTS its OS check (the checks run side by side),
@@ -1433,7 +1519,7 @@ function Get-SitPatchPlanLive {
         if ($s.OsRun) {
             $e = $script:OsCheckState.Repos[$repo]
             try {
-                $w = Wait-OsCheck $repo $s.OsRun $s.OsUntil -Reused:$s.Reused
+                $w = Wait-OsCheck $repo $s.OsRun $s.OsUntil -Reused:$s.Reused -NotBefore $NotBefore
                 if ($w.Outcome -eq 'gone') {
                     # the earlier run is not there any more: a new one now, waited for as usual
                     $e.RunId = Start-OsCheck $repo $run.Digest
@@ -1464,6 +1550,13 @@ function Get-SitPatchPlanLive {
     }
     # B L2: only the time the OS checks themselves waited may excuse a late build (Test-SitBuildWindow)
     if (@($seen | Where-Object OsRun).Count) { $script:OsWaitMinutes = ([datetime]::UtcNow - $waitFrom).TotalMinutes }
+    # B-L3 (1.2.40 review, lane l42c): ONE bound for the wakes this task waits - a wake that ends with nothing to build because
+    # an OS check is not decided counts in d, the same count a deferred build adds to (Invoke-SitBuildSwapProve); a wake that
+    # builds starts it again. So undecided and deferred wakes together stay under the updater's 4 wakes.
+    if ($script:OsUndecided.Count -and -not @($plan).Count -and $TaskId) {
+        $script:OsCheckState.Deferred = [int]$script:OsCheckState.Deferred + 1
+        if ($script:OsCheckState.Deferred -ge $script:OsCheckMaxWakes -and -not $bound.Count) { $bound.Add("task $TaskId has waited $($script:OsCheckState.Deferred) wakes in a row (OS checks not decided / builds deferred; the OS check of $($script:OsUndecided -join ', ') is still not decided)") }
+    }
     # IMAGEPATCH-OSCHECK-BOUND: never "not decided" without end - the failure path (the caller keeps the state first)
     if ($bound.Count) { throw "$($bound -join '; ') - IMAGEPATCH-OSCHECK-BOUND: a failure now, never read as 0 pending" }
     @($plan)
@@ -1485,10 +1578,11 @@ function Save-SitOsCheckState {
 function Get-SitPatchPlanKept {
     # Get-SitPatchPlanLive + the state kept on every outcome (a throw at the bound keeps the count first). A plan that is
     # due keeps the decided runs too (a deferred build reads them again at once); else only the undecided ones.
-    param([System.Collections.IDictionary]$Res, [datetime]$Now, [System.Collections.IDictionary]$ReleaseBases, [string]$TaskId, $OsState, [string[]]$Only = @())
-    try { $p = @(Get-SitPatchPlanLive -Res $Res -Now $Now -ReleaseBases $ReleaseBases -TaskId $TaskId -OsState $OsState -Only $Only) }
+    param([System.Collections.IDictionary]$Res, [datetime]$Now, [System.Collections.IDictionary]$ReleaseBases, [string]$TaskId, $OsState, [string[]]$Only = @(), [Nullable[datetime]]$NotBefore = $null)
+    try { $p = @(Get-SitPatchPlanLive -Res $Res -Now $Now -ReleaseBases $ReleaseBases -TaskId $TaskId -OsState $OsState -Only $Only -NotBefore $NotBefore) }
     catch { try { Save-SitOsCheckState $Res $script:OsCheckState } catch { Say "$($_.Exception.Message)" }; throw }
-    Save-SitOsCheckState $Res $(if ($p.Count) { $script:OsCheckState } else { Get-SitOsCheckHeldState $script:OsCheckState })
+    # B-L3 (lane l42c): every check decided and nothing due = no waiting wake: the count d starts again
+    Save-SitOsCheckState $Res $(if ($p.Count) { $script:OsCheckState } else { Get-SitOsCheckHeldState $script:OsCheckState -ResetDeferred:(-not $script:OsUndecided.Count) })
     $p
 }
 function Invoke-SitBuildSwapProve {
@@ -1502,16 +1596,19 @@ function Invoke-SitBuildSwapProve {
     # a red after the full proof window still leaves 15 min for the rollback
     $swapBy = $budgetEnd.AddMinutes( - ($script:ProofMinutes + 15))
     $script:BuildDeferred = $false
-    $win = Test-SitBuildWindow -ElapsedMinutes ([datetime]::UtcNow - $started).TotalMinutes -OsWaitMinutes $script:OsWaitMinutes
+    # B-L1 (1.2.40 review, lane l42c): the minutes left before the swap deadline go in too - too few for a build = deferred
+    $win = Test-SitBuildWindow -ElapsedMinutes ([datetime]::UtcNow - $started).TotalMinutes -OsWaitMinutes $script:OsWaitMinutes -SwapLeftMinutes ($swapBy - [datetime]::UtcNow).TotalMinutes
     if ($win -eq 'late') { throw 'the run reached the build too late to build, swap and prove within its time' }
     if ($win -eq 'defer') {
         # IMAGEPATCH-OSCHECK-WAIT (lane l40b) + BOUND: late only because the OS checks waited = the build is due on the next
-        # wake, which reads the same runs at once (task kept) - at most $OsCheckMaxWakes times in a row, then the failure path
+        # wake, which reads the same runs at once (task kept) - at most $OsCheckMaxWakes times in a row, then the failure path.
+        # B-L3 (1.2.40 review, lane l42c): the count d is ONE bound for the waiting wakes of this task - a wake that ended with
+        # its OS check not decided counts in it too (Get-SitPatchPlanLive), so undecided + deferred wakes never add up past it
         $st = $script:OsCheckState; if (-not $st) { $st = [pscustomobject]@{ Task = $tid; Deferred = 0; Repos = [ordered]@{} } }
         $st.Deferred = [int]$st.Deferred + 1
         Save-SitOsCheckState $res $st
-        if ($st.Deferred -ge $script:OsCheckMaxWakes) { throw "the build of $(@($plan.Repo) -join ', ') was deferred on $($st.Deferred) wakes in a row (the OS checks ended after the build window) - IMAGEPATCH-OSCHECK-BOUND: a failure now" }
-        $script:BuildDeferred = $true; Say "a build is due ($(@($plan.Repo) -join ', ')), but the OS checks ended $([int]([datetime]::UtcNow - $started).TotalMinutes) min into this run, after the build window - built on the next wake (deferral $($st.Deferred) of at most $($script:OsCheckMaxWakes))"; return 0
+        if ($st.Deferred -ge $script:OsCheckMaxWakes) { throw "the build of $(@($plan.Repo) -join ', ') was deferred on $($st.Deferred) wakes in a row (counting the wakes its OS check was not decided; the OS checks ended after the build window) - IMAGEPATCH-OSCHECK-BOUND: a failure now" }
+        $script:BuildDeferred = $true; Say "a build is due ($(@($plan.Repo) -join ', ')), but the OS checks ended $([int]([datetime]::UtcNow - $started).TotalMinutes) min into this run, too late to build and swap by the deadline - built on the next wake (waiting wake $($st.Deferred) of at most $($script:OsCheckMaxWakes))"; return 0
     }
     # the build starts: only the undecided repos' runs are kept, the deferral count starts again
     Save-SitOsCheckState $res (Get-SitOsCheckHeldState $script:OsCheckState -ResetDeferred)
@@ -1802,9 +1899,15 @@ function Invoke-SitCustomerPatch {
     # a partial release (IMAGEPATCH-OSCHECK-BOUND (c)): released for the repos that moved, an undecided repo still held - the
     # release goes on for that repo only
     $osHeld = @(Get-SitOsCheckHeld $osState $tid)
+    # A-L2 (1.2.40 review, lane l42c): the resources' own partial mark too (a lost sit-patch-oscheck tag never ends it early)
+    $markHeld = @(Get-SitPartialHeld $res $tid)
+    if ($state.Done.Contains($tid) -and $state.Done[$tid] -eq 'released' -and -not $osHeld.Count -and $markHeld.Count) { Say "a partial release of $($script:PatchName) still holds $($markHeld -join ', ') (its resources' mark; no undecided OS check on record) - decided now"; $osHeld = $markHeld }
     $partial = $state.Done.Contains($tid) -and $state.Done[$tid] -eq 'released' -and $osHeld.Count -gt 0
+    # B-L2 (1.2.40 review): a later wake of a partial release that fails says part of it is out (the 'failed' record)
+    if ($partial) { $script:PartialNote = Get-SitPartialNote $res $tid $osHeld }
     # done before, but the record was lost (product review of 75e54db): written again, never a silent return
     if ($state.Done.Contains($tid) -and -not $partial) { Say "$($script:PatchName) is already $($state.Done[$tid]) on this install - its release record is written again"; Set-SitReleaseRecord $tid $state.Done[$tid] "already $($state.Done[$tid]) (the resources' tags)" -KeepPrune; return 0 }
+    # A-L1 (1.2.40 review): a customer release names no start time - the reuse is bounded by the run's age alone
     $plan = @(Get-SitPatchPlanKept -Res $res -Now ([datetime]::UtcNow) -ReleaseBases $bases -TaskId $tid -OsState $osState -Only $(if ($partial) { $osHeld } else { @() }))
     if (-not $plan -and $script:OsUndecided.Count) {
         # IMAGEPATCH-OSCHECK-WAIT (lane l40b): not decided this wake - the release record goes back to what it was before this
@@ -1819,10 +1922,14 @@ function Invoke-SitCustomerPatch {
     if (-not $plan) {
         # nothing to rebuild: every image is on the release's bases already. Recorded (the release record), then the clean-up
         # (the install is healthy on this release)
-        Set-SitReleaseRecord $tid 'released' "nothing to rebuild: every image is already on $($script:PatchName -replace '^the image update to ', '')"
-        Invoke-SitImagePrune 'after the release (nothing rebuilt)' $tid
-        Set-SitReleaseRecord $tid 'released' "nothing to rebuild: every image is already on $($script:PatchName -replace '^the image update to ', '')"
-        Close-Task $tid "nothing to rebuild: every running image is already on $($script:PatchName -replace '^the image update to ', ''); $($script:PurgeResult)"
+        # B-L4 (1.2.40 review, lane l42c): after a PARTIAL release the images WERE rebuilt (earlier wake) - said so, never
+        # "every image is already on ..."
+        $onWhat = $script:PatchName -replace '^the image update to ', ''
+        $doneWhy = if ($partial) { "rebuilt earlier and proven on $onWhat; the OS check of $($osHeld -join ', ') decided afterwards: nothing more to rebuild" } else { "nothing to rebuild: every image is already on $onWhat" }
+        Set-SitReleaseRecord $tid 'released' $doneWhy
+        Invoke-SitImagePrune $(if ($partial) { 'after the release' } else { 'after the release (nothing rebuilt)' }) $tid
+        Set-SitReleaseRecord $tid 'released' $doneWhy
+        Close-Task $tid "$(if ($partial) { "released: $doneWhy" } else { "nothing to rebuild: every running image is already on $onWhat" }); $($script:PurgeResult)"
         return 0
     }
     $code = Invoke-SitBuildSwapProve $plan $res $tid -Hold @($script:OsUndecided)
@@ -1885,6 +1992,8 @@ if ($script:Mode -eq 'customer') {
         # loud: the line, and the release record 'failed' with the reason (the updater audits it, fails its run once and stops
         # waking for this release) - never silent
         $e = (("$($_.Exception.Message)") -split "`n")[0]
+        # B-L2 (1.2.40 review, lane l42c): a partial release that fails later says part of it is out
+        if ($script:PartialNote) { $e = "$($script:PartialNote); then: $e" }
         Say "FAILED: $e$(if ($script:AcrLog) { ". ACR log: $($script:AcrLog)" })"
         if ($script:tid) { try { Set-SitReleaseRecord $script:tid 'failed' $e } catch { Say "$($_.Exception.Message)" } }
         exit 1
@@ -1922,7 +2031,13 @@ try {
     # IMAGEPATCH-OSCHECK-BOUND: the earlier wakes' OS check runs and counts; a partial release keeps its task for the held repo
     $osState = ConvertFrom-SitOsCheckTag $(if ($res.Contains('caj-sit-updater') -and $res['caj-sit-updater'].Tags) { "$($res['caj-sit-updater'].Tags[$script:OsCheckTagName])" } else { '' })
     $osHeld = @(Get-SitOsCheckHeld $osState $tid)
+    # A-L2 (1.2.40 review, lane l42c): the resources' own partial mark too - a lost sit-patch-oscheck tag (or a decided check
+    # whose build was deferred) never closes a partial release before its held repo is decided
+    $markHeld = @(Get-SitPartialHeld $res $tid)
+    if ($state.Done.Contains($tid) -and $state.Done[$tid] -eq 'released' -and -not $osHeld.Count -and $markHeld.Count) { Say "a partial release of task $tid still holds $($markHeld -join ', ') (its resources' mark; no undecided OS check on record) - decided now"; $osHeld = $markHeld }
     $partial = $state.Done.Contains($tid) -and $state.Done[$tid] -eq 'released' -and $osHeld.Count -gt 0
+    # B-L2 (1.2.40 review): a later wake of a partial release that fails says part of it is out (the catch below)
+    if ($partial) { $script:PartialNote = Get-SitPartialNote $res $tid $osHeld }
     if ($state.Done.Contains($tid) -and $tid -notin $state.Tasks -and -not $partial) {   # a resource still live for it = not finished (an incomplete rollback): prove / roll back below
         # finished before, but the close did not go through: only close again, never re-plan
         $how = $state.Done[$tid]
@@ -1946,7 +2061,9 @@ try {
     if ($state.Live) { exit (Invoke-Proof $res $state.Live $state.Repos $tid -Hold @(Get-SitOsCheckHeld $osState $tid)) }
 
     # 4. what moved (after a partial release: only the held repos)
-    $plan = @(Get-SitPatchPlanKept -Res $res -Now $now -ReleaseBases $null -TaskId $tid -OsState $osState -Only $(if ($partial) { $osHeld } else { @() }))
+    # A-L1 (1.2.40 review): an earlier wake's OS check run is reused only when created after the task (unreadable = none named)
+    $taskStart = try { ([datetime]"$($task.createdAt ?? $task.dueAt)").ToUniversalTime() } catch { $null }
+    $plan = @(Get-SitPatchPlanKept -Res $res -Now $now -ReleaseBases $null -TaskId $tid -OsState $osState -Only $(if ($partial) { $osHeld } else { @() }) -NotBefore $taskStart)
     # IMAGEPATCH-OSCHECK-WAIT (lane l40b): an OS check still running = no rebuild of THAT repo, no close (the moved repos are
     # built below); the task stays this job's and the next wake decides. BOUND: counted on sit-patch-oscheck - the wake that
     # reaches $OsCheckMaxWakes throws above = the board task + the 24 h give-up (the catch below)
@@ -1973,6 +2090,8 @@ try {
     exit (Invoke-SitBuildSwapProve $plan $res $tid -Hold @($script:OsUndecided))
 } catch {
     $e = (("$($_.Exception.Message)") -split "`n")[0]
+    # B-L2 (1.2.40 review, lane l42c): a partial release that fails later is never reported as a plain failure - part is out
+    if ($script:PartialNote) { $e = "$($script:PartialNote); then: $e" }
     Say "FAILED: $e"
     # loud, deduplicated per task; after 24 h the task is given up (closed cancelled) so it never hangs claimed
     if ($task) {

@@ -13,8 +13,13 @@ using Microsoft.IdentityModel.Tokens;
 public static class TokenCheck {
     // the issuers of THIS tenant (v1 and v2 tokens)
     public static string[] Issuers(string tenantId) => [$"https://sts.windows.net/{tenantId}/", $"https://login.microsoftonline.com/{tenantId}/v2.0"];
-    // the ScheduleIT app's audience (its Application ID URI and its client id)
-    public static string[] AppAudiences(string appId) => [$"api://{appId}", appId];
+    // the ScheduleIT app's audience (framework SECURITY-BASELINE-1 v2 point 2, lane l44b): ONLY its Application ID URI
+    // api://<client id> - the bare client id is an ID token's audience. Exception (e2f00080c): when the app registration
+    // issues v2 access tokens (api.requestedAccessTokenVersion = 2, SIT_ACCESS_TOKEN_VERSION = 2 set by deploy/Deploy-SitWeb.ps1)
+    // an access token's aud IS the bare client id, so it is kept - and ApiBearerRefusal refuses any bearer without scp / roles.
+    public static string[] AppAudiences(string appId, bool v2AccessTokens = false) => v2AccessTokens ? [$"api://{appId}", appId] : [$"api://{appId}"];
+    // the app's setting as the deploy wrote it (SIT_ACCESS_TOKEN_VERSION): only the exact value "2" keeps the bare id
+    public static bool V2AccessTokens(string? setting) => (setting ?? "").Trim() == "2";
     // a server's enrollment proof: its managed identity's token for Azure Resource Manager (Invardia's ruling 2026-12-05,
     // option a: the ARM audience stays until the VM / Arc pick replaces the token)
     public static readonly string[] ArmAudiences = ["https://management.azure.com", "https://management.azure.com/", "https://management.core.windows.net/"];
@@ -45,6 +50,16 @@ public static class TokenCheck {
 
     public static string? Claim(ClaimsIdentity id, string type) => id.FindFirst(type)?.Value;
 
+    // SECURITY-BASELINE-1 v2 point 2 (e2f00080c): a bearer for the ScheduleIT API carries the API's scp (delegated) or roles
+    // (application) claim - an ID token carries neither. Checked FIRST on the person path (VerifyAsync), whatever the audience.
+    // (The enrollment proof is no bearer for this API: it is judged with the ARM audience only, which no ID token carries, and
+    // EnrollRefusal refuses an ID token's shape there as well.)
+    public static string? ApiBearerRefusal(ClaimsIdentity id) {
+        var scp = (Claim(id, "scp") ?? "").Trim();
+        if (scp == "" && !id.FindAll("roles").Any(c => !string.IsNullOrWhiteSpace(c.Value))) return "no scp or roles claim - not an access token for this API (an ID token?)";
+        return null;
+    }
+
     // the person's access token (delegated): this tenant, scope user_impersonation, an oid. App-only tokens are refused.
     public static string? PersonRefusal(ClaimsIdentity id, string tenantId) {
         if (Claim(id, "tid") != tenantId) return "not this tenant";
@@ -53,10 +68,14 @@ public static class TokenCheck {
         return null;
     }
 
-    // an app-only token of this tenant (no scp; idtyp, when present, is app). The trigger and enrollment both need one.
+    // an app-only token of this tenant (no scp; idtyp, when present, is app). Enrollment needs one.
+    // 1.2.43 ID-TOKEN-AS-BEARER-TEST (framework SECURITY-BASELINE-1 v2 point 2): an ID token is never an app-only token - it
+    // has no scp either, so without these two lines a person's ID token passed this check alone. An ID token carries a nonce
+    // and no app id (appid / azp - every access token names its client); both are refused here.
     public static string? AppOnlyRefusal(ClaimsIdentity id, string tenantId) {
         if (Claim(id, "tid") != tenantId) return "not this tenant";
         if (id.FindFirst("scp") is not null || (Claim(id, "idtyp") is { } t && t != "app")) return "not an app-only token";
+        if (id.FindFirst("nonce") is not null || AppIdOf(id) == "") return "an ID token (nonce or no app id) - not an app-only access token";
         if (!Guid.TryParse(Claim(id, "oid"), out _)) return "no object id (oid)";
         return null;
     }

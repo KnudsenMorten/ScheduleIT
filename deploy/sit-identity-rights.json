@@ -396,6 +396,25 @@
       }
     },
     {
+      "role": "support-read",
+      "identity": "id-sit-support-read",
+      "job": "caj-sit-support-query",
+      "internetFacing": false,
+      "customerOnly": true,
+      "principalId": "",
+      "appId": "",
+      "rights": {
+        "azure": [
+          "AcrPull@<acr>",
+          "Storage Queue Data Message Processor@<st>/queues/sit-support-query",
+          "Storage Queue Data Reader@<st>/queues/sit-support-query"
+        ],
+        "graph": [],
+        "exchange": []
+      },
+      "featureKey": "support-query"
+    },
+    {
       "role": "support-app",
       "identity": "",
       "job": "",
@@ -405,7 +424,8 @@
       "appId": "",
       "rights": {
         "azure": [
-          "Storage Queue Data Message Sender@<st>/queues/sit-support"
+          "Storage Queue Data Message Sender@<st>/queues/sit-support",
+          "Storage Queue Data Message Sender@<st>/queues/sit-support-query [when: support-query]"
         ],
         "graph": [],
         "exchange": []

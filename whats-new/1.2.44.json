@@ -1,0 +1,18 @@
+{
+  "version": "1.2.44",
+  "date": "2026-12-10",
+  "type": "feature",
+  "summary": "A stricter portal sign-in, and support queries for private installations prepared but switched off.",
+  "new": [
+    {
+      "title": "Support queries prepared, switched off",
+      "text": "A read-only way for Invardia support to read a fixed set of troubleshooting views in a private installation is built. It stays off: nothing is created in your installation until it is enabled."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A stricter portal sign-in",
+      "text": "The portal accepts only access tokens issued for ScheduleIT's own API. A person's sign-in token is never taken as access. Every update run checks this setting and puts it back."
+    }
+  ]
+}

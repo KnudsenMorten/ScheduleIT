@@ -1878,7 +1878,8 @@ Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, Conv
 # WEBAPP-ALWAYSON-APPLY-1 (ScheduleIT.WebApp.ps1): the updater applies the portal's 24x7 / on-demand choice
 Export-ModuleMember -Function Get-SitAppTag, Resolve-SitWebAppAlwaysOnApply, New-SitWebAppAlwaysOnPatch, Test-SitWebAppAlwaysOnApplied, Invoke-SitWebAppAlwaysOn,
     Test-SitWebAppNotGranted, Get-SitSettingCorrelation, Resolve-SitLiveSizing, New-SitWebAppApplyAudit, New-SitWebAppState, Get-SitWebAppLiveFact,
-    Get-SitSignInLayer, Read-SitSignInState, ConvertTo-SitHeartbeatSignIn
+    Get-SitSignInLayer, Read-SitSignInState, ConvertTo-SitHeartbeatSignIn,
+    Get-SitWebAudiencePlan, Get-SitWebAudienceDrift, New-SitWebAudienceAuthBody, Invoke-SitWebAudience   # SECURITY-BASELINE-1 v2 point 2 (1.2.44 l44b)
 # PEOPLE-SEARCH-1 (ScheduleIT.Directory.ps1): the directory store - the engine half (caj-sit-commands)
 Export-ModuleMember -Function Get-SitDirectoryLookupKinds, Get-SitDirectoryUserSelect, Get-SitDirectoryGroupSelect, Test-SitDirectoryLookupKey, Get-SitDirectoryLookupGraphPath, Test-SitDirectoryNotGranted, Get-SitDirectoryNotGrantedText,
     ConvertTo-SitDirectoryPrincipalRecord, Save-SitDirectoryPrincipals, Invoke-SitDirectoryLookupQueue, Get-SitDirectoryNamedAddresses, Invoke-SitDirectoryCollect

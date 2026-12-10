@@ -30,6 +30,9 @@ string Env(string n) => Environment.GetEnvironmentVariable(n) ?? throw new Inval
 var account = Env("SIT_STORAGE");
 var tenantId = Env("SIT_TENANT_ID");
 var appId = Env("SIT_APP_ID");
+// SECURITY-BASELINE-1 v2 point 2 (lane l44b): the app registration's api.requestedAccessTokenVersion as the deploy read it;
+// only "2" (v2 access tokens, aud = the bare client id) keeps the bare id among the audiences - unset / 1 = api://<id> only
+var v2AccessTokens = TokenCheck.V2AccessTokens(Environment.GetEnvironmentVariable("SIT_ACCESS_TOKEN_VERSION"));
 var cred = new ManagedIdentityCredential(ManagedIdentityId.FromUserAssignedClientId(Env("AZURE_CLIENT_ID")));
 var store = new Store(account, cred);   // SIT_SQL -> Azure SQL (owner 2026-11-19 "sql now"), else Storage
 // the role store behind RoleOf / POST /api/roles (web/src/Roles.cs RoleStore; declared before anything that can sign in)
@@ -106,8 +109,10 @@ async Task<(string upn, string name, string oid, bool mfa)?> VerifyAsync(HttpCon
     string? tok = ctx.Request.Headers["X-MS-TOKEN-AAD-ACCESS-TOKEN"].FirstOrDefault();
     var authz = ctx.Request.Headers.Authorization.FirstOrDefault();
     if (authz?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true) tok = authz[7..];
-    var id = await CheckToken(tok, TokenCheck.AppAudiences(appId), "sign-in", ctx.RequestAborted);
+    var id = await CheckToken(tok, TokenCheck.AppAudiences(appId, v2AccessTokens), "sign-in", ctx.RequestAborted);
     if (id is null) return null;
+    // SECURITY-BASELINE-1 v2 point 2: a bearer without the API's scp / roles (an ID token) is refused before anything else
+    if (TokenCheck.ApiBearerRefusal(id) is { } nb) { app.Logger.LogInformation("sign-in: token refused - {Reason}", nb); return null; }
     // delegated only (app-only tokens refused), this tenant, an oid - the role store's key
     if (TokenCheck.PersonRefusal(id, tenantId) is { } why) { app.Logger.LogInformation("sign-in: token refused - {Reason}", why); return null; }
     string? C(string t) => TokenCheck.Claim(id, t);

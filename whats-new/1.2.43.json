@@ -1,0 +1,30 @@
+{
+  "version": "1.2.43",
+  "date": "2026-12-10",
+  "type": "feature",
+  "summary": "A truer status for your company's CA certificate, every change to it recorded, and a stricter sign-in check for servers.",
+  "new": [
+    {
+      "title": "Documentation for switching the certificate off",
+      "text": "The setup page now explains how your company's CA certificate is switched off through support, and what ScheduleIT does when it is deleted by hand."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A truer certificate status",
+      "text": "The certificate shows as off only when every app and job could be read and none still carries it. A part that could not be read keeps the warning open and is named."
+    },
+    {
+      "title": "Every certificate change is recorded",
+      "text": "When the update job adds or takes off the certificate, the change is recorded in the audit trail, also when Azure's answer could not be read back."
+    },
+    {
+      "title": "A failed removal is never shown as removed",
+      "text": "If support's removal of the certificate fails, the setup script takes its removal mark off again, so a certificate still in use is never shown as removed."
+    },
+    {
+      "title": "Stricter server enrollment",
+      "text": "A server's enrollment accepts only an app's own access token. A person's sign-in token is refused."
+    }
+  ]
+}

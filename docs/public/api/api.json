@@ -1,0 +1,628 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ScheduleIT API",
+    "version": "1.2.42",
+    "description": "The ScheduleIT portal API routes that the ScheduleIT command line, the installers and your own scripts may call. Paths are relative to your own ScheduleIT portal address. The portal's other routes serve its own pages and are not a supported interface.\n\nSign-in: Microsoft's built-in sign-in for Azure Container Apps in front, and every token checked again by ScheduleIT with Microsoft's token library. Send Authorization: Bearer <access token> for the portal's app (scope api://<portal app id>/user_impersonation, a delegated token of your tenant) and X-Requested-With: XMLHttpRequest (a missing sign-in then answers 401, not a redirect). Your ScheduleIT role (Reader, Operator, Developer, SuperAdmin) decides each route. The tenant and app id are in the portal's own sign-in redirect; ScheduleIT.ps1 reads them from there.\n\nChanges are commands: they name jobs and a structured change, never a command line, and the server's agent validates and applies them. Every change is audited under the person's name.\n\nThe remote trigger (/api/trigger) is OFF at every installation since 1.2.23 and answers 404.\n\nMCP: N/A - ScheduleIT has no MCP server.\n\nAlso part of this reference (see README.txt): ScheduleIT.ps1 (admin cmdlets), Install-ScheduleIT.ps1 and Install-SitAgent.ps1 (installers), Set-ScheduleITCustomerTrustCa.ps1 (the customer CA certificate, run by Invardia support with you), and the scheduleit command line."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "your ScheduleIT portal"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "portal": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A Microsoft Entra access token of a person of your tenant for the ScheduleIT portal's app (delegated, scope user_impersonation); the person's ScheduleIT role decides each route"
+      },
+      "app": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "An app-only Microsoft Entra access token of your tenant for the ScheduleIT portal's app, holding the ScheduleIT.Trigger app role (the remote trigger only - off at every installation since 1.2.23)"
+      }
+    }
+  },
+  "paths": {
+    "/api/me": {
+      "get": {
+        "operationId": "get_me",
+        "summary": "Who you are and which installation you reached.",
+        "description": "Requires: any signed-in person of your tenant (no ScheduleIT role needed). Returns { upn, name, oid, role (null = no ScheduleIT role yet), tenantId, release { version, commit, releasedUtc, notes }, environment, ring, runFreshMinutes }. Used by Connect-ScheduleIT (ScheduleIT.ps1) after the browser sign-in.",
+        "x-role": "Signed in",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          }
+        }
+      }
+    },
+    "/api/state": {
+      "get": {
+        "operationId": "get_state",
+        "summary": "The job list as it runs, with the last two days of runs, the agents and recent commands.",
+        "description": "Requires: Reader or higher. Returns { list (the job list: jobs with id, name, group, enabled, schedule, runner, runAs, timeoutMinutes, tasks, policy), runs, agents (per server: heartbeat, agent version, job list version, last error), commands, serverUtc, release }. Used by Get-SitJob, Export-SitJobList and Get-SitAgent.",
+        "x-role": "Reader or higher",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          }
+        }
+      }
+    },
+    "/api/runs": {
+      "get": {
+        "operationId": "get_runs",
+        "summary": "Runs, newest day first.",
+        "description": "Requires: Reader or higher. Returns a list of run rows (JobId, Status, ExitCode, StartUtc, DurationSec, Trigger, TriggeredBy, Message, PartitionKey, RowKey; at most 3000). Used by Get-SitRun. 400 when job or status is not a plain id or word.",
+        "x-role": "Reader or higher",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "job",
+            "in": "query",
+            "required": false,
+            "description": "one job id (lower-case letters, digits, -); with it, ScheduleIT's own update and command runs are included",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "description": "days back, 0-400 (default 7)",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "one status, e.g. Succeeded, Failed, Running",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          }
+        }
+      }
+    },
+    "/api/log": {
+      "get": {
+        "operationId": "get_log",
+        "summary": "The log of one run, from an offset (for a live tail).",
+        "description": "Requires: Reader or higher. Returns { text (at most 8 MB per call), offset (the next offset to ask for), run }. Used by Get-SitRunLog with the PartitionKey and RowKey of a run from Get-SitRun. 404 when the run is unknown.",
+        "x-role": "Reader or higher",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "pk",
+            "in": "query",
+            "required": true,
+            "description": "the run's PartitionKey (its day, yyyyMMdd)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rk",
+            "in": "query",
+            "required": true,
+            "description": "the run's RowKey",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "the byte offset to read from (default 0)",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          },
+          "404": {
+            "description": "No such run"
+          }
+        }
+      }
+    },
+    "/api/commands": {
+      "get": {
+        "operationId": "get_commands",
+        "summary": "The state of commands you queued.",
+        "description": "Requires: Reader or higher. Returns the command rows for the keys (Status Queued, Done or Rejected, Result: the agent's verdict in plain words). Used by ScheduleIT.ps1 to wait for the agent's answer after a change. Unknown or malformed keys are skipped.",
+        "x-role": "Reader or higher",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "keys",
+            "in": "query",
+            "required": true,
+            "description": "up to 200 keys \"<server>|<key>\", comma-separated, as POST /api/commands returned them",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_commands",
+        "summary": "Run, stop or change jobs - the only way anything changes.",
+        "description": "Requires: Operator or higher; SuperAdmin for add, cloud-add, move, remove, rehash, set-triggers, task-add, task-remove, task-move, a task's script or type, run-as accounts and schedule rules. A command names jobs and a structured change, never a command line. The portal queues it; the agent of the job's server (or ScheduleIT's command job, for jobs in Azure) validates it with the same rules as the portal - quiet window, one job per 15-minute slot, scripts only from allowed folders, the pinned SHA-256 - and applies or rejects it. Returns { queued: [\"<server>|<key>\"], refused: [reasons] }; follow the keys with GET /api/commands. New and cloned jobs start deactivated. Every command is audited under your name with the reason. 409 { error, code: \"refused\" } when every run was refused (a paused server, a run already going). Run with parameters and a dry run need Pro. Used by New-SitJob, Set-SitJob, Copy-SitJob, Add-SitJobTask, Remove-SitJob, Approve-SitJobScript, Start-SitJob, Stop-SitJob, Set-SitJobPolicy, Set-SitJobTrigger, Add-SitMaintenance, Remove-SitMaintenance.",
+        "x-role": "Operator (some edits SuperAdmin)",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "action": {
+                    "type": "string",
+                    "description": "run | stop | rerun | dryrun | edit"
+                  },
+                  "jobIds": {
+                    "type": "array",
+                    "description": "1-200 job ids; for set-maintenance use [\"-\"]"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "why (at most 300 characters; recorded in the audit trail)"
+                  },
+                  "edit": {
+                    "type": "object",
+                    "description": "with action edit: { op, ... } - op is one of enable, disable, set-schedule, set-props, clone, add, cloud-add, remove, rehash, move, task-add, task-set, task-remove, task-move, set-policy, set-triggers, set-maintenance, runas-add, runas-verify, runas-remove; at most 8000 characters"
+                  },
+                  "parameters": {
+                    "type": "object",
+                    "description": "with run or dryrun: values for the parameters the job declares (only allowed values; Pro)"
+                  }
+                },
+                "required": [
+                  "action",
+                  "jobIds"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          },
+          "409": {
+            "description": "Every run was refused: { error, code: \"refused\" }"
+          }
+        }
+      }
+    },
+    "/api/settings/trustlayer": {
+      "get": {
+        "operationId": "get_settings_trustlayer",
+        "summary": "The customer CA certificate (firewall TLS inspection), read only.",
+        "description": "Requires: Reader or higher. Read only - there is no route that changes it: only Invardia support sets the customer CA certificate up or removes it, together with you (Set-ScheduleITCustomerTrustCa.ps1). Returns what the card Customer CA certificate (firewall TLS inspection) under Settings > Web app shows: { state (unknown = not read yet or older than 24 hours | off | on | unreadable), now (the card's line), readUtc, certs [{ subject, thumbprint (SHA-256, 64 lower-case hex), expires, stage (expired | 7 | 14 | 30 = days or fewer left | empty) }] (at most 10), alerts [{ severity (red | amber), text }], columns, support }. From the update job's last check of the certificate - never the certificate file. Since 1.2.41.",
+        "x-role": "Reader or higher",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          }
+        }
+      }
+    },
+    "/api/hosts": {
+      "get": {
+        "operationId": "get_hosts",
+        "summary": "The servers.",
+        "description": "Requires: Reader or higher. Returns one row per server: RowKey (the server name), State (Pending, Enrolling, Active, Paused, Removing, Revoke, Uninstalled), Kind (vm or arc), PrincipalId, AllowedRoots, AddedBy, ChangedBy, ChangedUtc. Used by Get-SitServer and by Install-SitAgent.ps1 to wait until the new server is Active.",
+        "x-role": "Reader or higher",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          }
+        }
+      }
+    },
+    "/api/hosts/{name}/{action}": {
+      "post": {
+        "operationId": "post_hosts_action",
+        "summary": "Pause, resume or remove a server.",
+        "description": "Requires: Operator or higher for pause and resume; SuperAdmin for remove, force-remove, ondemand and always-on. pause: an Active server takes no new runs; resume: back to Active; remove: the agent cleans the server, then its access is removed; force-remove: removes the access at once (the server is gone); ondemand / always-on: marks a test server that is offline until needed. A server that still has jobs cannot be removed (400 names them). Send an empty JSON body {}. Returns { name, state } or { name, onDemand }. Audited. Used by Suspend-SitServer, Resume-SitServer, Remove-SitServer.",
+        "x-role": "Operator (remove: SuperAdmin)",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "the server name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "action",
+            "in": "path",
+            "required": true,
+            "description": "pause | resume | remove | force-remove | ondemand | always-on",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          },
+          "404": {
+            "description": "Unknown server"
+          }
+        }
+      }
+    },
+    "/api/audit": {
+      "get": {
+        "operationId": "get_audit",
+        "summary": "Read the audit trail, newest first.",
+        "description": "Requires: SuperAdmin. Returns { rows, total, page, size, fromUtc, toUtc, categories, outcomes }. Each row records who, from where, what, the target, the outcome, the reason and the values before and after. The trail is read-only. The same read as the Security > Audit page.",
+        "x-role": "SuperAdmin",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "months",
+            "in": "query",
+            "required": false,
+            "description": "last N months, 0-120 (default 1; 0 = all)",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "from this date or UTC time (overrides months)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "up to this date (the whole day) or UTC time",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "free text over actor, action, target, outcome and change (at most 200 characters)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "description": "one category (from categories)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "required": false,
+            "description": "one outcome (from outcomes)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "description": "the column to sort by (default TsUtc)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dir",
+            "in": "query",
+            "required": false,
+            "description": "asc or desc (default desc)",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "description": "page number (default 1)",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "required": false,
+            "description": "rows per page, 1-500 (default 100)",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          }
+        }
+      }
+    },
+    "/api/audit/export": {
+      "get": {
+        "operationId": "get_audit_export",
+        "summary": "Export the whole filtered audit trail as CSV, or as evidence to print.",
+        "description": "Requires: SuperAdmin. Takes the same filters as GET /api/audit. format csv (default) returns a UTF-8 CSV file; format print returns { rows, total, filter, printedBy, printedUtc }. The export itself is written to the audit trail first.",
+        "x-role": "SuperAdmin",
+        "x-pro-feature": null,
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "description": "csv (default) or print",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          }
+        }
+      }
+    },
+    "/api/packages": {
+      "post": {
+        "operationId": "post_packages",
+        "summary": "Save a new version of a script package (scheduleit package push).",
+        "description": "Requires: Developer or SuperAdmin. Saves a new, pending version; it runs nowhere until a second SuperAdmin approves it with multifactor authentication. A saved version never changes: saving the same id and version again is refused. Returns { id, version, packageHash, state: \"Pending\" }. Audited. Body: either zipBase64 (the package folder as a zip, at most 10 MB) or manifest + files. 501 when the installation has no SQL store.",
+        "x-role": "Developer or SuperAdmin",
+        "x-pro-feature": "packages",
+        "security": [
+          {
+            "portal": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "zipBase64": {
+                    "type": "string",
+                    "description": "the package as a zip, base64"
+                  },
+                  "manifest": {
+                    "type": "object",
+                    "description": "sit-package.json, when files are sent one by one"
+                  },
+                  "files": {
+                    "type": "array",
+                    "description": "with manifest: [{ path, text }]"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "The request is not valid: { error } says why"
+          },
+          "401": {
+            "description": "Not signed in, or the token was refused: { error: \"reauth\" } (the reason is only in the portal's log)"
+          },
+          "403": {
+            "description": "Your ScheduleIT role does not allow it: { error: \"forbidden\", upn, role }; or a Pro feature on Community: { error, code: \"upgrade\" }"
+          },
+          "501": {
+            "description": "Script packages need the SQL store"
+          }
+        }
+      }
+    }
+  }
+}

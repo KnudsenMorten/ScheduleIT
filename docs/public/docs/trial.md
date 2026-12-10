@@ -1,4 +1,3 @@
-# Start a 60-day trial
 
 > **The 60-day trial opens soon.** It cannot be started at invardia.com yet; this page describes how it will work.
 

@@ -381,6 +381,111 @@ function ConvertTo-SitHeartbeatSignIn {
     $o
 }
 
+# ---- the sign-in's allowed audiences (framework SECURITY-BASELINE-1 v2 point 2, Invardia 11bdd108b + e2f00080c; 1.2.44 lane l44b)
+# Built-in sign-in (Easy Auth) validates a bearer against identityProviders.azureActiveDirectory.validation.allowedAudiences.
+# The list holds ONLY api://<client id>: the bare client id is an ID token's audience and would let an ID token in as a bearer.
+# Exception: an app registration that issues v2 access tokens (api.requestedAccessTokenVersion = 2) - their aud IS the bare
+# client id, so it is kept and reported, and the portal refuses any bearer without scp / roles (web/src/TokenCheck.cs
+# ApiBearerRefusal). null / 1 = the bare id is removed. Set by setup (deploy/Deploy-SitWeb.ps1 step 4) AND by the updater on
+# every run (Invoke-SitWebAudience), both read back. The updater writes it with the right it already holds on the ONE app
+# ca-sit-web (Container Apps Contributor, decision 371a80f9: it covers authConfigs/write) and reads the registration with its
+# read-only Graph Application.Read.All (decisions ebf4ff4a + eaf4ff4a) - no new right. A 403 = reported drift, never a write.
+
+function Get-SitWebAudiencePlan {
+    <# Pure. The allowedAudiences for the app registration -ClientId whose api.requestedAccessTokenVersion is
+       -AccessTokenVersion (as Graph returns it: $null, 1 or 2). Returns { Audiences; KeepBare; Version; Line } - Audiences
+       $null when the value is none of null / 1 / 2 (nothing is decided: the caller changes nothing and reports it). #>
+    param([Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$ClientId, [AllowNull()]$AccessTokenVersion)
+    $v = if ($null -eq $AccessTokenVersion -or "$AccessTokenVersion" -eq '') { $null } else { "$AccessTokenVersion".Trim() }
+    if ($null -eq $v -or $v -eq '1') {
+        return [pscustomobject]@{ Audiences = @("api://$ClientId"); KeepBare = $false; Version = $v
+            Line = "allowed audiences: api://$ClientId only (the app registration issues v1 access tokens - requestedAccessTokenVersion $(if ($null -eq $v) { 'not set' } else { '1' }); the bare client id is an ID token's audience and is never allowed)" }
+    }
+    if ($v -eq '2') {
+        return [pscustomobject]@{ Audiences = @("api://$ClientId", $ClientId); KeepBare = $true; Version = $v
+            Line = "allowed audiences: api://$ClientId AND the bare client id - REPORTED: the app registration issues v2 access tokens (requestedAccessTokenVersion 2), whose audience is the bare client id; the portal refuses every bearer without scp or roles (an ID token carries neither)" }
+    }
+    [pscustomobject]@{ Audiences = $null; KeepBare = $false; Version = $v
+        Line = "allowed audiences: NOT decided - the app registration's requestedAccessTokenVersion is '$v' (neither unset, 1 nor 2); nothing is changed" }
+}
+
+function Get-SitWebAudienceDrift {
+    <# Pure. What the sign-in config as read (-AuthConfig, authConfigs/current) differs in from -Audiences: a list of
+       lines, empty = as wanted. The comparison is a set (order and letter case of a GUID ignored). #>
+    param($AuthConfig, [Parameter(Mandatory)][string[]]$Audiences)
+    $aad = if ($AuthConfig -and $AuthConfig.properties -and $AuthConfig.properties.identityProviders) { $AuthConfig.properties.identityProviders.azureActiveDirectory } else { $null }
+    if (-not $aad) { return @('no Microsoft (Entra) sign-in provider is configured') }
+    $have = @(if ($aad.validation -and $aad.validation.allowedAudiences) { @($aad.validation.allowedAudiences) | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } })
+    $want = @($Audiences | ForEach-Object { "$_".Trim().ToLowerInvariant() })
+    $d = [System.Collections.Generic.List[string]]::new()
+    foreach ($x in @($have | Sort-Object -Unique)) { if ($x -notin $want) { $d.Add("allowed audience '$x' is not wanted") } }
+    foreach ($x in @($want | Sort-Object -Unique)) { if ($x -notin $have) { $d.Add("allowed audience '$x' is missing") } }
+    $d.ToArray()
+}
+
+function New-SitWebAudienceAuthBody {
+    <# Pure. The authConfigs/current PUT body: the config EXACTLY as read (-AuthConfig; a PUT replaces it whole, and its
+       GET carries no secret value - only the setting NAME of the federated credential) with ONLY
+       identityProviders.azureActiveDirectory.validation.allowedAudiences set to -Audiences. Throws when the read config has
+       no Entra provider with a registration (nothing ScheduleIT set up: the updater never builds a sign-in of its own). #>
+    param([Parameter(Mandatory)]$AuthConfig, [Parameter(Mandatory)][string[]]$Audiences)
+    $c = ConvertTo-Json -InputObject $AuthConfig -Depth 40 | ConvertFrom-Json -AsHashtable
+    $p = $c['properties']
+    if (-not $p -or -not $p['identityProviders'] -or -not $p['identityProviders']['azureActiveDirectory'] -or -not $p['identityProviders']['azureActiveDirectory']['registration'] -or -not "$($p['identityProviders']['azureActiveDirectory']['registration']['clientId'])") {
+        throw 'the sign-in config has no Microsoft (Entra) provider with a registration - the updater does not set one up (run the installer)'
+    }
+    $aad = $p['identityProviders']['azureActiveDirectory']
+    if (-not $aad['validation']) { $aad['validation'] = @{} }
+    $aad['validation']['allowedAudiences'] = @($Audiences)
+    @{ properties = $p }
+}
+
+function Invoke-SitWebAudience {
+    <# Every updater run: reads ca-sit-web's sign-in (-AppId, the app's ARM id; authConfigs/current), its app registration's
+       api.requestedAccessTokenVersion (Graph, read only), decides with Get-SitWebAudiencePlan and, only when the read config
+       differs, PUTs it back with the allowed audiences alone changed, then reads it back. Audited (webapp.apply). Returns
+       { Action = none | keep | applied | failed | not-granted | undecided; Line; Level; KeepBare }. Never throws: a 403 on
+       the write is not-granted = the drift is REPORTED (WARN), never a failed run; the next run tries again. #>
+    param([Parameter(Mandatory)][string]$AppId, [hashtable]$Auth = @{ Kind = 'Auto' }, [scriptblock]$Audit)
+    $name = ($AppId -split '/')[-1]
+    $uri = "https://management.azure.com$AppId/authConfigs/current?api-version=$($script:SitAuthConfigArmApi)"
+    $out = { param($a, $l, $lv, $kb) [pscustomobject]@{ Action = $a; Line = "sign-in ($name): $l"; Level = $lv; KeepBare = [bool]$kb } }
+    $row = { param($msg, $outcome, $before, $after)
+        if (-not $Audit) { return }
+        try { & $Audit 'webapp.apply' $msg @{ Target = "webapp|$name"; Outcome = $outcome; Before = @{ allowedAudiences = $before }; After = @{ allowedAudiences = $after } } } catch { } }
+    try {
+        $ac = try { Invoke-SitRest -Uri $uri -Auth $Auth } catch { if ("$_" -match 'HTTP 404|NotFound') { $null } elseif (Test-SitWebAppNotGranted "$_") { return (& $out 'not-granted' "allowed audiences not checked - $($script:SitWebAppNotGrantedText)" 'WARN' $false) } else { throw } }
+        $aad = if ($ac -and $ac.properties -and $ac.properties.identityProviders) { $ac.properties.identityProviders.azureActiveDirectory } else { $null }
+        $cid = if ($aad -and $aad.registration) { "$($aad.registration.clientId)" } else { '' }
+        if ($cid -notmatch '^[0-9a-fA-F-]{36}$') { return (& $out 'none' 'no Microsoft sign-in with a registration on the web app - allowed audiences not checked' 'INFO' $false) }
+        $reg = try { Invoke-SitGraph -Path "applications(appId='$cid')?`$select=api" -Auth $Auth } catch {
+            return (& $out 'failed' "allowed audiences not checked - the app registration $cid could not be read ($(("$($_.Exception.Message)" -split "`n")[0])); nothing is changed" 'WARN' $false) }
+        $atv = if ($reg -and $reg.api) { $reg.api.requestedAccessTokenVersion } else { $null }
+        $plan = Get-SitWebAudiencePlan -ClientId $cid -AccessTokenVersion $atv
+        if ($null -eq $plan.Audiences) { return (& $out 'undecided' $plan.Line 'WARN' $false) }
+        $before = @(if ($aad.validation -and $aad.validation.allowedAudiences) { @($aad.validation.allowedAudiences) })
+        $drift = @(Get-SitWebAudienceDrift -AuthConfig $ac -Audiences $plan.Audiences)
+        if (-not $drift.Count) { return (& $out 'keep' "$($plan.Line) - as wanted (read)" $(if ($plan.KeepBare) { 'WARN' } else { 'INFO' }) $plan.KeepBare) }
+        try { Invoke-SitRest -Method PUT -Uri $uri -Body (New-SitWebAudienceAuthBody -AuthConfig $ac -Audiences $plan.Audiences) -Auth $Auth | Out-Null }
+        catch {
+            $em = ("$($_.Exception.Message)" -split "`n")[0]
+            if (Test-SitWebAppNotGranted $em) { return (& $out 'not-granted' "DRIFT REPORTED, not changed: $($drift -join '; ') - the update job may not write the sign-in config ($em); a redeploy (deploy\Deploy-SitWeb.ps1 / the installer) sets it" 'WARN' $plan.KeepBare) }
+            & $row "$name allowed audiences NOT set ($em)" 'error' $before $plan.Audiences
+            return (& $out 'failed' "allowed audiences NOT set ($($drift -join '; ')): $em - the next run tries again" 'ERROR' $plan.KeepBare)
+        }
+        $back = try { Invoke-SitRest -Uri $uri -Auth $Auth } catch { $null }
+        $left = @(if ($back) { Get-SitWebAudienceDrift -AuthConfig $back -Audiences $plan.Audiences } else { 'the sign-in config could not be read back' })
+        if ($left.Count) {
+            & $row "$name allowed audiences sent, but the read-back differs ($($left -join '; '))" 'error' $before $plan.Audiences
+            return (& $out 'failed' "allowed audiences sent, but the read-back differs ($($left -join '; ')) - the next run tries again" 'ERROR' $plan.KeepBare)
+        }
+        & $row "$name allowed audiences set to $($plan.Audiences -join ', ') (was $($before -join ', ')); read back" 'ok' $before $plan.Audiences
+        & $out 'applied' "$($plan.Line) - set (was: $($before -join ', ')) and read back" $(if ($plan.KeepBare) { 'WARN' } else { 'OK' }) $plan.KeepBare
+    } catch {
+        & $out 'failed' "allowed audiences could not be checked ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" 'ERROR' $false
+    }
+}
+
 # ---- the web app's restarts for the heartbeat (framework HEARTBEAT-FIELDS WebApp, WEBAPP-HEALTH-SIGNAL-1; 1.2.34) ----------
 # Invardia's web app restart control judges ONLY the installs' own telemetry: red at >= 3 restarts or >= 3 failed probes in an
 # hour. The UPDATER reads its own ca-sit-web on its 15-minute run through ARM - the active revisions and their replicas'

@@ -36,7 +36,7 @@ $inst = Get-SitInstallProfile -Install $Install
 # added below) - refused before any sign-in or write (1.2.36 review round 1 M1); a customer install is unchanged
 Assert-SitInternalDeployRun -Profile $inst -Script 'deploy\Deploy-SitSql.ps1'
 $base = Read-SitInstallFacts $inst
-$rights = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $PSScriptRoot 'sit-identity-rights.json') -Raw | ConvertFrom-Json)
+$rights = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $PSScriptRoot 'sit-identity-rights.json') -Raw | ConvertFrom-Json) -SupportQuery (Test-SitSupportQueryOn $base)
 $arm = 'https://management.azure.com'
 $rgId = "/subscriptions/$($base.subscriptionId)/resourceGroups/$($base.resourceGroup)"
 $t = $base.storageAccount.Substring(5)            # the install suffix <t> (stsit<t>)
@@ -161,7 +161,7 @@ if (-not $SkipAccess) {
         sit_pkgrun  = @($rights.roles | Where-Object { $_.role -like 'pkg-*' } | ForEach-Object { @{ name = $_.identity; appId = $base.identities.($_.identity).clientId } })   # script packages in a container (part 3)
         # the Invardia Support app's STANDING access is read only (SECAUDIT-1a 1 / 4a): a customer install through the app
         sit_support_read = @(if ($supportApp) { @{ name = 'Invardia Support'; appId = $supportApp.appId } })
-        sit_job     = @($rights.roles | Where-Object { $_.identity -like 'id-sit-*' -and $_.role -notin 'web', 'watcher', 'updater', 'commands', 'image-patch', 'pkgsync', 'support' -and $_.role -notlike 'pkg-*' } | ForEach-Object { @{ name = $_.identity; appId = $base.identities.($_.identity).clientId } })
+        sit_job     = @($rights.roles | Where-Object { $_.identity -like 'id-sit-*' -and $_.role -notin 'web', 'watcher', 'updater', 'commands', 'image-patch', 'pkgsync', 'support', 'support-read' -and $_.role -notlike 'pkg-*' } | ForEach-Object { @{ name = $_.identity; appId = $base.identities.($_.identity).clientId } })
     }
     $sb = [Text.StringBuilder]::new()
     # the support roles exist in a customer database only (the internal install has no support grant job; its deploy signs in as its Support app, 1.2.36)
@@ -247,6 +247,38 @@ SELECT OBJECT_DEFINITION(OBJECT_ID(N'sitstats.usp_RefreshStatistics')) AS def,
         throw "sitstats.usp_RefreshStatistics did not read back as set (owner decision 7469e135): definition $(if (-not "$($rs.def)") { 'MISSING' } elseif ($rsSha -eq $rsWant.Sha256) { 'as shipped' } else { "NOT as shipped (SHA-256 $rsSha, shipped $($rsWant.Sha256))" }) owner=$($rs.owner) updater EXECUTE=$($rs.updaterExec) commands EXECUTE=$($rs.commandsExec) other grants=$($rs.otherGrants) callers ALTER/TAKE OWNERSHIP denied=$($rs.callersDenied) callers CONTROL denied on the schema=$($rs.callersControlDenied) other objects=$($rs.otherObjects)"
     }
     Write-SitLog 'sitstats.usp_RefreshStatistics: definition as shipped (SHA-256), owner dbo, EXECUTE for sit_updater and sit_commands only, ALTER / TAKE OWNERSHIP on it denied to both, nothing else in sitstats (read back; owner decision 7469e135)' OK
+    # ---- the support-query read path (framework PRIVATE-SUPPORT-READ-1 v2, lane l44a) - ONLY while the install setting
+    # supportQuery is on (its role support-read is then in $rights; default off: nothing here runs, nothing is granted; NEW
+    # rights, owner decision 15f4b90b). In this order, as the admin: (1) the SHARED helper's journal script VERBATIM
+    # (Get-SupportQueryJournalSql: the schema sitsupportread owned by schema sit's owner, the append-only ledger tables
+    # sit.SupportQueryNonce / sit.SupportQueryAudit, usp_SupportQueryJournal EXECUTE AS OWNER, the customer's audit view - only
+    # the schema names and the reader's name are ours); (2) deploy\sql\007-support-query.sql (our views + the install record);
+    # (3) the read identity's user and EXACTLY its rights; (4) the install's own values for the job; (5) the read-backs:
+    # the helper's ownership / shape / dependency check and the reader's exact rights - a difference stops the deploy.
+    if (@($rights.roles | Where-Object role -eq 'support-read').Count) {
+        . (Join-Path $repo 'src\ScheduleIT.Common\vendor\support-query\SupportQuery.ps1')
+        . (Join-Path $PSScriptRoot 'SitSupportQuery.ps1')
+        $sqr = $base.identities.PSObject.Properties['id-sit-support-read']
+        if (-not $sqr -or "$($sqr.Value.clientId)" -notmatch '^[0-9a-fA-F-]{36}$') { throw "no app id for id-sit-support-read ($($inst.FactsLabel)) - run deploy\Deploy-ScheduleITBase.ps1 -SupportQuery on first" }
+        $sqSupportSchema = $inst.Kind -ne 'internal'
+        Invoke-Batches (Get-SupportQueryJournalSql -Product $script:SitSupportQueryProduct -BaseSchema $script:SitSupportQueryBaseSchema -ReaderPrincipal $script:SitSupportQueryReader)
+        Invoke-Batches (Get-Content (Join-Path $PSScriptRoot 'sql\007-support-query.sql') -Raw)
+        Invoke-SitSql -NonQuery -Auth $auth -Query (Get-SitSupportQueryReaderSql -ClientId "$($sqr.Value.clientId)" -WithSupportSchema $sqSupportSchema) | Out-Null
+        # Invardia's environment id: the updater's cache of Invardia's answer (releases/environment.json); not read yet = '' and
+        # the job refuses 'scope' until the next installer run after the updater has read it
+        $sqEnv = try { "$(((Get-SitBlob -Account $base.storageAccount -Container releases -Name 'environment.json' -Auth $auth).Content | ConvertFrom-Json).environmentId)" } catch { '' }
+        if (-not $sqEnv) { Write-SitLog "support-query: Invardia's environment id is not read yet (releases/environment.json) - the job refuses every request ('scope') until the next installer run" WARN }
+        Invoke-SitSql -NonQuery -Auth $auth -Query (Get-SitSupportQueryInstallSql) -Parameters (Get-SitSupportQueryInstallRow -InstallId "$($base.installId)" -EnvironmentId $sqEnv -ReaderClientId "$($sqr.Value.clientId)" -Audience "$($inst.SupportAppId)") | Out-Null
+        $sqq = Get-SupportQueryOwnershipSql
+        $sqp = @{ ReadSchema = $script:SitSupportQueryReadSchema; BaseSchema = $script:SitSupportQueryBaseSchema }
+        $sqOwn = Test-SupportQueryOwnership -Product $script:SitSupportQueryProduct -ReaderPrincipal $script:SitSupportQueryReader `
+            -Rows @(Invoke-SitSql -Auth $auth -Query $sqq.Objects -Parameters $sqp) -TableRows @(Invoke-SitSql -Auth $auth -Query $sqq.Tables -Parameters @{ BaseSchema = $script:SitSupportQueryBaseSchema }) `
+            -DependencyRows @(Invoke-SitSql -Auth $auth -Query $sqq.Dependencies -Parameters @{ ReadSchema = $script:SitSupportQueryReadSchema })
+        if (-not $sqOwn.Ok) { throw "support-query: the read schema did not read back as the shared helper ships it (PRIVATE-SUPPORT-READ-1 point 3 a / b): $($sqOwn.Errors -join '; ')" }
+        $sqRights = Test-SitSupportQueryReaderRights -Rows @(Invoke-SitSql -Auth $auth -Query (Get-SitSupportQueryReaderReadSql)) -WithSupportSchema $sqSupportSchema
+        if (-not $sqRights.Ok) { throw "support-query: $script:SitSupportQueryReader does not hold exactly its listed rights: $($sqRights.Errors -join '; ')" }
+        Write-SitLog "support-query: sitsupportread (views + the helper's journal, owned by schema sit's owner, ledger tables as shipped, no synonym / function) and $script:SitSupportQueryReader's exact rights (SELECT on sitsupportread, EXECUTE on the journal$(if ($sqSupportSchema) { ' and sitsupport.usp_SupportLevel' }), VIEW DEFINITION, DENY on the base schemas) read back" OK
+    }
     # read back: every member is in its role and in nothing broad
     $rb = Invoke-SitSql -Auth $auth -Query "SELECT r.name AS role, m.name AS member FROM sys.database_role_members x JOIN sys.database_principals r ON r.principal_id = x.role_principal_id JOIN sys.database_principals m ON m.principal_id = x.member_principal_id WHERE m.type = 'E'"
     foreach ($row in $rb) { if ($row.role -notlike 'sit_*') { throw "$($row.member) is in '$($row.role)' - only sit_* roles are allowed (P3)" } }
@@ -316,6 +348,11 @@ if ($inst.Kind -ne 'internal' -and $supportLevel) {
         $senderId = @((Invoke-SitRest -Uri "$arm/subscriptions/$($base.subscriptionId)/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01&`$filter=$f" -Auth $auth).value)[0].name
         $n = Remove-SitSupportSender -Auth $auth -QueueId "$rgId/providers/Microsoft.Storage/storageAccounts/$($base.storageAccount)/queueServices/default/queues/sit-support" -SenderRoleId "$senderId"
         Write-SitLog "support level none: the Support app's sender right on sit-support is not there ($n removed, read back)" OK
+        # PRIVATE-SUPPORT-READ-1 v2 (lane l44a): ... and on the support-query queue, while the read path is on (its queue exists)
+        if (@($rights.roles | Where-Object role -eq 'support-read').Count) {
+            $n = Remove-SitSupportSender -Auth $auth -QueueId "$rgId/providers/Microsoft.Storage/storageAccounts/$($base.storageAccount)/queueServices/default/queues/sit-support-query" -SenderRoleId "$senderId"
+            Write-SitLog "support level none: the Support app's sender right on sit-support-query is not there ($n removed, read back)" OK
+        }
     }
 }
 if ($adminGroup) { $base | Add-Member -NotePropertyName sqlLoginWaitSeconds -NotePropertyValue ([int]$loginWait.seconds) -Force }

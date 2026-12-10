@@ -458,3 +458,130 @@ Describe 'Get-CustomerTrustHeartbeat - the TrustLayer field, never the PEM' {
     (ConvertTo-CustomerTrustSubject ('x' * 300)).Length | Should -Be 256
   }
 }
+
+Describe '1.0.4 carry-as-is - an expired certificate never blocks an update; a new value is still fully checked' {
+  BeforeAll {
+    $script:bundleFresh = (Test-CustomerTrustPem -Pem (PemOf $root)).NormalizedPem
+    $script:oldPem = (Test-CustomerTrustPem -Pem ((PemOf $root) + (PemOf (New-TestCert -Cn 'Expired Issuing CA' -FromDays -400 -ToDays -2))) -AllowExpired).NormalizedPem
+    function New-StoredWeb {
+      param([string]$Value)
+      $p = ('{"configuration":{"secrets":[{"name":"plain","value":"x"}]},"template":{"containers":[{"name":"web","image":"crpim.azurecr.io/pim/web:3.1.90"}]}}') | ConvertFrom-Json -AsHashtable
+      $p.configuration.secrets += [ordered]@{ name = 'customer-trust-ca'; value = $Value }
+      return $p
+    }
+  }
+  It 'Test-CustomerTrustPem -AllowExpired keeps the expired certificate and lists it; without it the bundle is refused' {
+    (Test-CustomerTrustPem -Pem $oldPem).Ok | Should -BeFalse
+    $r = Test-CustomerTrustPem -Pem $oldPem -AllowExpired
+    $r.Ok | Should -BeTrue
+    @($r.Expired).Count | Should -Be 1
+    $r.Expired[0].Subject | Should -Match 'Expired Issuing CA'
+    $r.NormalizedPem | Should -BeExactly $oldPem
+    @((Test-CustomerTrustPem -Pem (PemOf $root)).Expired).Count | Should -Be 0
+  }
+  It 'a stored value byte-identical to the vault bundle is carried on the re-write without the expiry check (Carried, Expired listed)' {
+    $in = New-StoredWeb -Value $oldPem
+    $r = Update-CustomerTrustTemplate -Properties $in -Action Add -Route Value -Pem $oldPem
+    $r.Carried | Should -BeTrue
+    @($r.Expired).Count | Should -Be 1
+    @($r.Properties.configuration.secrets | Where-Object { $_.name -eq 'customer-trust-ca' })[0].value | Should -BeExactly $oldPem
+    ($r.Changes -join ' ') | Should -Not -Match 'secret customer-trust-ca'
+    Test-CustomerTrustMounted -Properties $r.Properties -Route Value -Pem $oldPem | Should -BeTrue
+    # the expiry warning stays red: the heartbeat still reports the expired notAfter
+    $h = Get-CustomerTrustHeartbeat -Pem $oldPem -Resources @(@{ Name = 'ca-pim-manager'; Properties = $r.Properties; Route = 'Value' })
+    @($h.notMounted).Count | Should -Be 0
+    ([datetime]$h.certs[0].notAfter) -lt [datetime]::UtcNow | Should -BeTrue
+  }
+  It 'a NEW value (not stored, or not byte-identical) is fully checked: an expired one is refused, nothing changed' {
+    { Update-CustomerTrustTemplate -Properties (New-StoredWeb -Value $bundleFresh) -Action Add -Route Value -Pem $oldPem } | Should -Throw '*PEM is refused*expired*'
+    $noValue = New-StoredWeb -Value 'x'; $noValue.configuration.secrets = @($noValue.configuration.secrets[0])
+    { Update-CustomerTrustTemplate -Properties $noValue -Action Add -Route Value -Pem $oldPem } | Should -Throw '*expired*'
+    { Update-CustomerTrustTemplate -Properties (New-StoredWeb -Value ($oldPem + "`n")) -Action Add -Route Value -Pem $oldPem } | Should -Throw '*expired*' -Because 'one byte different is a new value'
+    $fresh = Update-CustomerTrustTemplate -Properties (New-StoredWeb -Value $oldPem) -Action Add -Route Value -Pem (PemOf $root)
+    $fresh.Carried | Should -BeFalse
+    $fresh.Changed | Should -BeTrue
+  }
+  It 'carry-as-is still refuses what is never public CA material (a key in the stored value)' {
+    $k = New-TestCert -KeepKey
+    $bad = (PemOf $root) + $k.Key.ExportPkcs8PrivateKeyPem()
+    { Update-CustomerTrustTemplate -Properties (New-StoredWeb -Value $bad) -Action Add -Route Value -Pem $bad } | Should -Throw '*stored value is refused*private key*'
+  }
+}
+
+Describe '1.0.4 Get-CustomerTrustReadState - absent ONLY when the secret itself is gone' {
+  BeforeAll {
+    $script:dp = 'https://kv-pim-abc123.vault.azure.net/secrets/customer-trust-ca?api-version=7.4'
+    $script:arm = 'https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-pim/providers/Microsoft.KeyVault/vaults/kv-pim-abc123/secrets/customer-trust-ca?api-version=2023-07-01'
+  }
+  It '2xx is ok' {
+    (Get-CustomerTrustReadState -StatusCode 200 -Uri $dp).State | Should -Be 'ok'
+  }
+  It 'SecretNotFound / ResourceNotFound / a bare 404 on the secret''s own path is absent' {
+    $r = Get-CustomerTrustReadState -StatusCode 404 -Uri $dp -Body '{"error":{"code":"SecretNotFound","message":"A secret with (name/id) customer-trust-ca was not found in this key vault."}}'
+    $r.State | Should -Be 'absent'; $r.Absent | Should -BeTrue; $r.Code | Should -Be 'SecretNotFound'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri $arm -Body @{ error = @{ code = 'ResourceNotFound'; message = "The Resource 'Microsoft.KeyVault/vaults/kv-pim-abc123/secrets/customer-trust-ca' under resource group 'rg-pim' was not found." } }).State | Should -Be 'absent'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri $dp -Body '').State | Should -Be 'absent'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri $dp -Body $null).State | Should -Be 'absent'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri 'https://kv-pim-abc123.vault.azure.net/secrets/customer-trust-ca/0123456789abcdef0123456789abcdef').State | Should -Be 'absent'
+  }
+  It 'SubscriptionNotFound, ResourceGroupNotFound, the vault gone, 403, throttling, 5xx, no answer and another path are unreadable - never strip' {
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri $arm -Body '{"error":{"code":"SubscriptionNotFound","message":"The subscription was not found."}}').State | Should -Be 'unreadable'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri $arm -Body '{"error":{"code":"ResourceGroupNotFound","message":"Resource group rg-pim could not be found."}}').State | Should -Be 'unreadable'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri $arm -Body "{`"error`":{`"code`":`"ResourceNotFound`",`"message`":`"The Resource 'Microsoft.KeyVault/vaults/kv-pim-abc123' under resource group 'rg-pim' was not found.`"}}").State | Should -Be 'unreadable' -Because 'the vault is gone, not the secret'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri $dp -Body '{"error":{"code":"SecretNotFound","innererror":{"code":"VaultNotFound"}}}').State | Should -Be 'unreadable'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri $dp -Body 'The subscription could not be found').State | Should -Be 'unreadable' -Because 'a bare 404 naming another cause'
+    $f = Get-CustomerTrustReadState -StatusCode 403 -Uri $dp -Body '{"error":{"code":"Forbidden","message":"Caller is not authorized"}}'
+    $f.State | Should -Be 'unreadable'; $f.Absent | Should -BeFalse
+    $f.Reason | Should -Be 'Key Vault answered 403 (Forbidden) on the secret customer-trust-ca - the layer is kept unchanged'
+    (Get-CustomerTrustReadState -StatusCode 429 -Uri $dp -Body '{"error":{"code":"Throttled"}}').Reason | Should -Match '429 \(throttled\)'
+    (Get-CustomerTrustReadState -StatusCode 503 -Uri $dp).State | Should -Be 'unreadable'
+    (Get-CustomerTrustReadState -StatusCode 0 -Uri $dp).Reason | Should -Match 'no answer'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri 'https://kv-pim-abc123.vault.azure.net/secrets/other' -Body '{"error":{"code":"SecretNotFound"}}').State | Should -Be 'unreadable'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri 'https://evil.example.com/secrets/customer-trust-ca' -Body '{"error":{"code":"SecretNotFound"}}').State | Should -Be 'unreadable'
+    (Get-CustomerTrustReadState -StatusCode 404 -Uri 'https://kv-pim-abc123.vault.azure.net/deletedsecrets/customer-trust-ca' -Body '{"error":{"code":"SecretNotFound"}}').State | Should -Be 'unreadable'
+  }
+  It 'the reason never carries the vault name, the URL or a body text' {
+    $r = Get-CustomerTrustReadState -StatusCode 403 -Uri $dp -Body '{"error":{"code":"Forbidden <script>","message":"kv-pim-abc123 secret"}}'
+    $r.Reason | Should -Not -Match 'kv-pim|vault\.azure|<script>'
+  }
+}
+
+Describe '1.0.4 the deliberate-removal marker and the updater decision' {
+  It 'Mark writes <product>-customer-trust-removed = removed-<UTC>, every other tag kept; Clear takes it off; read back' {
+    $now = [DateTimeOffset]::new(2026, 12, 9, 10, 11, 12, [TimeSpan]::Zero)
+    $m = Update-CustomerTrustRemovalTag -Tags ([pscustomobject]@{ owner = 'it'; 'PIM-Customer-Trust-Removed' = 'old' }) -Product pim -Action Mark -Now $now
+    $m.Changed | Should -BeTrue
+    $m.Name | Should -Be 'pim-customer-trust-removed'
+    $m.Value | Should -Be 'removed-2026-12-09T10:11:12Z'
+    @($m.Tags.Keys) | Should -Be @('owner', 'pim-customer-trust-removed')
+    $m.Tags['owner'] | Should -Be 'it'
+    $t = Test-CustomerTrustRemovalTag -Tags $m.Tags -Product pim
+    $t.Marked | Should -BeTrue; $t.RemovedUtc | Should -Be '2026-12-09T10:11:12Z'
+    (Test-CustomerTrustRemovalTag -Tags $m.Tags -Product si).Marked | Should -BeFalse -Because 'another product''s marker is not this one'
+    $c = Update-CustomerTrustRemovalTag -Tags $m.Tags -Product pim -Action Clear
+    $c.Changed | Should -BeTrue
+    @($c.Tags.Keys) | Should -Be @('owner')
+    (Update-CustomerTrustRemovalTag -Tags $c.Tags -Product pim -Action Clear).Changed | Should -BeFalse
+    (Update-CustomerTrustRemovalTag -Tags $null -Product sit -Action Mark).Tags.Keys | Should -Be @('sit-customer-trust-removed')
+    (Test-CustomerTrustRemovalTag -Tags @{ 'pim-customer-trust-removed' = 'yes' } -Product pim).Marked | Should -BeFalse -Because 'only removed-<UTC> is the marker'
+    { Get-CustomerTrustRemovalTagName -Product 'PIM' } | Should -Throw
+    { Get-CustomerTrustRemovalTagName -Product 'p/x' } | Should -Throw
+  }
+  It 'the updater: read ok = carry; absent + marker = deliberate strip with a readable off; absent alone = deleted outside setup; unreadable = keep' {
+    $dp = 'https://kv-pim-abc123.vault.azure.net/secrets/customer-trust-ca'
+    $tags = (Update-CustomerTrustRemovalTag -Tags @{ env = 'x' } -Product pim -Action Mark).Tags
+    $ok = Get-CustomerTrustReadState -StatusCode 200 -Uri $dp
+    $gone = Get-CustomerTrustReadState -StatusCode 404 -Uri $dp -Body '{"error":{"code":"SecretNotFound"}}'
+    $denied = Get-CustomerTrustReadState -StatusCode 403 -Uri $dp
+    $d = Get-CustomerTrustUpdaterDecision -ReadState $ok -Tags @{ env = 'x' } -Product pim
+    $d.Action | Should -Be 'carry'; $d.Heartbeat | Should -Be 'on'; $d.Reason | Should -Be ''
+    (Get-CustomerTrustUpdaterDecision -ReadState $ok -Tags $tags -Product pim).Reason | Should -Match 'removal marker'
+    $d = Get-CustomerTrustUpdaterDecision -ReadState $gone -Tags $tags -Product pim
+    $d.Action | Should -Be 'strip'; $d.Deliberate | Should -BeTrue; $d.Heartbeat | Should -Be 'off'
+    $d = Get-CustomerTrustUpdaterDecision -ReadState $gone -Tags @{ env = 'x' } -Product pim
+    $d.Action | Should -Be 'strip'; $d.Deliberate | Should -BeFalse; $d.Heartbeat | Should -Be 'unreadable'
+    $d.Reason | Should -Match 'deleted outside setup'
+    $d = Get-CustomerTrustUpdaterDecision -ReadState $denied -Tags $tags -Product pim
+    $d.Action | Should -Be 'keep'; $d.Heartbeat | Should -Be 'unreadable'; $d.Reason | Should -Match '403'
+  }
+}

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "product": "scheduleit",
-  "version": "1.2.31",
+  "version": "1.2.42",
   "builtUtc": "2026-12-05T00:00:00Z",
   "docBase": "https://invardia.com/docs/sit/settings/",
   "note": "Framework 12.9 SETTING-INFO-1: the ONE source of the More info panels and switch-on confirmations in the ScheduleIT portal, in Invardia's settings catalogue shape (schema 1). ScheduleIT is internal only: the portal shows the text inline and links no invardia.com page until PublicDocs is switched on (app.js).",

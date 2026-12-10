@@ -70,7 +70,7 @@ if ($inst.Kind -ne 'internal') {
     Save-SitInstallFacts -Profile $inst -Facts $base
 }
 # the rights file as THIS install uses it (a customer: without the vendor-only roles and jobs)
-$rightsDoc = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $repo 'deploy\sit-identity-rights.json') -Raw | ConvertFrom-Json)
+$rightsDoc = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $repo 'deploy\sit-identity-rights.json') -Raw | ConvertFrom-Json) -SupportQuery (Test-SitSupportQueryOn $base)
 
 # ---- the cloud jobs: job id -> container job, identity, script ------------------------------------------------
 $cloud = @{
@@ -338,6 +338,19 @@ if ($inst.Kind -ne 'internal') {
         extraEnv = @(@{ name = 'SIT_SUPPORT_QUEUE'; value = 'sit-support' }) }
     $jobsToDeploy += @{ id = 'sit-support'; name = 'ScheduleIT support access'; group = 'ScheduleIT'; enabled = $true; containerJob = 'caj-sit-support'; timeoutMinutes = 5; schedule = @{ type = 'event'; queue = 'sit-support' } }
 }
+# the support-query job (framework PRIVATE-SUPPORT-READ-1 v2, lane l44a; EPS finding S4): ONLY while the install setting
+# supportQuery is on (its role support-read is in this install's rights copy; default off = not deployed; NEW rights, owner
+# decision 15f4b90b). EVENT-triggered by its OWN queue sit-support-query (the Invardia Support app holds Message Sender on it,
+# never a right on the job), one execution at a time; its command is the image's own script (no released code, no
+# override), its hard job timeout $script:SitSupportQueryReplicaSec (15 min, the export ceiling; an inline read stops itself
+# at 120 s), no retry. A new install gets it at setup, an install without it at its next installer run (Invardia ruling
+# 2026-12-10: the update path; the updater holds no right to create a job).
+$script:SitSupportQueryReplicaSec = 900
+if (@($rightsDoc.roles | Where-Object role -eq 'support-read').Count) {
+    $cloud['sit-support-query'] = @{ identity = 'id-sit-support-read'; script = ''; args = ''
+        extraEnv = @(@{ name = 'SIT_SUPPORT_QUERY_QUEUE'; value = 'sit-support-query' }) }
+    $jobsToDeploy += @{ id = 'sit-support-query'; name = 'ScheduleIT support query'; group = 'ScheduleIT'; enabled = $true; containerJob = 'caj-sit-support-query'; timeoutMinutes = 15; schedule = @{ type = 'event'; queue = 'sit-support-query' }; supportQuery = $true }
+}
 # the events job (framework EVENTS-WAKE-1; Invardia 2026-11-30): EVENT-triggered by Invardia's doorbell on ITS queue account
 # (its queue on Invardia's queue account, deploy\internal\SitInternalInstall.ps1; Invardia grants this job's identity Processor + Reader on that queue only),
 # in ScheduleIT's own environment; it reads the support events with events_next (audience: the Invardia API).
@@ -427,6 +440,8 @@ foreach ($j in $jobsToDeploy) {
         replicaTimeout = 604800; replicaRetryLimit = 0
         registries = @(@{ server = $base.registry; identity = $idInfo.id })
     }
+    # PRIVATE-SUPPORT-READ-1 point 1: the support-query job alone has a HARD job timeout (the execution is stopped after it)
+    if ($j.Contains('supportQuery')) { $cfgBlock.replicaTimeout = $script:SitSupportQueryReplicaSec }
     # framework ACA-WRITE-API-1 (owner 2026-12-06): the job's GET, PUT and DELETE at 2025-01-01 for EVERY job - 2024-03-01
     # neither returns nor keeps a scale rule's identity (Invoke-SitRest refuses an older write)
     $api = '2025-01-01'
@@ -489,6 +504,8 @@ foreach ($j in $jobsToDeploy) {
     }
     # the shared runner's command: its own script in the image (/app/runner), never released code (the image's isolation design)
     if ($isShared) { $body.properties.template.containers[0].command = @('pwsh', '-NoProfile', '-NonInteractive', '-File', '/app/runner/Invoke-SitSharedRunner.ps1') }
+    # the support-query job: the image's own script with the vendored helper and the signed pack (never released code)
+    if ($j.Contains('supportQuery')) { $body.properties.template.containers[0].command = @('pwsh', '-NoProfile', '-NonInteractive', '-File', '/app/runner/Invoke-SitSupportQuery.ps1') }
     # the image patch's image records on caj-sit-updater (sit-img-*, 1.2.31 review M1) are carried over the PUT until the updater
     # has copied them (a PUT replaces the tags)
     if ($have -and $have.tags) { foreach ($tp in $have.tags.PSObject.Properties) { if ($tp.Name -like 'sit-img-*') { $body.tags[$tp.Name] = "$($tp.Value)" } } }
@@ -498,7 +515,9 @@ foreach ($j in $jobsToDeploy) {
     # setup re-run keeps it. The Key Vault reference is read by the job's OWN identity (Key Vault Secrets User on that one
     # secret while the layer is set). Off = nothing added; through the shared helper only (Add-SitTrustLayer).
     # caj-sit-updater takes the VALUE route (v4 point 13): the vault bundle, else the value it runs with (listSecrets above)
-    $tl = Add-SitTrustLayer -Body $body -Name $name -Setting $trust -Identity $idInfo.id -KeepPem "$($vals['customer-trust-ca'])" -LiveHasLayer:([bool]($have -and (Test-SitTrustLiveLayer -Resource $have)))
+    # the support-query job never carries it: its identity holds no Key Vault right (PRIVATE-SUPPORT-READ-1 point 3)
+    $tl = if ($j.Contains('supportQuery')) { [pscustomobject]@{ Body = $body; Added = $false; Level = 'INFO'; Line = ''; Stop = $false } }
+          else { Add-SitTrustLayer -Body $body -Name $name -Setting $trust -Identity $idInfo.id -KeepPem "$($vals['customer-trust-ca'])" -LiveHasLayer:([bool]($have -and (Test-SitTrustLiveLayer -Resource $have))) }
     $body = $tl.Body
     if ($tl.Added -or $tl.Level -ne 'INFO') { Write-SitLog $tl.Line $tl.Level }
     # B-L3 (1.2.41 review): it carries the layer but no PEM could be read here - never a PUT that drops it (v4 point 12); the
@@ -568,8 +587,10 @@ if ($imgSet.Count) {
         if ($recs) { $null = Update-SitImageRecordBlob -Account $base.storageAccount -Auth $auth -Records $recs; Write-SitLog "image records: $(@($recs | ForEach-Object { "$($_.repo):$($_.tag) on $(if ($_.base) { $_.base.Substring(0, 19) } else { 'an unknown base (-SkipBuild)' }) x$(@($_.components).Count)" }) -join '; ')" OK }
     } catch { Write-SitLog "image records NOT written ($(("$($_.Exception.Message)" -split "`n")[0])) - the heartbeat may report earlier images for these jobs; re-run the deploy" ERROR }
 }
-if ($trustStopped.Count) { throw "NOT DONE: $($trustStopped -join ', ') NOT deployed - each carries the customer trust layer, but neither its bundle in the vault nor the value it runs with could be read, and a deploy without it would take the layer off (nothing was changed on them; the other jobs are deployed). Run the deploy again once the vault or the part can be read." }
-if ($acaReadBack.Count) { throw "ACA-WRITE-API-1: $($acaReadBack.Count) event job(s) did not read back with the scale rule's identity - their queue trigger would start nothing: $($acaReadBack -join ' | ')" }
+# B-L3 (1.2.41 review): the jobs skipped for the customer trust layer end the step NOT DONE - since 1.2.42 (review R2-L1, lane
+# l42c) AFTER the ACA read-back and the shared-profiles step below, so the jobs that WERE deployed are read back and recorded
+$trustNotDone = if ($trustStopped.Count) { "NOT DONE: $($trustStopped -join ', ') NOT deployed - each carries the customer trust layer, but neither its bundle in the vault nor the value it runs with could be read, and a deploy without it would take the layer off (nothing was changed on them; the other jobs are deployed). Run the deploy again once the vault or the part can be read." } else { '' }
+if ($acaReadBack.Count) { throw "ACA-WRITE-API-1: $($acaReadBack.Count) event job(s) did not read back with the scale rule's identity - their queue trigger would start nothing: $($acaReadBack -join ' | ')$(if ($trustNotDone) { " | ALSO $trustNotDone" })" }
 # the profiles whose shared runner is deployed: the portal offers only those (deploy/Deploy-SitWeb.ps1 -> SIT_RIGHTS_PROFILES)
 if ($sharedProfiles) {
     $bj = Read-SitInstallFacts $inst
@@ -582,6 +603,7 @@ if ($sharedProfiles) {
         if (-not $msv.Ok) { Write-SitLog "mail-send runner is deployed, but its mailbox scope is NOT confirmed: $($msv.Detail)" WARN }
     }
 }
+if ($trustNotDone) { throw $trustNotDone }
 # ---- IMAGE-PRUNE (1.2.33; owner FINAL 2026-11-16 "we agreed NOT to keep 1 previous, only the current"): the two repositories
 # this deploy BUILT keep what runs (every job and app of the install, read fresh - a package job skipped above keeps its image)
 # + the image just built, with their referrers; read back. deploy/SitImagePrune.ps1: no new right (an ACR run deletes; pull

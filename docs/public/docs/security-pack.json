@@ -1,0 +1,656 @@
+{
+  "schema": 1,
+  "product": "scheduleit",
+  "productName": "ScheduleIT",
+  "title": "ScheduleIT -- Security review pack",
+  "version": "1.2.42",
+  "date": "2026-12-10",
+  "contact": "info@invardia.com",
+  "supportPortal": "portal.invardia.com",
+  "url": "https://invardia.com/products/scheduleit/security/",
+  "framework": "Framework requirement 12.10 SECURITY-PACK-1",
+  "intro": "This pack is for the CISO and the security team who must approve ScheduleIT before it is installed. It describes ScheduleIT 1.2 and its security design, not one customer's environment.",
+  "footer": "ScheduleIT is sold and supported by Invardia. Questions about this pack: info@invardia.com. Support for licensed customers: portal.invardia.com. This pack describes how the product supports your own controls; it is not a certification, and ScheduleIT does not hold ISO 27001, SOC 2 or similar certification.",
+  "chapters": [
+    {
+      "id": "architecture",
+      "number": 1,
+      "title": "Architecture",
+      "body": "ScheduleIT is a job scheduler for Windows servers and Azure. It is installed in **your own Azure subscription**, in one resource group, and runs there. Invardia does not host your job list, your logs or your database.\n\n## What is installed\n\n- **The portal** - an Azure Container App that people sign in to. It shows jobs, runs, servers and packages, and turns a click into a command. It never runs a job itself and never writes the job list.\n- **ScheduleIT's jobs in Azure** - Azure Container Apps jobs: the update job, the alert job, the command job, the image patch job, the support job, and (Pro) the package runners. They have no inbound endpoint.\n- **An Azure SQL database** - the job list, runs, servers, roles, packages and the audit trail. Microsoft Entra sign-in only.\n- **A storage account** - run logs, releases and the command queues. Shared keys are off; access is by Microsoft Entra and Azure roles only.\n- **A Key Vault** - the license, the install key and the license request token. Azure roles, no access policies.\n- **A container registry** - ScheduleIT's own images, built from Microsoft's .NET base images. No admin user.\n- **A Log Analytics workspace** - the platform logs of the portal and the jobs.\n- **The agent on each server** - an Azure VM or Azure Arc-enabled server runs the ScheduleIT agent as a scheduled task. The server connects out; it needs no inbound port.\n\n## The internet-facing parts\n\nOnly the portal can be reached from the internet. Everything else is reached with a Microsoft Entra token and an Azure role, or not at all (see the table).\n\n## Sign-in\n\n- **Microsoft's built-in sign-in** for Azure Container Apps stands in front of the portal. A request without a valid Microsoft Entra sign-in never reaches ScheduleIT's code. The portal's app registration is single tenant and has no client secret.\n- **Every token checked again** with Microsoft's token library (Microsoft.IdentityModel): a signed token (RS256), a key that Microsoft Entra ID publishes, your tenant as issuer, ScheduleIT's own app as audience, a delegated `user_impersonation` scope, and an expiry. The header the platform adds is never trusted on its own. A refused token gets no error detail back; the reason is written to the portal's log.\n- **ScheduleIT's own roles** decide what a signed-in person may do: Reader, Operator, Developer (Pro) and SuperAdmin. Roles are kept under the person's Microsoft Entra object id, never under the sign-in address, so a renamed or reused address never inherits a role.\n- **Multifactor authentication** is required to approve a script package. Everything else follows your Conditional Access.\n- The command-line tools sign in through the browser (authorization code with PKCE), never with a device code, and store no token.\n\n## Principles\n\n- One identity per part, each with only the rights its work needs. No passwords and no client secrets anywhere.\n- Commands name a job, never a command line. What runs is what was approved.\n- Only signed releases are applied. Only approved scripts and packages run.\n- Every change and every refusal is written to the audit trail.\n- Security is not an upsell: every control in this pack is in both editions, Community and Pro.",
+      "tables": [
+        {
+          "id": "internet-facing",
+          "title": "The parts reachable from the internet, and who checks the caller",
+          "columns": [
+            "Part",
+            "Reachable from the internet",
+            "Who checks the caller"
+          ],
+          "rows": [
+            [
+              "The portal (web pages and its API)",
+              "Yes",
+              "Microsoft's built-in sign-in in front; ScheduleIT checks every token again with Microsoft's token library, then the person's ScheduleIT role on every call."
+            ],
+            [
+              "Adding a server (enrollment)",
+              "Yes, through the portal",
+              "A signed-in SuperAdmin, a one-time code that expires after 60 minutes, and a token of the server's own managed identity (an application of your tenant, never a person)."
+            ],
+            [
+              "Other systems starting a job",
+              "No - removed",
+              "No app-only entry point: the remote trigger was removed in 1.2.31 (its addresses, its setting and its sign-in role). The portal accepts only a person's sign-in and a server's one-time enrollment."
+            ],
+            [
+              "Storage, Key Vault, SQL, registry",
+              "Azure public endpoints",
+              "Microsoft Entra tokens and Azure role-based access control only. Storage shared keys off; SQL Entra-only; Key Vault Azure roles; registry without admin user."
+            ],
+            [
+              "ScheduleIT's jobs in Azure",
+              "No",
+              "Container Apps jobs have no inbound endpoint."
+            ],
+            [
+              "The agent on a server",
+              "No",
+              "Connects out only. No inbound port is opened."
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "identities",
+      "number": 2,
+      "title": "Identities",
+      "body": "Every part of ScheduleIT signs in as its own identity. None has a password or a client secret. Each runtime identity is a user-assigned managed identity in ScheduleIT's resource group (the servers use their own Azure VM or Azure Arc identity), and each has its own user in the database, made from its Microsoft Entra identity, with its own database role.\n\nEvery right is granted from one rights list that ships with each release, and read back after it is granted. A new right is added to that list first. The exact rights are in chapter 3. Since 1.2.37 the installer also reports, as a warning, any Azure role of ScheduleIT's own identities that its rights list does not name. It never removes such a role.",
+      "tables": [
+        {
+          "id": "identities",
+          "title": "Identities",
+          "columns": [
+            "Identity",
+            "What it does",
+            "Internet-facing"
+          ],
+          "rows": [
+            [
+              "The portal",
+              "The web portal people sign in to. Reads jobs, runs, servers and logs; queues commands; keeps roles, servers and audit rows.",
+              "Yes"
+            ],
+            [
+              "The update job",
+              "Applies signed releases every 15 minutes, gives newly enrolled servers their access, keeps the database audit setting and the run limits, applies the portal availability setting, requests and stores the license.",
+              "No"
+            ],
+            [
+              "The alert job",
+              "Sends alert mails and the daily checks, and the health report to Invardia.",
+              "No"
+            ],
+            [
+              "The command job",
+              "Carries out run now and stop for jobs in Azure, collects package deliveries, answers people searches.",
+              "No"
+            ],
+            [
+              "The image patch job",
+              "Applies signed security image updates inside your installation.",
+              "No"
+            ],
+            [
+              "The support job",
+              "Opens and closes a support session you allow.",
+              "No"
+            ],
+            [
+              "The package runners (Pro)",
+              "Run approved script packages in Azure, one runner per rights profile: none, Graph read, Intune read, Azure reader, mail send.",
+              "No"
+            ],
+            [
+              "Each server",
+              "Runs the agent and the jobs on that server, as the server's own Azure VM or Azure Arc managed identity.",
+              "No"
+            ],
+            [
+              "The Invardia support app",
+              "Invardia's app in your tenant, at the support level you choose (chapter 5).",
+              "No"
+            ]
+          ]
+        },
+        {
+          "id": "your-accounts",
+          "title": "Your own accounts",
+          "columns": [
+            "Account",
+            "What it needs, and for how long"
+          ],
+          "rows": [
+            [
+              "The person who installs",
+              "Owner of the subscription, or Contributor and User Access Administrator; in Microsoft Entra ID an Application Administrator and a Privileged Role Administrator (or a Global Administrator). The install's own temporary Azure roles on the vault and the release storage are removed at the end of the install and read back."
+            ],
+            [
+              "The SQL admin group",
+              "Your own security group is the database's Microsoft Entra administrator - never a person and never the Invardia support app."
+            ],
+            [
+              "Group managed service accounts",
+              "Jobs on a server can run as a gMSA for Active Directory work. The server checks the account before a job may use it. ScheduleIT never grants \"Log on as a batch job\" itself."
+            ],
+            [
+              "The alert mailbox",
+              "A shared mailbox ScheduleIT sends from. An Exchange administrator limits ScheduleIT's mail right to that one mailbox."
+            ],
+            [
+              "The portal's sign-in app",
+              "Single tenant, no secret. After the install its owner is the update job's identity. When Invardia installs for you, the support app is removed as owner and that is read back; when you install yourself, you stay an owner."
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "permissions",
+      "number": 3,
+      "title": "Permissions with justification",
+      "body": "The exact rights of each identity, in plain words, with the reason. \"Storage\" means ScheduleIT's own storage account, \"the database\" ScheduleIT's own Azure SQL database, \"the vault\" ScheduleIT's own Key Vault and \"the registry\" ScheduleIT's own container registry, all in ScheduleIT's resource group. Every identity may pull ScheduleIT's images from the registry; that is not repeated below.\n\nNo identity holds a Microsoft Graph or Exchange right that is not listed here. The internet-facing portal holds no Microsoft Graph permission, no Key Vault right and no Azure Resource Manager right except sending a wake-up to one queue.",
+      "tables": [
+        {
+          "id": "permissions",
+          "title": "Permissions",
+          "columns": [
+            "Identity",
+            "Azure and storage rights",
+            "Microsoft Graph / Exchange",
+            "Database",
+            "Why"
+          ],
+          "rows": [
+            [
+              "The portal",
+              "Read all tables. Write the commands, roles, servers and audit tables. Read releases, configuration and logs. Write its own sign-in sessions. Send a message to the one command queue.",
+              "None",
+              "Reads runs, servers, configuration and alerts; adds and updates commands; keeps servers and roles; adds audit rows; saves package versions (never changes one), adds approvals (never changes or deletes one), withdraws packages, keeps package values (history kept by the database).",
+              "It shows everything and turns a click into a command. It never writes the job list and cannot start a job itself: the queue message is only a wake-up, the command row is validated by the agent or job that carries it out."
+            ],
+            [
+              "The update job",
+              "Write releases (never delete). Read configuration. Write logs. Write the runs, commands, servers and audit tables. Grant and remove exactly two storage data roles, only to service identities, never to itself (an Azure condition). Read and store only its own three secrets in the vault: the license, the install key and the license request token. Container Apps Contributor on the portal app only. Start and set the run limit of its own jobs only (never a job that holds a right it lacks). Send a message to the package runners' queues and to the image patch queue. A custom role on the SQL server for the audit setting only. Reader on ScheduleIT's resource group (read only, since 1.2.33).",
+              "Microsoft Graph Application.Read.All and GroupMember.Read.All (application, read only, since 1.2.33). Both are TENANT-WIDE: they read every app registration and every group membership in your tenant, not only ScheduleIT's own. They are granted at the next installer run.",
+              "Keeps runs, commands and servers; adds audit rows; reads the portal's settings.",
+              "Applies signed releases, gives a newly enrolled server its storage access, applies the portal availability setting, keeps the database audit on, and holds the license. Once a day it checks that every ScheduleIT identity holds exactly its rights, and who administers the database (since 1.2.33; the Reader and Graph rights are for this check only). Since 1.2.38 this check runs on every update run, every 15 minutes, instead of once a day, so a right removed or added by hand shows at once. It uses the same read-only rights - no new right - and writes its full findings only when they change. Since 1.2.39 the check stops after 2 minutes at most and keeps the last result, so it never holds up the rest of the update run. The SQL role can read and write the audit setting only - never the firewall or the sign-in settings. Since 1.2.38 it also keeps the database's statistics fresh with the rights it already holds: it refreshes only those more than 10 % out of date, after it removes old audit rows and once a day, bounded in time and never failing the run. The installer turns on the database's background statistics updates and reads the setting back; an installation gets that setting with its next installer run. Since 1.2.39 the refresh runs through one approved database procedure: it reads every ScheduleIT table and refreshes only the statistics more than 10 % out of date - sampled, at most 20 tables and 60 seconds a pass, never failing a run. The update job runs it once a day and after it removes old audit rows; the command job runs it after it collects directory data. These two job identities may only run the procedure: it gives them no right to read or change the tables it refreshes. An installation gets the procedure at its next installer run; until then the refresh is skipped with one warning."
+            ],
+            [
+              "The alert job",
+              "Read the tables, releases and configuration. Write logs, the alerts table and its own runs. Read the install key in the vault.",
+              "Exchange: send mail only from the one alert mailbox, limited by Exchange RBAC for Applications",
+              "Reads runs, servers, configuration and settings; writes alerts and its own runs; reads database size. Since 1.2.33 it may run one read-only statistics procedure, in its own schema owned by dbo, that no ScheduleIT identity can change; nothing else in that schema.",
+              "Alert mails, daily checks and the health report to Invardia. Each day it proves that its mail right is limited to its own mailbox."
+            ],
+            [
+              "The command job",
+              "Read releases and configuration. Write logs, its own runs and commands. Take messages off the one command queue. Start and stop the package proof job. Write the package inbox. Send messages to the package runners' queues.",
+              "Microsoft Graph User.ReadBasic.All (application; id, name and address only) - optional, for people search",
+              "Its own runs and commands; saves delivered package versions through the same database rules as the portal; records its package checks; answers people searches. Since 1.2.39 it may also run the one approved database procedure that refreshes out-of-date statistics, after it collects directory data - and nothing more on the tables it refreshes.",
+              "Carries out run now and stop for jobs in Azure and finds people by name. Without the Graph permission, the people ScheduleIT knows still work."
+            ],
+            [
+              "The image patch job",
+              "Container Registry Tasks Contributor on the registry. Start and change the image of ScheduleIT's own jobs and portal - never the support job. Container Apps Jobs Contributor on its own job only, used only to update its own image after the signed release is verified. Take messages off its own queue.",
+              "None",
+              "Adds rows to the Security release timeline only. No read, no other table.",
+              "Rebuilds ScheduleIT's images on Microsoft's patched base images inside your installation and swaps them. It keeps its own image current the same way, and restores its own job definition if anything other than the image changed. No Key Vault, Microsoft Graph or storage data right."
+            ],
+            [
+              "The support job",
+              "Read releases. Write logs and its own runs. Take messages off its own support queue.",
+              "None",
+              "Runs only ScheduleIT's three signed support procedures (level, open, close). No right on the support tables. Writes its own runs and adds audit rows.",
+              "Opens and closes a support session you allow, after checking your support level. No Key Vault, Microsoft Graph or control-plane right."
+            ],
+            [
+              "Package runner: none (Pro)",
+              "Write logs. Take messages off its own queue.",
+              "None",
+              "Its own runs; reads the job list, approved packages and their values.",
+              "Runs approved packages that need no rights."
+            ],
+            [
+              "Package runner: Graph read (Pro)",
+              "Write logs. Take messages off its own queue.",
+              "Microsoft Graph User.Read.All, GroupMember.Read.All, Device.Read.All, Organization.Read.All (application, read only)",
+              "As the runner above.",
+              "Packages that report on users, group members, devices and the organization. These permissions belong to this runner only."
+            ],
+            [
+              "Package runner: Intune read (Pro)",
+              "Write logs. Take messages off its own queue.",
+              "Microsoft Graph DeviceManagementManagedDevices.Read.All, DeviceManagementConfiguration.Read.All, DeviceManagementApps.Read.All, DeviceManagementServiceConfig.Read.All (application, read only)",
+              "As the runner above.",
+              "Packages that report on Intune. These permissions belong to this runner only."
+            ],
+            [
+              "Package runner: Azure reader (Pro)",
+              "Write logs. Take messages off its own queue. Reader on the resource groups you choose.",
+              "None",
+              "As the runner above.",
+              "Packages that report on Azure resources, only in the resource groups you choose."
+            ],
+            [
+              "Package runner: mail send (Pro)",
+              "Write logs. Take messages off its own queue.",
+              "Exchange: send mail only from the one mailbox you choose, limited by Exchange RBAC for Applications",
+              "As the runner above.",
+              "Packages that send a report by mail. Its mail scope is proved daily with a test send that is never delivered."
+            ],
+            [
+              "Each server",
+              "Read and write table data in the storage account. Write logs. Read releases and configuration (it cannot change either). Granted by the update job at enrollment, removed when the server is removed.",
+              "None",
+              "Its own runs, commands and heartbeat; adds audit rows; reads approved packages and their values.",
+              "Runs the jobs on that server and reports their results. It cannot change releases or configuration."
+            ],
+            [
+              "The Invardia support app",
+              "Send a message to the one support queue (with your consent).",
+              "None",
+              "At the read level and above: read only on ScheduleIT's data. Database admin only during a support session you allow, at most 8 hours.",
+              "Support without standing admin rights. See chapter 5."
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "data",
+      "number": 4,
+      "title": "Data",
+      "body": "## Where your data lives\n\nEverything ScheduleIT keeps is in your own Azure subscription, in ScheduleIT's resource group:\n\n- **The Azure region is yours.** The portal, the jobs, storage, the registry and the Key Vault live in the region you choose at install (`-Location`, default West Europe). The database may live in another region you choose (`-SqlLocation`). The installer checks both regions before it creates anything, and never moves a resource.\n- **The database** holds the job list, runs, servers, roles, script packages, package values and the audit trail.\n- **Storage** holds the run logs (kept 180 days), the releases and the command queues.\n- **The Key Vault** holds the license, the install key and the license request token. Job secrets are references to secrets in your own Key Vault; ScheduleIT stores the reference, never the value.\n- **The Log Analytics workspace** holds the platform logs of the portal and the jobs.\n\n## Retention\n\n- Run logs: 180 days.\n- The audit trail: 13 months; rows older than 13 full months are removed.\n- The database audit (Azure SQL auditing): 90 days.\n\n## Secrets\n\n- No secret is in ScheduleIT's code, its scripts or its configuration. No identity has a password or a client secret.\n- The database accepts Microsoft Entra sign-in only. Storage shared keys are off.\n- The three secrets ScheduleIT keeps - the license, the install key and the license request token - are in your Key Vault, readable only by the job that needs them.\n- A job secret is a reference to your Key Vault, read by the job at run time with its own identity.\n- The one-time code that adds a server is stored only as a SHA-256 hash and expires after 60 minutes.\n\n## Customer CA certificate (firewall TLS inspection)\n\nSince 1.2.41, opt-in and off by default. When your firewall inspects TLS, Invardia support sets up your company's CA certificate together with you during onboarding, through the Support app and Set-ScheduleITCustomerTrustCa.ps1 - never self-service. ScheduleIT then trusts your company's root and intermediate CA certificates (public certificates only, never a key) for its own outbound calls.\n\n- **Only with Invardia support:** Set up and changed only by Invardia support together with you (Set-ScheduleITCustomerTrustCa.ps1). There is no switch in ScheduleIT. The setup script checks the file before anything is written - CA certificates only, no key, none expired, no weak key or old signature, at most 10 certificates - and a refusal names the certificate and the reason; then nothing is written. -WhatIf shows the plan first, every step is read back, and only -Remove takes it off.\n- **Shown read-only in the portal:** ScheduleIT shows the certificate and its expiry under Settings > Web app, in the card Customer CA certificate (firewall TLS inspection): on or off, each certificate's subject, its SHA-256 thumbprint and when it expires, and its alerts. The card has no switch. Until the update job has checked the certificate, the card says: Not read yet: the update check records it.\n- **Mails before it expires:** Customer CA certificate needs attention - Your company's CA certificate for the firewall expires in 30, 14 or 7 days, has expired, is not on every app and job, or cannot be read. Your admins get a mail 30, 14 and 7 days before a certificate expires (*A customer CA certificate in ScheduleIT expires in 30 days or less*, then 14, then 7) and when it has expired (*A customer CA certificate in ScheduleIT has expired*); each says: Get the renewed CA certificate from your firewall team and ask Invardia support to update it in ScheduleIT. A mail also comes when the certificate is not on every part (*The customer CA certificate is not on every part of ScheduleIT*) or when part of the stored file cannot be used (*Part of the customer CA certificate in ScheduleIT cannot be used*).\n- **A mail when it cannot be read:** your admins get one mail each time this starts, *The customer CA certificate in ScheduleIT cannot be read*: ScheduleIT could not read your company's CA certificate on its last check, so it kept the current setup unchanged. Ask Invardia support to check it.\n- **Kept on image updates and installer runs:** Image updates keep the certificate: it lives outside the image. Running the installer again keeps it too, and neither ever takes it off; only Invardia support removes it, together with you.\n- **One Key Vault read, on one secret, only while it is set:** the certificate file is kept as one secret, customer-trust-ca, in your installation's own Key Vault. Each ScheduleIT job that reads it holds one right for it - Key Vault Secrets User on that one secret, never on the vault - and only while the certificate is set: the setup script grants it, and -Remove takes it off again. The portal holds no Key Vault right; the update job gives it the checked certificate. Invardia sees only the certificates' SHA-256 thumbprints and expiry dates in the health report, never the certificate file.\n- **Hosts your firewall must not decrypt:** Your company's CA certificate is set up in ScheduleIT, so your firewall may inspect ScheduleIT's own traffic. These hosts must still be allowed outbound and must NOT be decrypted (inspected): Azure platform traffic (image pulls and builds) and Microsoft sign-in. That is `mcr.microsoft.com` and `*.data.mcr.microsoft.com`, your installation's own container registry and its regional data endpoint, `api.nuget.org` for image builds, the image build agents' Azure service tags AzureKeyVault, Storage, EventHub, AzureActiveDirectory and AzureMonitor (ports 443 and 12000), and `login.microsoftonline.com`. Every other ScheduleIT host must still be allowed outbound (it may be inspected): from your installation's Azure Container Apps environment: invardia.com, your storage account's blob, table and queue endpoints, your Key Vault, your SQL server, graph.microsoft.com, management.azure.com. The setup script prints both lists.\n- **Windows servers:** the on-site agent uses the Windows certificate store. It only checks that the certificate is in the computer's trusted root store and says so; you import it there.\n\n## What is sent to Invardia\n\nYour installation connects out to Invardia with its own install key. The table lists every kind of data that leaves your subscription. Run logs, scripts, job secrets, package values and your job list stay in your subscription.\n\nWith this, Invardia support sees a failing or stuck job without signing in to your installation. Error text is masked before it leaves your installation (since 1.2.35): common forms of tokens, keys and passwords - also with a prefixed name such as DB_PASSWORD, or in a URL-encoded address - connection secrets and certificate blocks are replaced before error text goes into a run record, a setup step or a report. Since 1.2.36 the masking has fixed bounds - it looks at a name prefix of at most 64 characters and at most 4096 characters of text - so a very long value cannot slow it down.",
+      "tables": [
+        {
+          "id": "sent-to-invardia",
+          "title": "What your installation sends to and reads from Invardia",
+          "columns": [
+            "What",
+            "When",
+            "Contents"
+          ],
+          "rows": [
+            [
+              "Health report",
+              "Hourly",
+              "The jobs, their last results and next runs, updates, mail and sizing - the same facts as the Health page. It also names the edition (Pro, Community or trial) and lists the open alerts, also those not mailed yet. Since 1.2.31 it also carries the license state (since 1.2.32 also waiting or unreadable, and the grace end date only while the license is in grace), the Microsoft base image and .NET version each part runs on, and the last 24 hours of your scheduled runs: started, succeeded, failed, missed and late. Since 1.2.33 it also says whether the database refreshes its statistics in the background (after the next installer run also how many statistics are out of date and when they were last refreshed) and whether the portal is protected by Microsoft's built-in sign-in; each part's base image is proven once a day by comparing the image's layers with Microsoft's, also for images built earlier. Since 1.2.35 it also carries the portal's health - how often it restarted and failed its health check in the last hour and the last day, and when and why it last restarted - and it is also sent right after one of your jobs starts or ends, at most once every 15 minutes."
+            ],
+            [
+              "Run records",
+              "After each run",
+              "A short record of every job run. Since 1.2.35 it names the version that really ran the job. Since 1.2.38 a run that fails because of Azure's own servers - a server error that remains after the retries - is named as an Azure platform error, not as a fault of your job; a run stopped by a forced update is reported as cancelled, a warning and not a failure; and each record carries a short detail of the error, at most 500 characters, with secrets masked first. Since 1.2.39 a run is named as an Azure platform error only from the errors of ScheduleIT's own calls to Azure, never from a line your job printed."
+            ],
+            [
+              "Data-health verdict and run notices",
+              "Daily; a notice when a run is refused or blocked, or a server refused the newest job list, and again when that clears",
+              "Whether the installation's run data is healthy: runs, stuck runs, the job list, the database, the status report and the run results. Counts and states only; a job's name only when exactly one job is held; never a job's output. Sent wherever the status report is sent (since 1.2.35); a Community installation sends none."
+            ],
+            [
+              "Setup report",
+              "Daily and whenever something changes",
+              "Each setup step and control with its state - the same checks as the Health page and Get Started. Since 1.2.33 it also carries the findings of the daily rights check: a right one of ScheduleIT's identities is missing or should never hold, the Key Vault's protection settings, and a member of the database admin group who should not be there (a count only, never a name). A job's identity is judged on its runs within twice the job's own interval (at least a day, at most eight days), so a weekly job is judged too (since 1.2.35). On by default since 1.2.32; it can be switched off when the installation is deployed. A Community installation sends none."
+            ],
+            [
+              "License request",
+              "Until a license is approved, and again when Invardia has replaced it, in the last 30 days before it ends and in its grace period; since 1.2.32 also once a day, to check that the license is still the newest",
+              "Product, version, tenant id, installation id and edition; the daily check adds proof that the installation holds its license, and when the license is still the newest nothing is stored. A Community installation sends none."
+            ],
+            [
+              "Release request",
+              "Every 15 minutes",
+              "Asks for the newest signed release of your update ring, with the install key and the license. A Community installation asks Invardia's signed Community channel instead, anonymously: no install key, no license and no tenant id. Also reads Invardia's \"update now\" and forced-update signals."
+            ],
+            [
+              "Support level",
+              "Every 15 minutes",
+              "Reads the support level you set in the Invardia portal (chapter 5)."
+            ],
+            [
+              "Install report",
+              "Only when Invardia installs for you",
+              "The addresses, what was created with every right, and the result of the install."
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vendor-access",
+      "number": 5,
+      "title": "Access by the vendor",
+      "body": "Invardia's support app keeps **no standing admin right** in your installation. It has read access at most, and admin rights only for a session you allow, for a limited time.\n\n## You choose the level\n\nYou set the support level for your installation in the Invardia portal:\n\n- **None** - nothing. Every support request is refused, and the read-only access is taken away.\n- **Read** - the support app is a read-only user in ScheduleIT's database. No admin session.\n- **Troubleshoot** - read, and a support session with admin rights when a support case needs it.\n- **Setup** - as troubleshoot, for setup work.\n\nAn installation you install yourself starts at **none**. An installation Invardia installs for you starts at **troubleshoot**. An unknown level counts as none. If Invardia cannot be reached, the last level stays. Get Started and the Settings page show your level and whether a session is open, and until when.\n\n## Just-in-time admin access\n\n1. A support session is opened at Invardia for a ticket, within the level you set.\n2. Your installation's support job takes the one request off its queue, checks your level first, and accepts only a request with a reason, a ticket, who asked, a time no older than 15 minutes, and a length of 1 to 8 hours. Anything else is refused and audited.\n3. A signed procedure in the database makes the support app a database admin for that session, and records it.\n4. A session lasts at most 8 hours in total. When it ends, or Invardia closes it, the admin right is removed and read back. The expiry is enforced in the database, also when Invardia cannot be reached.\n\nEvery statement the support app runs is recorded by the database audit in your installation, and audited by Invardia.\n\n## Good to know\n\nWhile a session is open, the support app is a database admin and could create its own lasting access in the database. The close removes the admin memberships the session added, and any admin membership that is not on record. Keep the level at none or read when no support case is open.\n\n## Settings support may change\n\nSince 1.2.36, during a support session you allow, Invardia's support may change four settings for you, and nothing else: the alert level of one job group (critical, standard or everything - never off), a one-off maintenance window of at most 14 days or the removal of one, a holiday calendar, and the installation's default number format. It may do so only within your support level (troubleshoot or setup), and each change names its ticket and a reason. A change is saved and checked by the same rules as a change you make in the portal, and is written to your audit trail with the old and the new value - a refused attempt too, with why. You see these changes under **Security > Audit**, category support. Users and roles, approvals, sign-in, the portal's availability, retention and safety checks are never on this list. An installation gets this with its next installer run.\n\n## Installs by Invardia\n\nWhen Invardia installs ScheduleIT for you, it does so through the support app of your tenant, and only the app recorded for your environment is accepted. Every change it makes is in your audit log. Its install-time rights are closed at the end of the install and read back, and it is removed as owner of ScheduleIT's sign-in app and enterprise app. Only where you gave the support app User Access Administrator at a management group or the tenant root can an install by Invardia grant the support app Contributor on the subscription, for that one run only: it is removed at the end (also when the install stops), read back and listed in the install report. Since 1.2.36 Invardia's own installations are set up and updated the same way, through the support app like a customer's installation: no standing admin identity, one database admin path through the database admin group, and every temporary right opened for a run and closed and read back at its end."
+    },
+    {
+      "id": "supply-chain",
+      "number": 6,
+      "title": "Supply chain",
+      "body": "## Signed releases\n\n1. Invardia signs each release for each update ring.\n2. Your update job asks Invardia for the newest release of its ring every 15 minutes, with its own install key. Since 1.2.38, when Invardia answers that it is busy, the update job waits and tries again - at most three attempts and one bounded wait per run - on every call it makes to Invardia: the release check, the release package and the license. If Invardia stays busy, the run reports that it is waiting and the next run tries again; it never fails for it. Since 1.2.39, when Invardia stays busy for more than 2 hours in a row (8 update runs), the update job raises an alert line; the run itself is still not failed.\n3. It checks the release's signature against Invardia's update key, which is built into ScheduleIT, then the archive's SHA-256 and size.\n4. It checks the order: the release must be newer than the one it applied. An older or replayed release is refused. A rollback is a new signed release that names an older version. Since 1.2.36 an older version is installed only when Invardia's signed release is marked as a rollback. Without that mark it is refused, recorded in the audit trail, and the update run fails - never a quiet step back. A version that cannot be compared with the installed one is refused the same way. A marked rollback is named as one in the audit trail and the update log. Since 1.2.37 such a refusal no longer fails the update run: when the offered version is lower than the one you run and is not marked as a rollback - or its version cannot be read, or a ring change would step it back - your installation stays where it is and reports it. The update run succeeds, the status report names the offered version as available, and the audit trail records the refusal once per offered version.\n5. ScheduleIT's jobs in Azure and the agents on your servers check the signature again before they take their part. Since 1.2.37 every part that reads a release package - the update job, the cloud jobs, the server agents, the security image update job and the installers - reads it in both the current and the coming plain-folder layout, decided by what the signed package holds and only after the signature check. A mixed or broken package is refused in plain words, and no file is unpacked outside its folder.\n\nThe installer takes the signed release the same way, and uses nothing from it before the signature and the SHA-256 pass. A Community installation, its servers and its update job build their parts from Invardia's signed public release after the same checks. A new server's installer checks the agent package's signature too; an unsigned agent package is refused unless the person installing explicitly allows it.\n\n## The license\n\nThe license is a signed document. ScheduleIT checks Invardia's signature against licensing keys built into the product - separate from the update key - before it reads anything in it. A license works only in the tenant it names. After a license ends, Pro keeps working through a grace period (30 days unless the license names another), then the installation works with the Community features; nothing that runs is stopped. A renewed, re-issued or upgraded license is picked up by itself and checked exactly like the first. Since 1.2.39 a stored time to try the license or its renewal again is never more than 24 hours ahead, and the capped time is saved, so a license check never waits longer than a day.\n\n## Update rings\n\nRings 0, 1 and 2 take each release earlier; ring 3 (the default) takes it last. A release reaches the earlier rings first, and reaches rings 2 and 3 once the earlier rings run it. Running the installer again without a ring keeps the ring Invardia has on record for your tenant, so an installation never moves to another ring by accident. A Community installation takes ring 2 or 3.\n\n## Security image updates\n\nScheduleIT runs on Microsoft's .NET base images (pinned by digest). When Microsoft patches a base image, Invardia releases a security image update on your ring. Since 1.2.37 every security image update is named by Microsoft's image, its .NET version and Microsoft's release date - for example Microsoft's dotnet/sdk:10.0-noble with .NET 10.0.16, released 2026-12-08 - in What's new, the release notes, the update job's lines, the audit trail and the Security page; never by a ScheduleIT version number.\n\n- Your update job wakes your installation's own image patch job with the signed update. The image patch job checks Invardia's signature first and acts only on a signed update newer than the last one it applied.\n- It first brings its own image to the signed release, then reads its own job definition back and restores it if anything other than the image changed. The previous image stays in your registry as a fallback. Since 1.2.37 it does so by changing only the image of its own job, the same small change it makes to your other jobs, so it needs no further right; a change that does not read back is put back. In the same change it restores the 7-day run limit of the jobs it updates, with no automatic retry.\n- It rebuilds ScheduleIT's images in your own registry on exactly the base images the update names, plus the newest Ubuntu security updates. The application inside is the same tested release.\n- Since 1.2.33 every job image ScheduleIT builds - at install, at a release and in the image patch job's own rebuild - takes Ubuntu's latest security updates during the build, and the image is checked to start. The portal image is a minimal Microsoft image without a package manager and is built as before. Since 1.2.40 the security image update job waits for the registry's OS check of each image until the check ends. A check still running is decided on the job's next check, at most three times; then it is reported as an error. An image whose Microsoft base moved goes ahead meanwhile; only the image whose check is still running waits. Your installation gets this with its next security image update or installer run.\n- Since 1.2.33, after every build only the images that run and the new one stay in your registry; older images are deleted and the registry is read back. Nothing is deleted while a security image update is still being proven, and an image younger than a day is never deleted. Since 1.2.35 the clean-up also runs when exactly one image is to be deleted, and its report counts the images kept because they are less than a day old. Since 1.2.36 the clean-up reads every list safely, also when there is exactly one image, tag or reference, and the whole clean-up is tested end to end under strict checks. Since 1.2.38 the clean-up also removes an old image that is locked: it unlocks it first, only in ScheduleIT's own repositories, and never an image that runs or is kept. Its report says, per repository, how many images it found, kept and deleted.\n- It swaps only the image. A running job keeps its image and is never stopped.\n- It proves the portal and the next runs of ScheduleIT's own jobs on the new image. If they do not prove it, it puts the previous images back and says so.\n- Every step is in the audit trail and on the **Security > Release timeline** page. The **Security > Base images** page shows each part's base image and whether it was up to date at the last check.\n\n## Forced updates\n\nFor an urgent fix, Invardia can force the update of your ring. A forced update never installs over a running job: it stops the running runs of your jobs in Azure, checks that they stopped, and tries again on the next check if one still runs - at most 4 times. Jobs on your servers are never touched, and nothing outside your ring is installed. Since 1.2.38 a run stopped by a forced update is reported as cancelled - a warning, not a failure.\n\n## No third-party modules\n\nScheduleIT's scripts use REST and .NET only - no PowerShell modules from a gallery. The standalone scripts are self-contained files, each published with its SHA-256 (chapter 11)."
+    },
+    {
+      "id": "change-control",
+      "number": 7,
+      "title": "Change control and audit",
+      "body": "## Only approved scripts run\n\n- A job runs a script only from the folders the server allows (admin-only folders you name), and only while the script matches the SHA-256 fingerprint an administrator approved. A changed script is refused until it is approved again.\n- The approval covers every code file the script loads, found automatically. An added, removed or changed file stops the job until it is approved again.\n- Commands from the portal or the command line only name a job and a structured change; they never carry a command line.\n- Every change is checked by the agent with the same rules as the portal: the quiet window, one job per 15-minute slot, scripts only from allowed folders, the pinned SHA-256. New and cloned jobs start deactivated.\n\n## Script package approval (Pro)\n\n- A second SuperAdmin approves a package version, signed in with multifactor authentication. The approval is bound to that version's hash.\n- The database refuses an approval by the person who saved the version, unless single-admin mode is on - then every such approval is marked, and it is allowed only for a package that needs no rights.\n- Every warning of the automatic check must be ticked off, and the ticks are recorded with the approval.\n- Saved versions and approvals are never changed or deleted. Revoking or withdrawing a version takes it off every server at once.\n- Each run checks the package again, every file against its approved hash.\n\n## The audit trail\n\n- Every change records who made it and from where, the outcome, and the value before and after. Refused actions are recorded too, and a click in the portal is linked to what the server did.\n- ScheduleIT's own jobs write their steps too: security image updates, the portal availability setting, the database audit setting, and support sessions. Since 1.2.36 every setting Invardia's support changes in a support session is recorded as well, in category support, with its ticket, its reason and the old and the new value - a refused attempt too.\n- The trail cannot be changed or deleted. Rows are kept for 13 months, and rows older than 13 full months are removed.\n- Only SuperAdmins see the trail, under **Security > Audit**. They can search it, export it as CSV and print it as evidence; each export is itself audited.\n- A failed audit write never stops the change, and is never silent: it is logged as an error and counted on the Health page.\n\n## The database audit\n\nAzure SQL's own audit records every sign-in and every change of roles, permissions, users, tables and the audit settings, for everyone. Only the routine statements of ScheduleIT's own high-volume service identities are left out. The Invardia support app, the install and the database administrator are always audited. The audit is kept 90 days.\n\nThe update job checks this audit every 15 minutes and puts it back when it differs, read back and written to the audit trail. When your SQL server already sends its audit to a target of your own, ScheduleIT leaves it alone and says so.\n\n## The mail right is checked every day\n\nThe alert job proves every day that its right to send mail is limited to its own mailbox, using the mail check mailbox you name. An installation without alert mail is not flagged for the mail checks or the alert recipients (since 1.2.35). The package mail runner proves the same with a test send that is never delivered. If either could send as anyone, the alert recipients get a security mail every day until it is limited again."
+    },
+    {
+      "id": "threat-model",
+      "number": 8,
+      "title": "Threat model and hardening",
+      "body": "The top risks of running a scheduler, the control for each, and the residual risk with the choice you have. Then a hardening checklist you can apply - these are your tenant's decisions, so the product cannot make them for you.",
+      "tables": [
+        {
+          "id": "threat-model",
+          "title": "Threat model",
+          "columns": [
+            "Threat",
+            "Control",
+            "Residual risk and your choice"
+          ],
+          "rows": [
+            [
+              "A stolen portal session is used to run or change jobs",
+              "Microsoft's built-in sign-in, every token checked again, ScheduleIT roles per person, commands that only name a job, the agent's rules on every change, the audit trail",
+              "A person signed in can act within their role while the token lives. Require MFA and a compliant device with Conditional Access; keep SuperAdmins few."
+            ],
+            [
+              "A changed script runs with a server's rights",
+              "Scripts only from admin-only folders, pinned by SHA-256 with every file they load; a changed file stops the job until a SuperAdmin approves it again",
+              "Anyone who is a local administrator of the server can change the folder. Keep local administrators few."
+            ],
+            [
+              "A malicious script package",
+              "Automatic check, approval by a second SuperAdmin with MFA, approval bound to the hash, each run checks every file, runners with only their profile's rights, the package runs as an unprivileged user",
+              "An approved package acts with its profile's rights. Choose the narrowest profile; review the warnings before you tick them."
+            ],
+            [
+              "A compromised update channel",
+              "Releases signed by Invardia and checked against a built-in key, SHA-256 and order checks, refusal of older or replayed releases; checked again by each job and agent",
+              "You trust Invardia's signing. Choose ring 3 to take each release after the earlier rings."
+            ],
+            [
+              "Standing vendor access",
+              "No standing admin right; read at most; just-in-time database admin for at most 8 hours within the level you set; every statement audited",
+              "During an open session the support app is a database admin. Keep the level at none or read when no case is open."
+            ],
+            [
+              "An identity with more rights than it needs",
+              "One identity per part, one rights list read back after each grant, conditions on the update job's right to grant, the portal without Graph, Key Vault or job rights",
+              "Owners and Contributors on the resource group can change any of it."
+            ],
+            [
+              "Mail sent as anyone",
+              "Mail only from one mailbox, limited by Exchange RBAC for Applications, proved every day",
+              "Until the Exchange administrator sets the limit, the daily security mail says so."
+            ],
+            [
+              "A remote start from another system",
+              "There is no app-only entry point: the remote trigger was removed in 1.2.31",
+              "None. A job starts on its schedule or when a signed-in person starts it from the portal or ScheduleIT.ps1."
+            ]
+          ]
+        },
+        {
+          "id": "hardening",
+          "title": "Hardening checklist",
+          "columns": [
+            "#",
+            "Action",
+            "Why"
+          ],
+          "rows": [
+            [
+              "1",
+              "Require multifactor authentication and a compliant device for ScheduleIT's sign-in app with Conditional Access",
+              "The portal is the one door to every job"
+            ],
+            [
+              "2",
+              "Keep the SuperAdmin role to a few named people, and at least two",
+              "A second person approves packages"
+            ],
+            [
+              "3",
+              "Limit the alert mailbox, and the package mailbox if you use one, with Exchange RBAC for Applications to that one mailbox",
+              "ScheduleIT checks this daily and alerts until it is limited"
+            ],
+            [
+              "4",
+              "Name a mail check mailbox in Get Started",
+              "Lets the daily check prove that ScheduleIT sends only from its own mailbox"
+            ],
+            [
+              "5",
+              "Keep the support level at none or read, and raise it only for a support case",
+              "No admin session can be opened at none or read"
+            ],
+            [
+              "6",
+              "Treat everyone with Owner or Contributor on ScheduleIT's resource group, and the members of the SQL admin group, as administrators of every job, and monitor them",
+              "They can change identities, rights and data below ScheduleIT"
+            ],
+            [
+              "7",
+              "Allow scripts only from admin-only folders on each server, and keep the server's local administrators few",
+              "The folder is where a script can be changed"
+            ],
+            [
+              "8",
+              "Choose the narrowest rights profile for each package, and create only the package runners you use",
+              "Each runner holds its profile's rights"
+            ]
+          ]
+        },
+        {
+          "id": "core-security",
+          "title": "Core security in Pro and Community",
+          "columns": [
+            "Control",
+            "Pro",
+            "Community"
+          ],
+          "rows": [
+            [
+              "Microsoft's built-in sign-in and every token checked again",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "ScheduleIT roles kept by Microsoft Entra object id",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "One identity per part, no passwords or secrets",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "Scripts pinned by SHA-256",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "Signed releases and security image updates",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "The audit trail and the database audit",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "Support access at the level you choose, just in time",
+              "Yes",
+              "Yes"
+            ],
+            [
+              "Script packages with two-person approval",
+              "Yes",
+              "No (packages are Pro)"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "compliance",
+      "number": 9,
+      "title": "Compliance mapping",
+      "body": "How ScheduleIT supports your own controls. This is support for your controls, not a certification: ScheduleIT and Invardia do not hold ISO 27001, SOC 2 or similar certification for the product.",
+      "tables": [
+        {
+          "id": "compliance",
+          "title": "Compliance mapping",
+          "columns": [
+            "Framework",
+            "Control",
+            "How ScheduleIT supports it"
+          ],
+          "rows": [
+            [
+              "ISO/IEC 27001:2022 Annex A",
+              "5.15 Access control / 8.2 Privileged access rights",
+              "Four roles checked on every call; roles by Entra object id; vendor admin access only just in time, at most 8 hours, within the level you set"
+            ],
+            [
+              "ISO/IEC 27001:2022 Annex A",
+              "5.17 Authentication information",
+              "No passwords or client secrets for any identity; Entra-only database; secrets in your Key Vault"
+            ],
+            [
+              "ISO/IEC 27001:2022 Annex A",
+              "5.19 / 5.21 Supplier relationships and the ICT supply chain",
+              "Signed releases, signed license, built-in keys, refusal of older or replayed releases; a documented list of what is sent to the vendor"
+            ],
+            [
+              "ISO/IEC 27001:2022 Annex A",
+              "8.8 Management of technical vulnerabilities",
+              "Security image updates on Microsoft's patched base images, applied inside your installation, with a release timeline"
+            ],
+            [
+              "ISO/IEC 27001:2022 Annex A",
+              "8.15 Logging / 8.16 Monitoring activities",
+              "An audit trail of every change and refusal (13 months) and Azure SQL auditing (90 days); alerts for failed and missed jobs; daily setup checks"
+            ],
+            [
+              "ISO/IEC 27001:2022 Annex A",
+              "8.32 Change management",
+              "Scripts pinned by SHA-256; two-person package approval with MFA; immutable versions and approvals; before and after values in the trail"
+            ],
+            [
+              "ISO/IEC 27001:2022 Annex A",
+              "5.23 Information security for use of cloud services",
+              "Runs in your own subscription and region; your data stays there except what chapter 4 lists"
+            ],
+            [
+              "NIS2 (Article 21)",
+              "Supply chain security, access control, use of cryptography",
+              "As the supply chain, access and secrets rows above"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "id": "uninstall",
+      "number": 10,
+      "title": "Uninstall and exit",
+      "body": "ScheduleIT lives in its own resource group, so leaving is short and complete.\n\n1. Remove each server in the portal (**Servers**). The agent cleans the server first; then the update job removes the server's access. A server that is already gone can be force-removed, which removes its access at once.\n2. Set the support level in the Invardia portal to none. The support app's read access is taken away.\n3. Delete ScheduleIT's resource group. This removes the portal, the jobs, the database, storage, the registry, the Key Vault and every managed identity with its rights. The Key Vault stays soft-deleted for 90 days.\n4. Delete the app registration ScheduleIT created for the portal's sign-in.\n5. Remove any Microsoft Graph role assignments and Exchange RBAC for Applications scopes you made for ScheduleIT's identities, if any are left.\n\n## Your data on exit\n\nYour job list, runs, logs and audit trail are in your own subscription until you delete them. Export what you need first: the job list (`Export-SitJobList` in ScheduleIT.ps1) and the audit trail (**Security > Audit**, CSV export). The scripts your jobs run stay on your servers; ScheduleIT never moves or deletes them.\n\nAfter the license ends, a Pro installation keeps working through its grace period and then with the Community features; nothing that runs is stopped."
+    },
+    {
+      "id": "scripts",
+      "number": 11,
+      "title": "Scripts",
+      "body": "The scripts a person runs. Each is one self-contained file - no PowerShell module, REST and .NET only, browser sign-in (never a device code) - published at https://invardia.com/support/sit/ with its SHA-256 in SHA256SUMS.txt. The scripts themselves are not code-signed: verify a download with its SHA-256. What they install is signature-checked (chapter 6).",
+      "tables": [
+        {
+          "id": "standalone-scripts",
+          "title": "Standalone scripts (https://invardia.com/support/sit/<Script>.ps1)",
+          "columns": [
+            "Script",
+            "Version",
+            "What it does",
+            "Who runs it, and the rights it needs"
+          ],
+          "rows": [
+            [
+              "Install-ScheduleIT.ps1",
+              "1.0.8",
+              "Installs the whole ScheduleIT environment in your Azure subscription from the signed release of your update ring; safe to run again.",
+              "A person signed in through the browser: Owner of the subscription (or Contributor and User Access Administrator) and, in Microsoft Entra ID, Application Administrator and Privileged Role Administrator (or Global Administrator). Its temporary install roles are removed at the end and read back."
+            ],
+            [
+              "Install-SitAgent.ps1",
+              "1.1.7",
+              "Installs the ScheduleIT agent on an Azure VM or Azure Arc-enabled server and enrolls the server's own managed identity with a one-time code from the portal. Checks the agent package's signature.",
+              "A local administrator of the server, signed in through the browser as a ScheduleIT SuperAdmin. No password or secret is created or stored."
+            ],
+            [
+              "ScheduleIT.ps1",
+              "1.1.3",
+              "Admin cmdlets: list, export, add, change, delete, run and stop jobs; servers; maintenance windows; job rules; the audit trail. Calls the portal's API with your own token. The unattended trigger cmdlets (Invoke-SitJobTrigger, Set-SitJobTrigger) are removed.",
+              "Any person with a ScheduleIT role; each cmdlet is allowed by that role, validated by the agent with the portal's rules, and audited under your name."
+            ]
+          ]
+        },
+        {
+          "id": "package-scripts",
+          "title": "Scripts in the release package",
+          "columns": [
+            "Script",
+            "Where it runs",
+            "What it does"
+          ],
+          "rows": [
+            [
+              "scheduleit (the command line)",
+              "On an enrolled server, and on a developer's workstation for script packages",
+              "The server command line for jobs and runs, with the same validation as the portal. Its package verbs build and check a package locally; \"package push\" signs the developer in through the browser and saves a new, pending version through the portal."
+            ],
+            [
+              "The agent and the job runner",
+              "On each enrolled server, as a scheduled task",
+              "Takes commands, runs approved scripts, reports runs and logs. Updates itself from a signed package."
+            ],
+            [
+              "ScheduleIT's jobs in Azure",
+              "Container Apps jobs in your resource group",
+              "Update, alert, command, image patch, support and package runner jobs (chapter 2). Each checks the signed release before it takes its part."
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "gaps": [
+    {
+      "id": "scripts-not-code-signed",
+      "title": "The standalone scripts are not Authenticode-signed; a download is verified with its published SHA-256. What they install (releases, agent package, license) is signature-checked."
+    },
+    {
+      "id": "remote-trigger-replacement",
+      "title": "Starting a job from another system: there is no app-only entry point - the remote trigger was removed in 1.2.31. A queue-based replacement comes only after its own security review. Until then, jobs are started by their schedule, or from the portal or ScheduleIT.ps1 by a signed-in person."
+    },
+    {
+      "id": "jit-session-db-admin",
+      "title": "During an open support session the Invardia support app is a database admin for up to 8 hours; the close removes unrecorded admin memberships, and the database audit records every statement."
+    },
+    {
+      "id": "no-certification",
+      "title": "ScheduleIT holds no ISO 27001, SOC 2 or similar certification."
+    }
+  ]
+}

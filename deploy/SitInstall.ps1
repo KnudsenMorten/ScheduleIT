@@ -54,7 +54,13 @@ $script:SitInternalOnlyRoles = @('watch-apis', 'dismiss-riskyuser', 'intune-chec
 $script:SitInternalOnlyJobs = @('caj-sit-watch-apis', 'caj-sit-dismiss-riskyuser', 'caj-sit-intune-check', 'caj-sit-events', 'caj-sit-pkg-proof')
 # the container jobs a CUSTOMER's image patch never holds a right on (Invardia ruling 2026-12-05): the support grant job -
 # a start with an override would run as id-sit-support, which may open the Support app's just-in-time admin
-$script:SitPatchExcludedJobs = @('caj-sit-support')
+# ... and the support-query job (framework PRIVATE-SUPPORT-READ-1 v2, lane l44a): a start with an override runs as
+# id-sit-support-read, so no other identity holds a right on it; every installer run builds and sets its image
+$script:SitPatchExcludedJobs = @('caj-sit-support', 'caj-sit-support-query')
+# PRIVATE-SUPPORT-READ-1 (lane l44a): the rights-file feature key of the support-query read identity. Its role is in the
+# install's rights copy ONLY while the install setting supportQuery is 'on' (facts; default off): the NEW rights wait on
+# the owner's one decision for the products' read identities (docs/drafts/support-read-rights-decision.md)
+$script:SitSupportQueryFeature = 'support-query'
 # the image patch's built-in roles at a customer install (Invardia ruling 2026-12-05, point 1): nothing else is granted. Since
 # 1.2.31 one of them is on its OWN job caj-sit-imagepatch (owner decision a5491fd1: the self-update) - never in the scope it patches
 $script:SitPatchRolesAllowed = @('AcrPull', 'Container Registry Tasks Contributor', 'Container Apps Jobs Contributor', 'Container Apps Contributor')
@@ -402,11 +408,16 @@ function Get-SitListedAzureRows {
        lists for its id-sit-* identities, as { Identity; Role; Scope } with the scope still a placeholder (<st>/..., <caj>/...):
        the rows the deploy grants. A '[when: ...]' row (never granted) and every bracketed note are left out - except a
        '[when: customer-trust]' row (lane l40a, CUSTOMER-TRUST-LAYER-1 v4 point 11): granted by the setup script while the
-       opt-in layer is set, so it IS listed and its assignment is never reported as unlisted. #>
-    param([Parameter(Mandatory)]$Rights)
+       opt-in layer is set, so it IS listed and its assignment is never reported as unlisted.
+       -CustomerTrustSet (1.2.41 review A-L1, lane l42c): those rows count as listed only while the install setting is set (the
+       deploy passes the setting it read; a setting it could NOT read counts as set - no WARN guessed). $false = the layer is
+       off, so an assignment left over after a failed -Remove of the setup script IS reported. Default $true (the hand-over
+       and the converter list every row the install may hold). #>
+    param([Parameter(Mandatory)]$Rights, [bool]$CustomerTrustSet = $true)
     @(foreach ($r in @($Rights.roles | Where-Object { "$($_.identity)" -like 'id-sit-*' })) {
         foreach ($a in @($r.rights.azure)) {
             if (-not $a -or ("$a" -match '\[when:' -and "$a" -notmatch '\[when:\s*customer-trust\]')) { continue }
+            if (-not $CustomerTrustSet -and "$a" -match '\[when:\s*customer-trust\]') { continue }
             $name, $scope = ("$a" -replace '\s*\[[^\]]*\]', '').Trim() -split '@', 2
             [pscustomobject]@{ Identity = "$($r.identity)"; Role = "$name".Trim(); Scope = "$scope".Trim() }
         }
@@ -461,10 +472,19 @@ function Test-SitPatchRightAllowed {
 function Get-SitInstallRights {
     <# The rights file as THIS install uses it. internal = the file unchanged (the same object). A customer: without the
        vendor-only roles, without any right on a vendor-only container job, the host role without the vendor's fixed server
-       (servers are granted at enrollment), and the deploy role as the Support app (-DeployPrincipalId). #>
-    param([Parameter(Mandatory)]$Profile, [Parameter(Mandatory)]$Rights, [string]$DeployPrincipalId)
+       (servers are granted at enrollment), and the deploy role as the Support app (-DeployPrincipalId).
+       -SupportQuery (lane l44a, PRIVATE-SUPPORT-READ-1): the support-query read identity's role (featureKey support-query)
+       is kept ONLY when $true (Test-SitSupportQueryOn: the install setting supportQuery = on); default off = dropped, so
+       no deploy creates or grants it. #>
+    param([Parameter(Mandatory)]$Profile, [Parameter(Mandatory)]$Rights, [string]$DeployPrincipalId, [bool]$SupportQuery = $false)
     Assert-SitInstallProfile $Profile
     $copy = $Rights | ConvertTo-Json -Depth 30 | ConvertFrom-Json
+    if (-not $SupportQuery) {
+        # off: the read identity's role and every row of another role that serves it ('[when: support-query]': the Support
+        # app's sender on the job's queue) are left out - nothing of the read path is created or granted
+        $copy.roles = @($copy.roles | Where-Object { -not ($_.PSObject.Properties['featureKey'] -and "$($_.featureKey)" -ceq $script:SitSupportQueryFeature) })
+        foreach ($r in @($copy.roles)) { if ($r.PSObject.Properties['rights'] -and $r.rights -and $r.rights.PSObject.Properties['azure']) { $r.rights.azure = @(@($r.rights.azure) | Where-Object { "$_" -notmatch '\[when:\s*support-query\]' }) } }
+    }
     if ($Profile.Kind -eq 'internal') {
         # the internal install: the file, without the roles and the rights only a customer install gets
         $copy.roles = @($copy.roles | Where-Object { -not ($_.PSObject.Properties['customerOnly'] -and $_.customerOnly) })
@@ -508,6 +528,14 @@ function Get-SitInstallRights {
     })
     $copy.roles = $keep
     $copy
+}
+
+function Test-SitSupportQueryOn {
+    <# Pure (lane l44a, PRIVATE-SUPPORT-READ-1). $true only when the install's facts say supportQuery = 'on' (written by
+       deploy\Deploy-ScheduleITBase.ps1 -SupportQuery on, once the owner has decided the new rights); anything else = off. #>
+    param([AllowNull()]$Facts)
+    if ($null -eq $Facts) { return $false }
+    "$(Get-SitInstallFactValue -Facts $Facts -Key 'supportQuery')" -ceq 'on'
 }
 
 function Get-SitInstallFactValue([Parameter(Mandatory)]$Facts, [Parameter(Mandatory)][string]$Key) {

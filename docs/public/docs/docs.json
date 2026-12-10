@@ -1,0 +1,144 @@
+{
+  "product": "scheduleit",
+  "note": "The customer docs pages of the docs hand-over (REQUIREMENTS (t), 1.2.43): tools/New-SitDocsHandover.ps1 hands over every page listed here, this list as docs.json with the release version, security-pack.json and ../api/api.json. A page is a bare-slug Markdown body (no frontmatter; links to other pages as (slug) or (slug#anchor)).",
+  "pages": [
+    {
+      "slug": "why",
+      "title": "Why ScheduleIT",
+      "order": 100,
+      "file": "why.md"
+    },
+    {
+      "slug": "features",
+      "title": "Features",
+      "order": 200,
+      "file": "features.md"
+    },
+    {
+      "slug": "features-jobs",
+      "title": "Jobs and schedules",
+      "order": 201,
+      "file": "features-jobs.md"
+    },
+    {
+      "slug": "features-where-jobs-run",
+      "title": "Where jobs run",
+      "order": 202,
+      "file": "features-where-jobs-run.md"
+    },
+    {
+      "slug": "features-script-packages",
+      "title": "Script packages",
+      "order": 203,
+      "file": "features-script-packages.md"
+    },
+    {
+      "slug": "features-monitoring",
+      "title": "Monitoring and alerts",
+      "order": 204,
+      "file": "features-monitoring.md"
+    },
+    {
+      "slug": "features-platform",
+      "title": "Platform and editions",
+      "order": 205,
+      "file": "features-platform.md"
+    },
+    {
+      "slug": "security-design",
+      "title": "Security design",
+      "order": 400,
+      "file": "security-design.md"
+    },
+    {
+      "slug": "security-design-identities",
+      "title": "Identities",
+      "order": 401,
+      "file": "security-design-identities.md"
+    },
+    {
+      "slug": "security-design-sign-in",
+      "title": "Sign-in",
+      "order": 402,
+      "file": "security-design-sign-in.md"
+    },
+    {
+      "slug": "security-design-approval-audit",
+      "title": "Approval and audit",
+      "order": 403,
+      "file": "security-design-approval-audit.md"
+    },
+    {
+      "slug": "security-design-support-access",
+      "title": "Support access",
+      "order": 404,
+      "file": "security-design-support-access.md"
+    },
+    {
+      "slug": "security-design-updates",
+      "title": "Updates and license",
+      "order": 405,
+      "file": "security-design-updates.md"
+    },
+    {
+      "slug": "architecture",
+      "title": "Architecture",
+      "order": 500,
+      "file": "architecture.md"
+    },
+    {
+      "slug": "setup",
+      "title": "Setup",
+      "order": 510,
+      "file": "setup.md"
+    },
+    {
+      "slug": "cloud-only",
+      "title": "Running without a server",
+      "order": 520,
+      "file": "cloud-only.md"
+    },
+    {
+      "slug": "community-scripts",
+      "title": "Community edition: the scripts you run",
+      "order": 530,
+      "file": "community-scripts.md"
+    },
+    {
+      "slug": "trial",
+      "title": "Start a 60-day trial",
+      "order": 540,
+      "file": "trial.md"
+    },
+    {
+      "slug": "operate",
+      "title": "Operate",
+      "order": 600,
+      "file": "operate.md"
+    },
+    {
+      "slug": "settings",
+      "title": "Settings",
+      "order": 640,
+      "file": "settings.md"
+    },
+    {
+      "slug": "reference",
+      "title": "Reference",
+      "order": 900,
+      "file": "reference.md"
+    },
+    {
+      "slug": "whats-new",
+      "title": "What's new",
+      "order": 950,
+      "file": "whats-new.md"
+    },
+    {
+      "slug": "support",
+      "title": "Support",
+      "order": 1000,
+      "file": "support.md"
+    }
+  ]
+}

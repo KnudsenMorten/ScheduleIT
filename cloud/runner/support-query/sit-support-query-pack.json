@@ -1,0 +1,483 @@
+{
+  "schema": "invardia.support-query-pack/1",
+  "product": "sit",
+  "packVersion": "1",
+  "viewSchema": "sitsupportread",
+  "queries": [
+    {
+      "name": "run.recent",
+      "view": "v_runs",
+      "viewSha256": "5151c6dbb706a4393eca7c52ceae32af748d503873ea06eaf3e417448ab8182c",
+      "columns": [
+        "RunId",
+        "Day",
+        "JobId",
+        "JobName",
+        "Host",
+        "Runner",
+        "Trigger",
+        "Status",
+        "StartUtc",
+        "EndUtc",
+        "DurationSec",
+        "ExitCode",
+        "FailKind",
+        "ErrorDetail",
+        "Attempt",
+        "RetryPending",
+        "SitVersion"
+      ],
+      "consent": "metadata",
+      "params": {
+        "jobId": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "[A-Za-z0-9._:|-]+"
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "[A-Za-z]+"
+        }
+      },
+      "where": [
+        {
+          "column": "JobId",
+          "op": "=",
+          "param": "jobId"
+        },
+        {
+          "column": "Status",
+          "op": "=",
+          "param": "status"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "StartUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "run.steps",
+      "view": "v_run_steps",
+      "viewSha256": "7e4de7f342140492541dfdac0dca8e702e565f95cb820b4b63b2a5b07236a165",
+      "columns": [
+        "RunId",
+        "JobId",
+        "Host",
+        "StepNo",
+        "StepName",
+        "StepStatus",
+        "StepExitCode",
+        "StepStartUtc",
+        "StepDurationSec"
+      ],
+      "consent": "troubleshoot",
+      "params": {
+        "runId": {
+          "type": "string",
+          "maxLength": 400,
+          "pattern": "[A-Za-z0-9._:|-]+",
+          "required": true
+        }
+      },
+      "where": [
+        {
+          "column": "RunId",
+          "op": "=",
+          "param": "runId"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "StepNo"
+        }
+      ]
+    },
+    {
+      "name": "job.list",
+      "view": "v_jobs",
+      "viewSha256": "2e605670fa66d61457f080a0956b0343f20f6ac9490eb7696b1a51f879a2d12e",
+      "columns": [
+        "JobId",
+        "Name",
+        "Group",
+        "Enabled",
+        "Runner",
+        "Host",
+        "ScheduleType",
+        "ScheduleAt",
+        "ScheduleEveryMinutes",
+        "TimeoutMinutes",
+        "TaskCount",
+        "CalendarName",
+        "RunAsKind",
+        "ConfigVersion",
+        "LastRunId",
+        "LastRunStatus",
+        "LastRunStartUtc",
+        "LastRunFailKind"
+      ],
+      "consent": "metadata",
+      "params": {
+        "jobId": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "[A-Za-z0-9._:|-]+"
+        }
+      },
+      "where": [
+        {
+          "column": "JobId",
+          "op": "prefix",
+          "param": "jobId"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "JobId"
+        }
+      ]
+    },
+    {
+      "name": "schedule.rules",
+      "view": "v_schedule_rules",
+      "viewSha256": "85f98f4ad04f77235af8d9700ae8d2e1044766038d9fabdc2ed5d1cb81ba47f2",
+      "columns": [
+        "RuleType",
+        "Id",
+        "Scope",
+        "FromUtc",
+        "ToUtc",
+        "RepeatType",
+        "RepeatDays",
+        "RepeatFrom",
+        "RepeatTo",
+        "Mode",
+        "ActiveNow",
+        "CalendarName",
+        "Holidays",
+        "ExtraDaysCount"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "ToUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "agent.list",
+      "view": "v_agents",
+      "viewSha256": "758daef802b343b8ddedbf916c5ceb82aff924c5ebc8f9b64c3867a35b28aa14",
+      "columns": [
+        "HostName",
+        "HostState",
+        "OnDemand",
+        "HostChangedUtc",
+        "UninstalledUtc",
+        "HeartbeatUtc",
+        "HeartbeatAgeMin",
+        "AgentVersion",
+        "Channel",
+        "PackageSha256",
+        "OS",
+        "PwshVersion",
+        "Paused",
+        "JobListVersion",
+        "CurrentJobListVersion",
+        "LastError",
+        "UndeliveredCount",
+        "InterruptedCount"
+      ],
+      "consent": "metadata",
+      "params": {
+        "host": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "[A-Za-z0-9._-]+"
+        }
+      },
+      "where": [
+        {
+          "column": "HostName",
+          "op": "=",
+          "param": "host"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "HeartbeatUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "command.recent",
+      "view": "v_commands",
+      "viewSha256": "17d28f2f014d5e766e3dbd08ba079948b840793ccb0e2182b2ee2a387f9ab973",
+      "columns": [
+        "Partition",
+        "CommandId",
+        "Action",
+        "JobId",
+        "Status",
+        "QueuedUtc",
+        "HandledUtc",
+        "RequestId",
+        "WaitMin"
+      ],
+      "consent": "metadata",
+      "params": {
+        "jobId": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "[A-Za-z0-9._:|-]+"
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "[A-Za-z]+"
+        }
+      },
+      "where": [
+        {
+          "column": "JobId",
+          "op": "=",
+          "param": "jobId"
+        },
+        {
+          "column": "Status",
+          "op": "=",
+          "param": "status"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "QueuedUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "alert.list",
+      "view": "v_alerts",
+      "viewSha256": "16ee81d9a7dc94b75e0d1aa564a6539314e8d658c34d0aab77579e88307991cb",
+      "columns": [
+        "RowType",
+        "AlertKey",
+        "Kind",
+        "Class",
+        "JobId",
+        "Group",
+        "Variant",
+        "State",
+        "Count",
+        "Mails",
+        "FirstUtc",
+        "LastSeenUtc",
+        "LastMailUtc",
+        "EventAction",
+        "AtUtc",
+        "Why"
+      ],
+      "consent": "metadata",
+      "params": {
+        "rowType": {
+          "type": "string",
+          "maxLength": 6,
+          "pattern": "open|event|uplink"
+        }
+      },
+      "where": [
+        {
+          "column": "RowType",
+          "op": "=",
+          "param": "rowType"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "LastSeenUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "setting.list",
+      "view": "v_settings",
+      "viewSha256": "77149e9682a819767232213e78750010c5f8fb759f758da09b671bf448a9bb98",
+      "columns": [
+        "Name",
+        "Value",
+        "SetUtc",
+        "SetByKind"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "Name"
+        }
+      ]
+    },
+    {
+      "name": "package.list",
+      "view": "v_packages",
+      "viewSha256": "5edfb95ee78084f702c591bf53df4c50b9863995201dd0c720b1258fd316bc56",
+      "columns": [
+        "PackageId",
+        "Kind",
+        "Source",
+        "Withdrawn",
+        "WithdrawnUtc",
+        "Version",
+        "SavedUtc",
+        "ValidationState",
+        "ValidationRuleSet",
+        "ValidatedUtc",
+        "WarnCount",
+        "ErrorCount",
+        "PackageHash",
+        "LatestDecision",
+        "DecidedUtc",
+        "Mfa",
+        "SingleAdmin",
+        "IsRunnable",
+        "MissingCount",
+        "CheckedUtc"
+      ],
+      "consent": "metadata",
+      "params": {
+        "packageId": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "[a-z0-9-]+"
+        }
+      },
+      "where": [
+        {
+          "column": "PackageId",
+          "op": "=",
+          "param": "packageId"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "SavedUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "securityRelease.list",
+      "view": "v_security_releases",
+      "viewSha256": "6947b266e48c679b5fb3d7a94db998b5314a1c0553a73dab37a127924424e3bd",
+      "columns": [
+        "Id",
+        "TaskId",
+        "Step",
+        "AtUtc",
+        "RecordedUtc",
+        "Detail"
+      ],
+      "consent": "metadata",
+      "params": {
+        "taskId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "[A-Za-z0-9-]+"
+        }
+      },
+      "where": [
+        {
+          "column": "TaskId",
+          "op": "=",
+          "param": "taskId"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "AtUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "releaseEvent.list",
+      "view": "v_release_licence_events",
+      "viewSha256": "fb0e4c03abb11b55b059d67231c62c8fef97dbbb3959a9c5c854e498c664d2fc",
+      "columns": [
+        "Id",
+        "TsUtc",
+        "Action",
+        "ActorSource",
+        "ActorHash",
+        "TargetEntity",
+        "Outcome",
+        "WhatIf",
+        "CorrelationId",
+        "RunId"
+      ],
+      "consent": "metadata",
+      "orderBy": [
+        {
+          "column": "TsUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "audit.recent",
+      "view": "v_audit",
+      "viewSha256": "33ca5925b6852baa3fa5ac31b08638a4beb1a0e5bfedbbd1106e4892c7755b12",
+      "columns": [
+        "Id",
+        "TsUtc",
+        "Action",
+        "ActorSource",
+        "ActorHash",
+        "TargetEntity",
+        "TargetKey",
+        "TargetHash",
+        "Outcome",
+        "WhatIf",
+        "CorrelationId",
+        "RunId"
+      ],
+      "consent": "troubleshoot",
+      "params": {
+        "action": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "[a-z.]+"
+        },
+        "correlationId": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "[A-Za-z0-9._:|-]+"
+        }
+      },
+      "where": [
+        {
+          "column": "Action",
+          "op": "prefix",
+          "param": "action"
+        },
+        {
+          "column": "CorrelationId",
+          "op": "=",
+          "param": "correlationId"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "TsUtc",
+          "desc": true
+        }
+      ]
+    }
+  ]
+}

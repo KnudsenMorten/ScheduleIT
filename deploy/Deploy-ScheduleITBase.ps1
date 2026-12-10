@@ -37,6 +37,10 @@ param(
     [string[]]$PkgReaderResourceGroups,
     # GLOBAL-NAME-TOKEN-1: pin the install token of the global names (12 hex; the way out when a name is taken elsewhere)
     [ValidatePattern('^$|^([0-9a-f]{6}|[0-9a-f]{12})$')][string]$NameToken,
+    # PRIVATE-SUPPORT-READ-1 (lane l44a): the support-query read path - 'on' creates id-sit-support-read and grants its rights
+    # (the rights file role support-read); left out = the value kept in the install's facts, else OFF. NEW rights: set it only
+    # after the owner's decision (15f4b90b), relayed by Invardia
+    [ValidateSet('', 'on', 'off')][string]$SupportQuery = '',
     [string]$Reason = 'ScheduleIT install: converge the Azure base'   # a customer's audit log shows it
 )
 $ErrorActionPreference = 'Stop'
@@ -51,7 +55,10 @@ $ia = Get-SitInstallAuth -Profile $inst -Reason $Reason -ResolveObjectId   # INT
 $auth = $ia.Auth
 
 # Identities and their Azure rights come ONLY from deploy/sit-identity-rights.json (framework RIGHTS-1), as this install uses it
-$rights = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $PSScriptRoot 'sit-identity-rights.json') -Raw | ConvertFrom-Json) -DeployPrincipalId $ia.ObjectId
+# PRIVATE-SUPPORT-READ-1 (lane l44a): the support-query setting - the parameter, else the facts' value, else off
+$supportQueryNow = if ($SupportQuery) { $SupportQuery } elseif ((Test-Path -LiteralPath $inst.FactsPath) -and (Test-SitSupportQueryOn (Get-Content -LiteralPath $inst.FactsPath -Raw | ConvertFrom-Json))) { 'on' } else { 'off' }
+Write-SitLog "support-query read path: $supportQueryNow$(if ($supportQueryNow -ne 'on') { ' (id-sit-support-read and its rights are not created; opt-in, owner decision 15f4b90b)' })" INFO
+$rights = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $PSScriptRoot 'sit-identity-rights.json') -Raw | ConvertFrom-Json) -DeployPrincipalId $ia.ObjectId -SupportQuery ($supportQueryNow -eq 'on')
 $CloudJobIdentities = @($rights.roles | Where-Object { $_.identity -like 'id-sit-*' } | ForEach-Object identity)
 # Framework §5.5 naming (product code 'sit', approved by Invardia 2026-11-19): <type>-sit[-<purpose>]; globally unique
 # names add the install token <t> (GLOBAL-NAME-TOKEN-1, owner 2026-12-04): a NEW install 12 hex of
@@ -175,6 +182,9 @@ foreach ($tb in 'runs', 'commands', 'audit', 'agents', 'alerts', 'roles', 'hosts
 Put "$stId/queueServices/default/queues/sit-commands" '2023-05-01' @{ properties = @{ metadata = @{ purpose = 'wake-up for caj-sit-commands' } } } | Out-Null
 # the ONE queue the Invardia Support app may send to: its support requests for caj-sit-support (SECAUDIT-1a 4b), customer installs
 if ($inst.Kind -ne 'internal') { Put "$stId/queueServices/default/queues/sit-support" '2023-05-01' @{ properties = @{ metadata = @{ purpose = 'support requests for caj-sit-support' } } } | Out-Null }
+# PRIVATE-SUPPORT-READ-1 v2 (lane l44a, EPS finding S4): the support-query job's OWN queue - the signed read requests, the job's
+# only trigger (no ARM start). Only while the support-query read path is on (its role is in the install's rights copy)
+if (@($rights.roles | Where-Object role -eq 'support-read').Count) { Put "$stId/queueServices/default/queues/sit-support-query" '2023-05-01' @{ properties = @{ metadata = @{ purpose = 'signed support read requests for caj-sit-support-query' } } } | Out-Null }
 # the wake of the install's OWN image patch job (1.2.23, Invardia ruling 2026-12-05; the EVENTS-WAKE-1 pattern): the updater
 # sends the signed image-only release it pulled; caj-sit-imagepatch verifies it and acts. Customer installs (the vendor's
 # install is woken by Invardia on Invardia's queue). Its three rights (the updater's Sender, the job's Processor + Reader;
@@ -380,7 +390,13 @@ if (-not (Test-SitDryRun)) {
         $sitPrincipals = @{}
         foreach ($i in @(Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.ManagedIdentity/userAssignedIdentities?api-version=2023-01-31" -Auth $auth -All)) { if ("$($i.name)" -like 'id-sit-*' -and $i.properties.principalId) { $sitPrincipals["$($i.properties.principalId)"] = "$($i.name)" } }
         $listed = [System.Collections.Generic.List[object]]::new()
-        foreach ($row in @(Get-SitListedAzureRows -Rights $rights)) {
+        # 1.2.41 review A-L1 (lane l42c): the [when: customer-trust] rows count as listed only while the install setting is set
+        # (ARM read of the secret's metadata, no value) - so a Key Vault Secrets User left over after a failed -Remove of the
+        # setup script is REPORTED. A setting that cannot be read counts as set (no WARN guessed).
+        $ctSetting = Get-SitTrustSetting -ResourceGroupId $rgId -VaultName $VaultName -Auth $auth
+        $ctListed = (-not $ctSetting.Known) -or [bool]$ctSetting.Set
+        if (-not $ctSetting.Known) { Write-SitLog "rights read-back: $($ctSetting.ReadError) - the customer trust rows count as listed" INFO }
+        foreach ($row in @(Get-SitListedAzureRows -Rights $rights -CustomerTrustSet $ctListed)) {
             $p = $ids[$row.Identity].principalId; if (-not $p) { continue }
             try { $rd = Get-RoleDefId $row.Role; foreach ($one in @(Resolve-Scope $row.Scope)) { if ($one) { $listed.Add([pscustomobject]@{ Scope = $one; PrincipalId = $p; RoleDefinitionId = $rd }) } } }
             catch { Write-SitLog "rights read-back: the listed row $($row.Identity) $($row.Role)@$($row.Scope) not resolved ($(("$_" -split "`n")[0])) - an assignment of it would show below" INFO }
@@ -418,5 +434,6 @@ if ($openNow.Count) { Write-SitLog "$($openNow.Count) grant(s) open for the iden
 $outFile = $inst.FactsPath
 # facts other deploys add (Deploy-SitSql: sqlServer / sqlDatabase; Switch-SitStore: store) are kept, never dropped
 if (Test-Path $outFile) { $prev = Get-Content $outFile -Raw | ConvertFrom-Json; foreach ($k in 'sqlServer', 'sqlDatabase', 'store', 'pkgProfilesDeployed', 'costRate', 'pkgMailbox', 'sqlAdminGroupId', 'closedGrants', 'supportLevel', 'sqlLoginWaitSeconds', 'alertFrom', 'alertTo', 'sqlAuditCustomerTarget') { if ($prev.PSObject.Properties[$k]) { $out[$k] = $prev.$k } } }
+$out['supportQuery'] = $supportQueryNow   # PRIVATE-SUPPORT-READ-1 (lane l44a): kept for the SQL and the cloud jobs deploys (Test-SitSupportQueryOn)
 Save-SitInstallFacts -Profile $inst -Facts $out -Depth 5
 Write-SitLog "ScheduleIT base converged; facts written to $($inst.FactsLabel)" OK

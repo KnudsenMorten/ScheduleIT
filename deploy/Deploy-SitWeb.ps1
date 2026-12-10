@@ -272,6 +272,16 @@ Import-Module (Join-Path $repo 'src\ScheduleIT\ScheduleIT.psm1') -Force
 $rpSetting = ConvertTo-SitRightsProfilesSetting -Rights (Get-Content (Join-Path $repo 'deploy\sit-identity-rights.json') -Raw | ConvertFrom-Json) `
     -Deployed @(if ($base.PSObject.Properties['pkgProfilesDeployed']) { $base.pkgProfilesDeployed }) -Rate $(if ($base.PSObject.Properties['costRate']) { $base.costRate })
 $releaseEnv += @(@{ name = 'SIT_RIGHTS_PROFILES'; value = $rpSetting })
+# SECURITY-BASELINE-1 v2 point 2 (Invardia 11bdd108b + e2f00080c; 1.2.44 lane l44b): the app registration's
+# api.requestedAccessTokenVersion decides the sign-in's allowed audiences (step 4) and the portal's own (SIT_ACCESS_TOKEN_VERSION,
+# web/src/TokenCheck.cs): unset / 1 = api://<client id> only; 2 = the bare client id kept, reported. An unreadable value =
+# api://<client id> only (the narrower list; a v2 token would then be refused, never an ID token let in).
+$atvRead = try { (Invoke-SitGraphNewObjectCall -What 'the portal''s token version' -Call { Invoke-SitGraph -Path "applications/$($app.id)?`$select=api" -Auth $auth }).api.requestedAccessTokenVersion }
+           catch { Write-SitLog "the app registration's requestedAccessTokenVersion could not be read ($(("$_" -split "`n")[0])) - allowed audiences: api://$appId only" WARN; $null }
+$audPlan = Get-SitWebAudiencePlan -ClientId $appId -AccessTokenVersion $atvRead
+if ($null -eq $audPlan.Audiences) { Write-SitLog "$($audPlan.Line) - this deploy uses api://$appId only" WARN; $audPlan = Get-SitWebAudiencePlan -ClientId $appId -AccessTokenVersion $null }
+Write-SitLog $audPlan.Line $(if ($audPlan.KeepBare) { 'WARN' } else { 'OK' })
+$releaseEnv += @(@{ name = 'SIT_ACCESS_TOKEN_VERSION'; value = $(if ($audPlan.KeepBare) { '2' } else { '1' }) })
 
 # ---- 3. container app ---------------------------------------------------------------------------------------------
 $appPath = "$rgId/providers/Microsoft.App/containerApps/ca-sit-web"
@@ -319,9 +329,11 @@ $body = @{
 # deploy holds its run-time Key Vault right), else the value the running app holds (listSecrets) - as the app's secret value,
 # mounted at /mnt/customer-trust with SSL_CERT_DIR. id-sit-web holds NO Key Vault right. The updater keeps it in step on
 # every check. Off = nothing added (a PUT without it takes it off). Through the shared helper only (Add-SitTrustLayer).
+# v5 point 14 (helper 1.0.4, lane l42d): the running value is read whenever the app carries the layer, so a value
+# byte-identical to the vault bundle is carried as it is - an expired certificate never blocks the deploy.
 $trust = Get-SitTrustSetting -ResourceGroupId $rgId -VaultName "$(if ($base.PSObject.Properties['keyVault']) { $base.keyVault })" -Auth $auth -ReadValue
 $keepPem = ''
-if ($liveApp -and (Test-SitTrustLiveLayer -Resource $liveApp) -and -not "$($trust.Pem)") {
+if ($liveApp -and (Test-SitTrustLiveLayer -Resource $liveApp)) {
     try { $keepPem = Get-SitTrustSecretValue -Secrets @((Invoke-SitRest -Method POST -Uri "$arm$appPath/listSecrets?api-version=2024-03-01" -Auth $auth).value) }
     catch { Write-SitLog "customer trust layer: the running portal's value could not be read ($(("$_" -split "`n")[0]))" WARN }
 }
@@ -329,7 +341,8 @@ $tl = Add-SitTrustLayer -Body $body -Name 'ca-sit-web' -Setting $trust -KeepPem 
 $body = $tl.Body; Write-SitLog $tl.Line $tl.Level
 # B-L3 (1.2.41 review): the portal carries the layer but no PEM could be read (setting unknown / bundle unreadable AND the
 # running value's listSecrets failed) - the whole PUT would take the layer off (v4 point 12). The step ends NOT DONE here.
-if ($tl.Stop) { throw "NOT DONE: $($tl.Line)" }
+# 1.2.41 review R2-L2 (lane l42c): an installer run stops here too, so the text names it
+if ($tl.Stop) { throw "NOT DONE: $($tl.Line) (an installer run stops at this step: run the installer again then)" }
 Retry409 { Invoke-SitRest -Method PUT -Uri "$arm$appPath`?api-version=2025-01-01" -Body $body -Auth $auth } | Out-Null
 for ($i = 0; $i -lt 60; $i++) { $s = (Invoke-SitRest -Uri "$arm$appPath`?api-version=2025-01-01" -Auth $auth).properties.provisioningState; if ($s -eq 'Succeeded') { break }; if ($s -eq 'Failed') { throw 'ca-sit-web provisioning failed' }; Start-Sleep 5 }
 Write-SitLog "ca-sit-web running image $Tag" OK
@@ -369,7 +382,7 @@ $authBody = @{ properties = @{
     globalValidation = @{ unauthenticatedClientAction = 'RedirectToLoginPage'; redirectToProvider = 'azureactivedirectory' }
     identityProviders = @{ azureActiveDirectory = @{ enabled = $true
         registration = @{ clientId = $appId; clientSecretSettingName = $ficSecret; openIdIssuer = "https://login.microsoftonline.com/$tid/v2.0" }
-        validation = @{ allowedAudiences = @("api://$appId", $appId) }
+        validation = @{ allowedAudiences = @($audPlan.Audiences) }   # SECURITY-BASELINE-1 v2 point 2: api://<client id> only (v2 tokens: + the bare id)
         login = @{ loginParameters = @("scope=openid profile email offline_access api://$appId/$scopeValue", 'prompt=select_account') } } }
     login = @{ cookieExpiration = @{ convention = 'FixedTime'; timeToExpiration = '08:00:00' }
         tokenStore = @{ enabled = $true; azureBlobStorage = @{ blobContainerUri = "https://$($base.storageAccount).blob.core.windows.net/sit-signin-sessions"; managedIdentityResourceId = $web.id } } }
@@ -377,6 +390,8 @@ $authBody = @{ properties = @{
 Retry409 { Invoke-SitRest -Method PUT -Uri "$arm$appPath/authConfigs/current?api-version=2024-10-02-preview" -Body $authBody -Auth $auth } | Out-Null
 $back = Invoke-SitRest -Uri "$arm$appPath/authConfigs/current?api-version=2024-10-02-preview" -Auth $auth
 if (-not $back.properties.platform.enabled) { throw 'built-in sign-in is not on after the write' }
+# the allowed audiences as read back - judged AFTER the revision wait below (a sign-in write is always followed by it)
+$audLeft = @(Get-SitWebAudienceDrift -AuthConfig $back -Audiences $audPlan.Audiences)
 Write-SitLog 'built-in sign-in on (Entra, secretless via id-sit-web, token store via the managed identity)' OK
 # WEBAPP-ONDEMAND-1 point 7 (a lesson from another product): a sign-in write while the revision starts can leave it never pulling.
 # Every run (also a re-run that changed nothing) waits until the latest revision's REPLICAS all run; a revision scaled to
@@ -392,6 +407,9 @@ $wr = Wait-SitWebRevision -Read {
     Invoke-SitRest -Method POST -Uri "$arm$appPath/revisions/$rn/restart?api-version=2024-03-01" -Auth $auth | Out-Null
 }
 Write-SitLog "web app revision: $($wr.reason)" OK
+# SECURITY-BASELINE-1 v2 point 2 (lane l44b): the allowed audiences read back after the sign-in write (checked here, after the wait)
+if ($audLeft.Count -and -not (Test-SitDryRun)) { throw "the sign-in's allowed audiences read back differ: $($audLeft -join '; ')" }
+Write-SitLog "sign-in allowed audiences read back: $($audPlan.Audiences -join ', ')" OK
 
 # ---- 5. role store ------------------------------------------------------------------------------------------------
 # a customer admin's browser install: the same temporary SQL firewall rule as Deploy-SitSql, for this one write (install review H3)

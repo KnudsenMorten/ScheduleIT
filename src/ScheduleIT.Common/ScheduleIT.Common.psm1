@@ -1565,4 +1565,6 @@ Export-ModuleMember -Function Get-SitStatsAsyncStatement
 Export-ModuleMember -Function Get-SitTrustHelperVersion, Get-SitTrustStateBlobName, Get-SitTrustSecretUrl, Get-SitTrustRoute, Get-SitTrustSetting, Get-SitTrustSecretValue, ConvertTo-SitTrustProperties, Add-SitTrustLayer,
     Test-SitTrustLiveLayer, Sync-SitTrustValuePart, Get-SitTrustText, Get-SitTrustUnreadableReason, Get-SitTrustResourceNames, New-SitTrustState, Invoke-SitTrustCheck, Get-SitTrustStage, Get-SitTrustAlerts, Test-SitTrustAlertKeep, ConvertTo-SitTrustUtc, Format-SitTrustUtc, Test-SitTrustRecordFresh, ConvertTo-SitHeartbeatTrustLayer, Get-SitTrustOptionalState,
     Get-SitTrustNoDecryptList, Test-SitHostCustomerTrust, Get-SitTrustPassEnv,
-    Test-CustomerTrustPem, Update-CustomerTrustTemplate, Test-CustomerTrustMounted, Get-CustomerTrustValueHash, Get-CustomerTrustHeartbeat, Get-CustomerTrustConstant, Get-CustomerTrustThumbprint
+    ConvertFrom-SitTrustRestError, Get-SitTrustReadState, Test-SitTrustPropsCarry, Remove-SitTrustPartLayer, Get-SitTrustRemovalMarker, Get-SitTrustItemRights,
+    Test-CustomerTrustPem, Update-CustomerTrustTemplate, Test-CustomerTrustMounted, Get-CustomerTrustValueHash, Get-CustomerTrustHeartbeat, Get-CustomerTrustConstant, Get-CustomerTrustThumbprint,
+    Get-CustomerTrustReadState, Get-CustomerTrustRemovalTagName, Update-CustomerTrustRemovalTag, Test-CustomerTrustRemovalTag, Get-CustomerTrustUpdaterDecision
