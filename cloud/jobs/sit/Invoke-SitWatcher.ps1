@@ -708,6 +708,14 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             # HEARTBEAT-SCHEMA-1: every step's detail redacted (ConvertTo-SitRedactedText) - the live-rights steps carry read errors
             foreach ($s in @($setupSteps)) { if ($s -is [System.Collections.IDictionary] -and $s.Contains('detail') -and $s.detail) { $s.detail = ConvertTo-SitRedactedText "$($s.detail)" } }
             $hb.setupSteps = $setupSteps
+            # TELEMETRY-SAME-1 (1.2.47, lane l47d; Invardia: the key is live in the wire contract): the last image patch's clean-up
+            # totals as Update.imagePrune (Get-SitHeartbeatImagePrune), read as the running images above - from what the updater
+            # recorded (releases/imagepatch-state.json). No state / no totals = nothing is set; a read that fails = left out.
+            try {
+                $ipb = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Auth $auth
+                $ipKey = Get-SitHeartbeatImagePrune -State $(if ($ipb -and $ipb.Content) { $ipb.Content | ConvertFrom-Json -AsHashtable } else { $null })
+                if ($ipKey) { $hb.Update.imagePrune = $ipKey }
+            } catch { Write-SitLog "uplink: the image prune totals could not be read ($(("$_" -split "`n")[0])) - left out" WARN }
             # SIZING-1 + WEBAPP-ONDEMAND-1 point 4: the Sizing block on EVERY heartbeat (the owner: at least daily), as the last
             # deploy set and read it (SIT_SIZING, Deploy-SitCloudJobs); a block that cannot be read is left out, never guessed
             if ($env:SIT_SIZING) { try { $hb.Sizing = $env:SIT_SIZING | ConvertFrom-Json -AsHashtable } catch { Write-SitLog "uplink: SIT_SIZING is not JSON - Sizing left out" WARN } }

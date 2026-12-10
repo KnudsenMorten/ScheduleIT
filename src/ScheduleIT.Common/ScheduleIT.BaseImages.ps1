@@ -142,14 +142,20 @@ function Get-SitComponentPart {
 }
 function New-SitRunningImages {
     <# Pure. The heartbeat's Update.runningImages (1.2.31 (n)) in EXACTLY the shape Invardia's validator takes (heartbeatstate.ts
-       SEC-LANE-1, a closed object - an unknown key would drop the whole field): per component { component (the job / app
-       name), repo (the install's image repository, e.g. sit-jobs - the field allows no ':' so the tag is not in it), digest
-       (the Microsoft BASE image's digest the component's image was BUILT from), dotnet (that base image's .NET runtime
-       version, from the one table), readUtc (the time the record was written) }.
+       SEC-LANE-1 + IMAGE-NO-VERSION-1, a closed object - an unknown key would drop the whole field): per component
+       { component (the job / app name), repo (the install's image repository, e.g. sit-jobs - the field allows no ':' so
+       the tag is not in it), digest (the RUNNING image's own manifest digest in the install's registry), dotnet (the base
+       image's .NET runtime version, from the one table), readUtc (the time the record was written), baseRepo
+       ('mcr.microsoft.com/<repo>:<tag>' of the Microsoft base, from the one table), baseDigest (the Microsoft BASE image's
+       digest the component's image was BUILT from) }.
+       RING0-REAL-IMAGES-1 (b) (1.2.47, lane l47d; Invardia 2026-12-10): `digest` was the BASE digest until 1.2.46 - wrong;
+       it is now the running image's manifest digest (the record's `digest`, resolved by caj-sit-updater from the install's
+       own registry for the record's tag: Set-SitRunningDigests), sent ONLY while it belongs to the record's current tag
+       (digestTag = tag); the base moved to baseRepo / baseDigest. The tag itself has no key in Invardia's closed item.
        1.2.31 review M1: ONLY from what the writers of the images RECORDED (-Records = releases/running-images.json
-       .components: name -> { repo; tag; base; recordedUtc; by } - Merge-SitImageRecords keeps the newest per component),
-       never from the release's Dockerfile pins: at a customer the images change only at a deploy and by caj-sit-imagepatch.
-       A component with no record, or whose record names no base digest (an image set without a known build), is LEFT OUT.
+       .components: name -> { repo; tag; base; recordedUtc; by [; digest; digestTag] } - Merge-SitImageRecords keeps the
+       newest per component), never from the release's Dockerfile pins: at a customer the images change only at a deploy
+       and by caj-sit-imagepatch. A component whose record names neither a base nor a running digest is LEFT OUT.
        -Components: the components to report (the watcher's list); empty = every recorded one. Unique, sorted, at most 40. #>
     param([string[]]$Components = @(), $Records = @{}, [hashtable]$Versions = $script:SitBaseImageVersions)
     $rec = @{}
@@ -164,13 +170,20 @@ function New-SitRunningImages {
         $r = $rec[$c]
         $g = { param($k) if ($r -is [System.Collections.IDictionary]) { "$($r[$k])" } elseif ($r.PSObject.Properties[$k]) { "$($r.$k)" } else { '' } }
         $base = & $g 'base'; $repo = & $g 'repo'
-        if ($base -notmatch '^sha256:[0-9a-f]{64}$' -or $repo -notmatch '^[a-z0-9][a-z0-9._/-]{0,79}$') { continue }
+        $baseOk = $base -cmatch '^sha256:[0-9a-f]{64}$'
+        # the running digest counts only while it was read for the record's CURRENT tag (a newer record = read again)
+        $run = & $g 'digest'
+        $runOk = $run -cmatch '^sha256:[0-9a-f]{64}$' -and "$(& $g 'tag')" -and [string]::Equals((& $g 'digestTag'), (& $g 'tag'), [StringComparison]::Ordinal)
+        if ((-not $baseOk -and -not $runOk) -or $repo -notmatch '^[a-z0-9][a-z0-9._/-]{0,79}$') { continue }
         $t = ConvertTo-SitRecordTime (& $g 'recordedUtc')
         if (-not $t) { continue }
-        $i = [ordered]@{ component = $c; repo = $repo; digest = $base }
-        $v = $Versions[$base]
+        $i = [ordered]@{ component = $c; repo = $repo }
+        if ($runOk) { $i.digest = $run }
+        $v = if ($baseOk) { $Versions[$base] } else { $null }
         if ($v -and "$($v.dotnet)" -match '^[0-9A-Za-z.+-]{1,50}$') { $i.dotnet = "$($v.dotnet)" }
         $i.readUtc = $t.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        if ($v -and "$($v.image)" -match '^[a-z0-9][a-z0-9._/-]{0,150}(:[A-Za-z0-9._-]{1,128})?$') { $i.baseRepo = "mcr.microsoft.com/$($v.image)" }
+        if ($baseOk) { $i.baseDigest = $base }
         $i
     }
     @($items | Select-Object -First 40)
@@ -301,6 +314,73 @@ function Update-SitImageRecordBlob {
         $m = Merge-SitImageRecords -State $cur -Records $Records
         if (-not $m.Changed) { return @{ Changed = $false; State = $m.State } }
         try { & $Write ($m.State | ConvertTo-Json -Depth 6 -Compress) $(if ($b) { $b.ETag } else { '' }); return @{ Changed = $true; State = $m.State } }
+        catch { if ($i -ge 3) { throw } }
+    }
+}
+# ---- RING0-REAL-IMAGES-1 (b) (1.2.47, lane l47d; Invardia 2026-12-10): the RUNNING image's own digest per component. The
+# writers record repo + tag (+ the base); caj-sit-updater reads the manifest digest of <repo>:<tag> from the install's OWN
+# registry (Invoke-SitAcrRead, its AcrPull - no new right) and keeps it on the record as digest + digestTag, so the
+# heartbeat's runningImages.digest is what RUNS (until 1.2.46 it was the base digest). A record replaced by a newer tag
+# carries no digest (Merge-SitImageRecords writes the writer's fields only) and is read again.
+function Select-SitRunningDigestDue {
+    <# Pure. The components of -State (running-images.json: @{ components = @{ name = record } }) whose running digest is
+       not known for their CURRENT tag -> @( @{ Component; Repo; Tag } ), sorted by name. A record without a usable tag (an
+       image set by -SkipBuild, or a digest reference) is left out. #>
+    param($State)
+    $get = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o -and $o.PSObject.Properties[$k]) { $o.$k } else { $null } }
+    $src = & $get $State 'components'
+    $names = [string[]]@(if ($src -is [System.Collections.IDictionary]) { @($src.Keys) } elseif ($src) { @($src.PSObject.Properties.Name) })
+    [Array]::Sort($names, [StringComparer]::Ordinal)   # ordinal: the same order on every machine and culture
+    @(foreach ($n in $names) {
+            $r = & $get $src $n
+            $repo = "$(& $get $r 'repo')"; $tag = "$(& $get $r 'tag')"
+            if ($repo -cnotmatch '^[a-z0-9][a-z0-9._/-]{0,79}$' -or $tag -cnotmatch '^[A-Za-z0-9._-]{1,128}$') { continue }
+            if ("$(& $get $r 'digest')" -cmatch '^sha256:[0-9a-f]{64}$' -and "$(& $get $r 'digestTag')" -ceq $tag) { continue }
+            [pscustomobject]@{ Component = "$n"; Repo = $repo; Tag = $tag }
+        })
+}
+function Set-SitRunningDigests {
+    <# The running digests of -State's due components (Select-SitRunningDigestDue) through -Resolve (param($Repo, $Tag) ->
+       'sha256:<64 hex>', the install's own registry; tests pass a fake), ONE read per repo:tag. A read that fails or answers
+       no digest leaves that component as it was (a WARN line; the next run reads again) - never a guessed digest.
+       -> @{ State; Changed; Lines (@{ Text; Level }) } #>
+    param($State, [Parameter(Mandatory)][scriptblock]$Resolve)
+    $get = { param($o, $k) if ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o -and $o.PSObject.Properties[$k]) { $o.$k } else { $null } }
+    $comps = [ordered]@{}
+    $src = & $get $State 'components'
+    if ($src -is [System.Collections.IDictionary]) { foreach ($k in $src.Keys) { $comps["$k"] = $src[$k] } } elseif ($src) { foreach ($p in $src.PSObject.Properties) { $comps[$p.Name] = $p.Value } }
+    $due = @(Select-SitRunningDigestDue -State @{ components = $comps })
+    $cache = @{}; $lines = [System.Collections.Generic.List[object]]::new(); $changed = $false
+    foreach ($d in $due) {
+        $key = "$($d.Repo):$($d.Tag)"
+        if (-not $cache.ContainsKey($key)) {
+            $cache[$key] = try { "$(& $Resolve $d.Repo $d.Tag)".Trim() } catch { $lines.Add(@{ Text = "running image digest: $key could not be read ($((("$($_.Exception.Message)" -split "`n")[0]))) - the next run reads again"; Level = 'WARN' }); '' }
+        }
+        $dig = $cache[$key]
+        if ($dig -cnotmatch '^sha256:[0-9a-f]{64}$') { continue }
+        $old = $comps[$d.Component]; $n = [ordered]@{}
+        if ($old -is [System.Collections.IDictionary]) { foreach ($k in $old.Keys) { $n["$k"] = $old[$k] } } else { foreach ($p in $old.PSObject.Properties) { $n[$p.Name] = $p.Value } }
+        $n.digest = $dig; $n.digestTag = $d.Tag
+        $comps[$d.Component] = $n; $changed = $true
+    }
+    if ($changed) { $lines.Add(@{ Text = "running image digests read: $(@($due | Where-Object { "$($cache["$($_.Repo):$($_.Tag)"])" -cmatch '^sha256:' } | ForEach-Object { "$($_.Component) $($_.Repo):$($_.Tag) $($cache["$($_.Repo):$($_.Tag)"].Substring(0, 19))" }) -join '; ')"; Level = 'OK' }) }
+    @{ State = [ordered]@{ components = $comps }; Changed = $changed; Lines = @($lines) }
+}
+function Update-SitRunningDigestBlob {
+    <# Read releases/running-images.json, add the running digests (Set-SitRunningDigests), write it back only when it changed,
+       with the read ETag (a concurrent writer -> read again, at most 3 tries) - the pattern of Update-SitImageRecordBlob.
+       Seams: -Read (-> @{ Content; ETag } or $null), -Write (param($Text, $ETag) -> throws on a lost race). -> @{ Changed;
+       State; Lines } #>
+    param([string]$Account, [hashtable]$Auth = @{ Kind = 'Auto' }, [Parameter(Mandatory)][scriptblock]$Resolve, [scriptblock]$Read, [scriptblock]$Write)
+    if (-not $Read) { $Read = { Get-SitBlob -Account $Account -Container releases -Name $script:SitImageRecordBlob -Auth $Auth } }
+    if (-not $Write) { $Write = { param($Text, $ETag) Set-SitBlob -Account $Account -Container releases -Name $script:SitImageRecordBlob -Content $Text -IfMatch $ETag -Auth $Auth | Out-Null } }
+    for ($i = 1; ; $i++) {
+        $b = & $Read
+        if (-not $b -or -not $b.Content) { return @{ Changed = $false; State = $null; Lines = @() } }   # no record yet: nothing to read
+        $cur = try { $b.Content | ConvertFrom-Json -AsHashtable } catch { $null }
+        $m = Set-SitRunningDigests -State $cur -Resolve $Resolve
+        if (-not $m.Changed) { return @{ Changed = $false; State = $m.State; Lines = $m.Lines } }
+        try { & $Write ($m.State | ConvertTo-Json -Depth 6 -Compress) "$($b.ETag)"; return @{ Changed = $true; State = $m.State; Lines = $m.Lines } }
         catch { if ($i -ge 3) { throw } }
     }
 }

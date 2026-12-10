@@ -1552,6 +1552,8 @@ Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Inv
 # 1.2.33 (l33e): the proof by layers (ScheduleIT.BaseImages.ps1) - its own statement, so the list above stays as it is
 Export-ModuleMember -Function Test-SitLayerPrefix, Select-SitPlatformManifest, Read-SitImageLayers, Get-SitLayerProofCandidates, Find-SitLayerBase, Select-SitLayerProofDue,
     Test-SitOwnRegistry, Split-SitImageRef, Invoke-SitLayerProof, Invoke-SitAcrRead
+# 1.2.47 (RING0-REAL-IMAGES-1 (b), lane l47d): the running image's own manifest digest per component (ScheduleIT.BaseImages.ps1)
+Export-ModuleMember -Function Select-SitRunningDigestDue, Set-SitRunningDigests, Update-SitRunningDigestBlob
 # 1.2.37 (SEC-LANGUAGE-1 part 1): an image update as a person reads it (ScheduleIT.BaseImages.ps1)
 Export-ModuleMember -Function Find-SitFourPartNumber, Get-SitImageDiffDigests, Get-SitImageUpdateName, Get-SitImageUpdateLabel
 # lane l38d (IMAGE-PRUNE amended 2026-12-08): unlock-then-delete of a locked item the rule may delete, the per-repository counts

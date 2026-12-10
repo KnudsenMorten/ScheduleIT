@@ -15,8 +15,13 @@
     4. only the one request shape is accepted (ConvertFrom-SitSupportRequest): open or close, a reason, who, when (at
        most 15 minutes old). The request names no principal and no level - the procedures read both from the database,
        where only the updater writes them, so a request can never exceed the customer's level.
-    5. open / close run the signed procedure, which adds or removes the role in the same transaction as its marker and
+    5. (1.2.47, framework SUPPORT-CHANGE-SIGNED-1 v1, owner decision 500b88c4) an OPEN is an application change request: it
+       runs only on Invardia's signature, verified here (Test-SitSupportChangeSigned). The signer is not live, so every open
+       is REFUSED with the fixed reason code 'unsignedChange', audited, and nothing changes in SQL. A CLOSE only removes
+       access: it runs unsigned and audited.
+    6. open / close run the signed procedure, which adds or removes the role in the same transaction as its marker and
        reads it back; the result and every refusal are audited (sit.audit, framework AUDIT-1 shape) and logged.
+    Steps 3-6 are Invoke-SitSupportMessage (src/ScheduleIT/ScheduleIT.Support.ps1), tested with a fake SQL and audit.
   Environment: SIT_STORAGE, SIT_SUPPORT_QUEUE (sit-support), SIT_SQL, AZURE_CLIENT_ID.
 #>
 $ErrorActionPreference = 'Stop'
@@ -44,40 +49,19 @@ $m = Receive-SitQueueMessage -Account $acct -Queue $queue -VisibilitySec 120 -Au
 if (-not $m) { Write-SitLog 'no support request waiting' OK; exit 0 }
 Remove-SitQueueMessage -Account $acct -Queue $queue -Message $m -Auth $auth
 
-# 3. the customer's level FIRST (Invardia 2026-12-04): none refuses every request, whatever it says
+# 3. the customer's level, read BEFORE anything is decided (Invardia 2026-12-04: none refuses every request, whatever it says)
 $level = "$(@(Invoke-SitSql -Auth $auth -Query 'EXEC sitsupport.usp_SupportLevel')[0].level)"
-$no = Get-SitSupportVerdict -Level $level -Action $null
-if ($no) {
-    Write-SupportAudit 'support.refused' '' '' '' 'refused' $no $m.MessageId
-    Write-SitLog "support request $($m.MessageId) $no" ERROR
+# 4. the decision (Invoke-SitSupportMessage, src/ScheduleIT/ScheduleIT.Support.ps1): the level, the one shape, the level for
+#    the action, Invardia's signature on an OPEN (SUPPORT-CHANGE-SIGNED-1, 1.2.47: refused 'unsignedChange' until the signer is
+#    live - nothing changes in SQL), then the signed procedure, whose own read-back throws when the role did not change. A
+#    CLOSE only removes access and runs unsigned. Every refusal and every result is audited.
+$r = Invoke-SitSupportMessage -Text $m.Text -Level $level -Message $m `
+    -Sql { param($Query, $Parameters) @(Invoke-SitSql -Auth $auth -Query $Query -Parameters $Parameters) } `
+    -Audit { param($Action, $Reason, $OpenedBy, $Ticket, $Outcome, $Why) Write-SupportAudit $Action $Reason $OpenedBy $Ticket $Outcome $Why $m.MessageId }
+if (-not $r.Ok) {
+    Write-SitLog "support request $($m.MessageId)$(if ($r.Action) { " ($($r.Action))" }) refused: $($r.Why)" ERROR
     exit 1
 }
-# 4. the one shape, or refused
-try { $req = ConvertFrom-SitSupportRequest -Text $m.Text }
-catch {
-    $why = ($_.Exception.Message -split "`n")[0]
-    Write-SupportAudit 'support.refused' '' '' '' 'refused' $why $m.MessageId
-    Write-SitLog "support request $($m.MessageId) $why" ERROR
-    exit 1
-}
-
-$no = Get-SitSupportVerdict -Level $level -Action $req.Action
-if ($no) {
-    Write-SupportAudit "support.request.$($req.Action)" $req.Reason $req.OpenedBy $req.Ticket 'refused' $no $m.MessageId
-    Write-SitLog "support $($req.Action) $no" ERROR
-    exit 1
-}
-# 5. open / close through the signed procedure; its own read-back throws when the role did not change
-try {
-    $call = Get-SitSupportCall -Request $req   # an open without a ticket is refused here (no session, no ticket = no admin)
-    $rows = @(Invoke-SitSql -Auth $auth -Query $call.Query -Parameters $call.Parameters)
-    Write-SupportAudit "support.request.$($req.Action)" $req.Reason $req.OpenedBy $req.Ticket 'ok' '' $m.MessageId
-    if ($req.Action -eq 'open') { Write-SitLog "support session open for $($req.OpenedBy) until $(@($rows)[0].untilUtc) UTC ($($req.Reason))" OK }
-    else { Write-SitLog "support session closed and read back ($(@($rows)[0].closed) closed) for $($req.OpenedBy)" OK }
-} catch {
-    $why = ($_.Exception.Message -split "`n")[0]
-    Write-SupportAudit "support.request.$($req.Action)" $req.Reason $req.OpenedBy $req.Ticket 'refused' $why $m.MessageId
-    Write-SitLog "support $($req.Action) refused: $why" ERROR
-    exit 1
-}
+if ($r.Action -eq 'open') { Write-SitLog "support session open for $($r.Request.OpenedBy) until $(@($r.Rows)[0].untilUtc) UTC ($($r.Request.Reason))" OK }
+else { Write-SitLog "support session closed and read back ($(@($r.Rows)[0].closed) closed) for $($r.Request.OpenedBy)" OK }
 exit 0

@@ -7,7 +7,7 @@
     {
       "name": "run.recent",
       "view": "v_runs",
-      "viewSha256": "98e794e1788aaf642c9ffd19008dab7ba82d79e4865ea466cc3145d3a0cf3956",
+      "viewSha256": "bac78a5d8ed6482ab6658e0e5a79fd2f8f35a6f1af5f0db12a8aa443ed08fc45",
       "columns": [
         "RunId",
         "Day",
@@ -62,7 +62,7 @@
     {
       "name": "run.steps",
       "view": "v_run_steps",
-      "viewSha256": "d89f793be7962636c1fd7510586a0f67266fd36ceac9947ba609b2eedde3ff73",
+      "viewSha256": "6d00dabb1d0842a79565d5f4693d2390aa700fa4198b3fbc9774f10eed696849",
       "columns": [
         "RunId",
         "JobId",
@@ -265,7 +265,7 @@
     {
       "name": "alert.list",
       "view": "v_alerts",
-      "viewSha256": "0bdba2f1ec3dd254ababc1e3c9f440d547ea7765d306660f4cbefc94826dad9c",
+      "viewSha256": "11693ceb886244ec020e0ea8a484482c5617c25befcf8286d489cef072e31db2",
       "columns": [
         "RowType",
         "AlertKey",

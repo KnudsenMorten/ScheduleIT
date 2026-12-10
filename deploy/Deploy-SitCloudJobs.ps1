@@ -36,6 +36,11 @@ $arm = 'https://management.azure.com'
 $rgId = "/subscriptions/$($base.subscriptionId)/resourceGroups/$($base.resourceGroup)"
 $acrName = $base.registry.Split('.')[0]
 $acrId = "$rgId/providers/Microsoft.ContainerRegistry/registries/$acrName"
+$script:SitScopeRemoved = @()   # the container jobs this run deleted and read back as gone (B-L4: the scope check never counts them)
+# 1.2.45 review A-L2 (lane l47b): -PatchJobFollows is the INSTALLER's promise that Deploy-SitImagePatchJob runs right after this
+# step; given by hand nothing follows, so the deferred scope findings would stay - said loudly, with the step to run
+$byHandFollows = $PatchJobFollows -and -not (Test-SitCalledByInstaller)
+if ($byHandFollows) { Write-SitLog "-PatchJobFollows was given outside the installer (support\Install-ScheduleIT.ps1): this run defers the image patch job's env findings to a step that will NOT run by itself - run deploy\Deploy-SitImagePatchJob.ps1 -Install $($inst.Name) right after it$(if ($inst.Kind -eq 'internal') { ' (the internal install ignores the switch: its scope check stays a hard stop)' })" WARN }
 
 $deployAuth = Get-SitInstallAuth -Profile $inst -Reason $Reason
 $auth = $deployAuth.Auth
@@ -356,6 +361,14 @@ if (@($rightsDoc.roles | Where-Object role -eq 'support-read').Count) {
     # exists and read back as gone - an 'off' install never keeps a job its queue could still wake
     $sqJob = Remove-SitSupportQueryJob -Auth $auth -JobId "$rgId/providers/Microsoft.App/jobs/caj-sit-support-query"
     Write-SitLog "support-query off: caj-sit-support-query $(if ($sqJob -eq 'removed') { 'deleted (read back)' } else { 'is not there' })" OK
+    # 1.2.45 review B-L3 (lane l47b): ... and what the read path left: id-sit-support-read's AcrPull and every right on its queue
+    # (read back), then the queue sit-support-query itself - kept only when that is not safe yet, and said so (a customer
+    # install only: the internal install never has the read path)
+    if ($sqJob -eq 'removed') { $script:SitScopeRemoved = @('caj-sit-support-query') }   # B-L4: the scope check below never counts it
+    if ($inst.Kind -ne 'internal') {
+        foreach ($l in @(Remove-SitSupportReadLeftovers -Auth $auth -ResourceGroupId $rgId -AcrId $acrId -JobId "$rgId/providers/Microsoft.App/jobs/caj-sit-support-query" `
+                -QueueId "$rgId/providers/Microsoft.Storage/storageAccounts/$($base.storageAccount)/queueServices/default/queues/sit-support-query")) { Write-SitLog $l $(if ($l -match 'KEPT') { 'WARN' } else { 'OK' }) }
+    }
 }
 # the events job (framework EVENTS-WAKE-1; Invardia 2026-11-30): EVENT-triggered by Invardia's doorbell on ITS queue account
 # (its queue on Invardia's queue account, deploy\internal\SitInternalInstall.ps1; Invardia grants this job's identity Processor + Reader on that queue only),
@@ -635,12 +648,16 @@ if ($inst.Kind -ne 'internal') {
 # that step writes (a job that runs our image outside the rights file, ...) still stops now. The internal install, and a run
 # by hand, keep the full hard stop.
 $deferred = @()
+# B-L4 (1.2.45 review, lane l47b): a job this run deleted (supportQuery on -> off) is never counted, also while the resource
+# group's list still shows it
+$scopeGone = @($script:SitScopeRemoved | Where-Object { $_ })
 if ($PatchJobFollows -and $inst.Kind -ne 'internal') {
-    $sp = Test-SitPatchScopeLive -Auth $auth -Repo $repo -Install $inst -Split
+    $sp = Test-SitPatchScopeLive -Auth $auth -Repo $repo -Install $inst -Split -Removed $scopeGone
     $scope = @($sp.Stop); $deferred = @($sp.Deferred)
     $deferred | ForEach-Object { Write-SitLog "PATCH SCOPE (the image patch job step that follows re-writes caj-sit-imagepatch's env from the rights file and checks the scope again): $_" WARN }
 }
-else { $scope = @(Test-SitPatchScopeLive -Auth $auth -Repo $repo -Install $inst) }
+else { $scope = @(Test-SitPatchScopeLive -Auth $auth -Repo $repo -Install $inst -Removed $scopeGone) }
 if ($scope.Count) { $scope | ForEach-Object { Write-SitLog "PATCH SCOPE: $_" ERROR }; throw "the jobs deployed, but the image patch's scope is NOT in step ($($scope.Count) finding(s)) - run deploy\Deploy-SitImagePatchJob.ps1 -Install $($inst.Name) -SkipBuild -Tag <its tag> (after Deploy-ScheduleITBase if the rights file changed)" }
-if ($deferred.Count) { Write-SitLog "patch scope: $($deferred.Count) finding(s) left to the image patch job step that follows (its env only); nothing else to fix" OK }
+if ($deferred.Count -and $byHandFollows) { Write-SitLog "patch scope: $($deferred.Count) finding(s) left to the image patch job step - this run is NOT the installer, so nothing follows by itself: run deploy\Deploy-SitImagePatchJob.ps1 -Install $($inst.Name) now (A-L2)" WARN }
+elseif ($deferred.Count) { Write-SitLog "patch scope: $($deferred.Count) finding(s) left to the image patch job step that follows (its env only); nothing else to fix" OK }
 else { Write-SitLog 'patch scope OK: caj-sit-imagepatch covers every job and app that runs our images' OK }

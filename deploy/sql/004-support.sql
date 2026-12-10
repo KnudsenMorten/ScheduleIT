@@ -227,7 +227,9 @@ GO
 --   * a support session is open (an open, unexpired marker in support_grants - so the app is db_owner only now: the
 --     procedure takes NO new right, and no role is granted EXECUTE on it);
 --   * a ticket (letters, digits, -; the session's own ticket when the session has one) and a reason (3-200);
---   * the setting is on the list, and its value passes the same checks the portal's save applies.
+--   * the setting is on the list, and its value passes the same checks the portal's save applies;
+--   * (1.2.47) Invardia's signature on the request (SUPPORT-CHANGE-SIGNED-1) - not live yet, so every such call is refused
+--     'unsignedChange' and nothing is written or queued (below, before the write).
 -- Through the normal save path: the two portal settings are written to sit.settings exactly as the portal writes them
 -- (the same row, the same canonical text: web/src/AlertLevel.cs Format, web/src/NumberFormat.cs Choices); maintenance
 -- windows and holiday calendars are queued as the SAME command the portal queues (sit.commands, edit set-maintenance /
@@ -415,6 +417,15 @@ BEGIN
         WHERE x.n <> N'' ORDER BY (SELECT MAX(hb) FROM a WHERE a.n = x.n) DESC, x.n;
         IF @host IS NULL SET @why = N'no active ScheduleIT server to apply the change - add or resume a server first';
     END
+    -- SUPPORT-CHANGE-SIGNED-1 v1 (framework; owner decision 500b88c4, 2026-12-10, option A; SECURITY-BASELINE-1 v3 point 2,
+    -- 1.2.47): this call is an APPLICATION change request - the Support app has no ID token, so its own token proves only
+    -- "the Support app called". It may change a setting only on Invardia's signature, verified by ScheduleIT itself, and the
+    -- signer is not live: so EVERY call that passed the checks above is refused here with the fixed reason code, audited, and
+    -- nothing is written or queued. (A request with a defect is refused by that defect first - nothing is written either way.)
+    -- The write path below stays for the verifier: when the support-change key is pinned, a signed request is checked here
+    -- and its nonce recorded in the SAME transaction as the change. The PowerShell twin of the text: Get-SitSupportUnsignedReason.
+    IF @why IS NULL
+        SET @why = N'unsignedChange: an application change request needs Invardia''s signature (SUPPORT-CHANGE-SIGNED-1); the signer is not live';
 
     DECLARE @actor nvarchar(200) = LEFT(COALESCE(@by, @gBy, USER_NAME(), N'Invardia support'), 200);
     IF @why IS NOT NULL

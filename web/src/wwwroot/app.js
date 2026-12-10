@@ -2574,16 +2574,26 @@ function ssEnhance(sel) {
   };
   // PEOPLE-SEARCH-1 (1.2.21): GET /api/directory/people searches ScheduleIT's own store (no Graph call from the portal).
   // While the engine looks a name up ("about a minute") the field asks again every 15 s, at most 6 times; the server's
-  // note (looking it up / not granted yet / could not search) is shown in the list, never read as "nobody found"
+  // note (looking it up / not granted yet / could not search) is shown in the list, never read as "nobody found".
+  // WIZARD-1 v2 (1.2.47): a MAIL field (data-ss-value="mail": recipients, sender mailbox, mail check mailbox) takes the
+  // person's MAIL address (a shared mailbox is a user object too) and offers only people with one; a person field takes
+  // the sign-in address (UPN). data-ss-not: addresses the field must never offer (the mail check: the sender, recipients).
   const ssRemote = async (t, n) => {
     if (sel._rq !== t) return;   // the person typed on
     try {
       const r = await api(sel.dataset.ssRemote + '?q=' + encodeURIComponent(t));
       if (sel._rq !== t) return;
-      for (const p of r.people || []) { const v = p.upn || p.mail; if (v && !opts().some(o => o.value === v)) sel.add(new Option(p.name ? `${p.name} - ${v}` : v, v)); }
+      const not = new Set(String(sel.dataset.ssNot || '').toLowerCase().split(',').filter(Boolean));
+      for (const p of r.people || []) {
+        const v = sel.dataset.ssValue === 'mail' ? p.mail : (p.upn || p.mail);
+        if (!v || not.has(v.toLowerCase())) continue;
+        const o = opts().find(x => x.value.toLowerCase() === v.toLowerCase());
+        if (!o) sel.add(new Option(p.name ? `${p.name} - ${v}` : v, v));
+        else if (p.name && o.text === o.value) { o.value = o.value; o.text = `${p.name} - ${o.value}`; }   // a known address gets its name (value pinned first: an <option> without one reads its text)
+      }
       sel._note = r.note || '';
       if (r.lookupPending && n < 6) sel._rt = setTimeout(() => ssRemote(t, n + 1), 15000);
-      else if (r.lookupPending) sel._note = 'The directory has not answered yet - type the sign-in address, or try again in a minute.';
+      else if (r.lookupPending) sel._note = `The directory has not answered yet - type the ${sel.dataset.ssValue === 'mail' ? 'mail' : 'sign-in'} address, or try again in a minute.`;
     } catch (e) { if (sel._rq === t) sel._note = e.message; }
     if (document.activeElement === q) draw();
   };
@@ -2647,7 +2657,11 @@ function knownMail(extra = []) {
   if (S.me?.upn) s.add(S.me.upn);
   return [...s].sort();
 }
-const mailSelect = (id, cur, dis = '', attrs = '') => `<select id="${id}" multiple data-ss="new" data-ss-ph="Search addresses, or type one" ${dis} ${attrs}>${knownMail(cur).map(m => `<option value="${esc(m)}" ${cur.includes(m) ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>`;
+// WIZARD-1 v2 (framework, owner 2026-12-10 "a framework design requirement that i can use dropdown to select people";
+// 1.2.47): EVERY person / mail field searches the directory store by name (PEOPLE-SEARCH-1) and still takes a typed
+// address. A mail field's value is the person's MAIL address. web/tests/PeoplePickerTests.cs lists every such field.
+const MAIL_PICK = 'data-ss-remote="/api/directory/people" data-ss-value="mail"';
+const mailSelect = (id, cur, dis = '', attrs = '') => `<select id="${id}" multiple data-ss="new" ${MAIL_PICK} data-ss-ph="Type a name to search, or name@company.com" ${dis} ${attrs}>${knownMail(cur).map(m => `<option value="${esc(m)}" ${cur.includes(m) ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>`;
 // the people ScheduleIT knows (its users, and who made a change in the last 3 months) - SuperAdmin reads only
 async function loadPeople() {
   const known = new Set(S.people || []); let rows = [];
@@ -2664,7 +2678,7 @@ const personSelect = (id, rows = []) => `<select id="${id}" data-ss="new" data-s
 // and Get Started's Alerts step show the same fields and save the same rows; the watcher uses them from its next run.
 function alertMailFields(p, m, dis = '') {
   const froms = [...new Set([m.from, m.installFrom].filter(Boolean))];
-  return `<div class="form"><label for="${p}-from">Sender mailbox</label><div><select id="${p}-from" data-ss="new" data-ss-ph="The shared mailbox ScheduleIT sends from" ${dis}>${froms.map(x => `<option ${x === m.from ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
+  return `<div class="form"><label for="${p}-from">Sender mailbox</label><div><select id="${p}-from" data-ss="new" ${MAIL_PICK} data-ss-ph="Type the shared mailbox's name to search, or its address" ${dis}>${froms.map(x => `<option ${x === m.from ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
       <div class="hint">Exchange lets ScheduleIT send from this one mailbox only (${esc(MAILCHECK[m.mailScope] || MAILCHECK['not-verified'])}). A new sender can be saved only once that check has passed, and it is used only after the next check has passed for it too.</div></div>
     <label for="${p}-to">Alert recipients</label><div>${mailSelect(`${p}-to`, m.to || [], dis)}<div class="hint">Who gets every alert${m.source === 'install' ? ' (today: the values given at install)' : ''}. A change reaches the watcher at its next run, within 5 minutes.</div></div>
     <span></span><div>${m.status ? `<span class="warnbox">${esc(m.status)}</span> ` : ''}${infoBtn('alertMail')}</div></div>`;
@@ -2677,7 +2691,7 @@ const MAILCHECK = { verified: 'the last check passed', failed: 'the last check f
 function mailProbeField(p, m, dis = '') {
   const not = new Set([m.from, m.installFrom, m.scopeFrom, ...(m.to || [])].filter(Boolean).map(x => x.toLowerCase()));
   const opts = knownMail([m.probe]).filter(x => x && !not.has(x.toLowerCase()));
-  return `<div class="form"><label for="${p}-probe">Mail check mailbox</label><div><select id="${p}-probe" data-ss="new" data-ss-ph="Search a mailbox ScheduleIT may NOT send from" ${dis}><option value=""></option>${opts.map(x => `<option ${x === m.probe ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
+  return `<div class="form"><label for="${p}-probe">Mail check mailbox</label><div><select id="${p}-probe" data-ss="new" ${MAIL_PICK} data-ss-not="${esc([...not].join(','))}" data-ss-ph="Type a name to search a mailbox ScheduleIT may NOT send from, or its address" ${dis}><option value=""></option>${opts.map(x => `<option ${x === m.probe ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select>
     <div class="hint">${m.probe ? '' : '<b>Not set:</b> the mail check cannot prove that ScheduleIT sends only from its own mailbox, and a new sender cannot be saved. '}One mailbox of your organisation that is NOT the sender and NOT a recipient: the mail check tries to send as it (nothing is ever delivered) and expects Exchange to refuse. ${infoBtn('mailScopeProbe')}</div></div></div>`;
 }
 async function loadAlertMail() {

@@ -1349,6 +1349,69 @@ function Remove-SitSupportQueryJob {
     for ($i = 0; $i -lt $Tries; $i++) { if (-not (& $get)) { return 'removed' }; if ($WaitSec) { Start-Sleep -Seconds $WaitSec } }
     throw "$(("$JobId" -split '/')[-1]) did not read back as deleted - run the install again"
 }
+function Remove-SitSupportReadLeftovers {
+    <# supportQuery on -> off (1.2.45 review B-L3, lane l47b), AFTER caj-sit-support-query is gone (Remove-SitSupportQueryJob):
+       what the read path left behind goes too, each read back -
+         1. id-sit-support-read's Azure roles at THIS install: its AcrPull on the registry and every assignment at the queue
+            sit-support-query (its Message Processor + Reader; the Support app's Sender there goes with them - the decision
+            15f4b90b takes it away at off, deploy\Deploy-SitSql.ps1 does the same);
+         2. the queue sit-support-query itself (a request on it can never be served: its job is gone) - deleted only once no
+            role assignment on it remains and the job reads back as gone; otherwise it is KEPT and the line says why.
+       The identity id-sit-support-read is not deleted here (Deploy-ScheduleITBase owns identities; it holds no right after
+       this). Nothing there = nothing done. -> the lines to log. #>
+    param([Parameter(Mandatory)][hashtable]$Auth, [Parameter(Mandatory)][string]$ResourceGroupId, [Parameter(Mandatory)][string]$AcrId,
+          [Parameter(Mandatory)][string]$QueueId, [Parameter(Mandatory)][string]$JobId, [string]$Identity = 'id-sit-support-read', [int]$Tries = 6, [int]$WaitSec = 5)
+    $arm = 'https://management.azure.com'
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $get = { param($u) try { Invoke-SitRest -Uri $u -Auth $Auth -MaxRetries 1 } catch { if ("$_" -match 'HTTP 404') { $null } else { throw } } }
+    $atScope = { param($scope) @((Invoke-SitRest -Uri "$arm$scope/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=atScope()" -Auth $Auth).value | Where-Object { "$($_.properties.scope)" -ieq $scope }) }
+    $del = { param($ids) foreach ($i in @($ids)) { try { $null = Invoke-SitRest -Method DELETE -Uri "$arm$i`?api-version=2022-04-01" -Auth $Auth } catch { if ("$_" -notmatch 'HTTP 404') { throw } } } }
+    $dry = Test-SitDryRun
+    # 1a. the identity's AcrPull (and any other role it holds) on the registry
+    $idObj = & $get "$arm$ResourceGroupId/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$Identity`?api-version=2023-01-31"
+    $prin = if ($idObj) { "$($idObj.properties.principalId)" } else { '' }
+    if ($prin) {
+        $mine = { @(& $atScope $AcrId | Where-Object { "$($_.properties.principalId)" -eq $prin }) }
+        $acr = @(& $mine)
+        if ($acr.Count) {
+            & $del @($acr | ForEach-Object { "$($_.id)" })
+            if (-not $dry) { for ($i = 0; $i -lt $Tries -and @(& $mine).Count; $i++) { if ($WaitSec) { Start-Sleep -Seconds $WaitSec } }
+                if (@(& $mine).Count) { throw "$Identity's role on the registry did not read back as removed - run the install again" } }
+            $lines.Add("support-query off: $Identity's $($acr.Count) role(s) on the registry (AcrPull) removed$(if (-not $dry) { ', read back' })")
+        } else { $lines.Add("support-query off: $Identity holds no role on the registry") }
+    } else { $lines.Add("support-query off: $Identity does not exist - no registry role to remove") }
+    # 1b + 2. the queue: every assignment AT it, then the queue itself
+    $q = & $get "$arm$QueueId`?api-version=2023-05-01"
+    if (-not $q -and -not $prin) { return @('support-query off: nothing of the read path is left (no id-sit-support-read, no queue sit-support-query)') }
+    if (-not $q) { $lines.Add('support-query off: the queue sit-support-query is not there'); return @($lines) }
+    $onQ = @(& $atScope $QueueId)
+    if ($onQ.Count) {
+        & $del @($onQ | ForEach-Object { "$($_.id)" })
+        if (-not $dry) { for ($i = 0; $i -lt $Tries -and @(& $atScope $QueueId).Count; $i++) { if ($WaitSec) { Start-Sleep -Seconds $WaitSec } } }
+    }
+    $left = if ($dry) { @() } else { @(& $atScope $QueueId) }
+    $lines.Add("support-query off: $($onQ.Count) role assignment(s) on the queue sit-support-query removed ($Identity's Processor / Reader, the Support app's Sender)$(if (-not $dry) { if ($left.Count) { " - $($left.Count) still read back" } else { ', read back' } })")
+    # the queue goes only when it is safe: its job reads back as gone and nothing holds a right on it any more
+    $jobThere = & $get "$arm$JobId`?api-version=2025-01-01"
+    if ($jobThere -or $left.Count) {
+        $lines.Add("support-query off: the queue sit-support-query is KEPT (a leftover, unusable without its job) - $(if ($jobThere) { 'caj-sit-support-query still reads back' } else { "$($left.Count) role assignment(s) on it still read back" }); the next run removes it")
+        return @($lines)
+    }
+    $waiting = if ($q.properties -and $q.properties.PSObject.Properties['approximateMessageCount']) { [int]$q.properties.approximateMessageCount } else { 0 }
+    try { $null = Invoke-SitRest -Method DELETE -Uri "$arm$QueueId`?api-version=2023-05-01" -Auth $Auth } catch { if ("$_" -notmatch 'HTTP 404') { throw } }
+    if (-not $dry) {
+        for ($i = 0; $i -lt $Tries -and (& $get "$arm$QueueId`?api-version=2023-05-01"); $i++) { if ($WaitSec) { Start-Sleep -Seconds $WaitSec } }
+        if (& $get "$arm$QueueId`?api-version=2023-05-01") { throw 'the queue sit-support-query did not read back as deleted - run the install again' }
+    }
+    $lines.Add("support-query off: the queue sit-support-query deleted$(if (-not $dry) { ' (read back)' })$(if ($waiting) { " with $waiting request message(s) on it that could never be served (their job is gone)" })")
+    @($lines)
+}
+function Test-SitCalledByInstaller {
+    <# 1.2.45 review A-L2 (lane l47b): is this deploy run by the customer installer (support\Install-ScheduleIT.ps1 somewhere
+       up the call stack)? -Stack = Get-PSCallStack (a test seam). Pure. #>
+    param([object[]]$Stack = @(Get-PSCallStack))
+    [bool]@($Stack | Where-Object { "$($_.ScriptName)" -match '[\\/]Install-ScheduleIT\.ps1$' }).Count
+}
 function Set-SitWebAppOwner {
     <# The app registration's owner becomes the install's updater (added, read back); then the Invardia Support app is
        removed as owner (read back) - only once the updater reads back as owner, so the registration never ends up

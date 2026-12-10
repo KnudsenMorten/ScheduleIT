@@ -21,7 +21,7 @@
 param([switch]$Library)
 
 # ---- the build-time literals (tools/Update-SitSupportQueryPack.ps1) ------------------------------------------------------
-$script:SitSupportQueryPackSha256 = '4a4efd989f525619fee6e42c55a1252c55ec9f4960789fd82f778ea4fe216ed9'
+$script:SitSupportQueryPackSha256 = '1d36e0e8fefcaf61e35422d03391b7326c1edcde0cb13e56b1959f9bd565c397'
 $script:SitSupportQueryBaseUrl = 'https://invardia.com'
 $script:SitSupportQueryQueueName = 'sit-support-query'
 $script:SitSupportQueryInlineSec = 120

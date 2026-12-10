@@ -1870,11 +1870,11 @@ Export-ModuleMember -Function Resolve-SitUpdateRing, Save-SitRingState, Read-Sit
 # UPDATE-RETRY-AFTER-1 (ScheduleIT.Release.ps1): every Invardia call of the updater honours 503 / 429 + Retry-After
 Export-ModuleMember -Function Reset-SitInvardiaRetry, Get-SitInvardiaRetryState, Get-SitRetryBudget, ConvertFrom-SitRetryAfter, Get-SitAnswerRetryAfter, Invoke-SitInvardiaCall, Get-SitLicenceBackoffSec, Limit-SitStoredBackoff, Step-SitBusyStreak
 # 1.2.23 (ScheduleIT.ImagePatch.ps1 + Release.ps1): the image-only release step of the updater
-Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, ConvertTo-SitImagePruneKey, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
+Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, ConvertTo-SitImagePruneKey, Get-SitHeartbeatImagePrune, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
 # SIT-CUSTOMER-INSTALL-1 part D (ScheduleIT.Support.ps1): the support grant path (SECAUDIT-1a 4b, SUPPORT-ACCESS-1)
 # SIT-CUSTOMER-INSTALL-1 part F (ScheduleIT.Environment.ps1): the environment's name from Invardia, one mail format
 Export-ModuleMember -Function ConvertFrom-SitEnvironmentAnswer, Get-SitInvardiaEnvironment, Update-SitEnvironmentCache, Read-SitEnvironmentCache, Resolve-SitEnvironment, Format-SitMail
-Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, ConvertFrom-SitSupportRequest, Get-SitSupportVerdict, Get-SitSupportSessionKey, Get-SitSupportCall, ConvertFrom-SitSupportConsent, Get-SitSupportConsent, Invoke-SitSupportConsent, Get-SitSupportSettable, Get-SitSupportSettingCall
+Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, ConvertFrom-SitSupportRequest, Get-SitSupportVerdict, Get-SitSupportSessionKey, Get-SitSupportCall, ConvertFrom-SitSupportConsent, Get-SitSupportConsent, Invoke-SitSupportConsent, Get-SitSupportSettable, Get-SitSupportSettingCall, Get-SitSupportUnsignedReason, Test-SitSupportChangeSigned, Invoke-SitSupportMessage
 # WEBAPP-ALWAYSON-APPLY-1 (ScheduleIT.WebApp.ps1): the updater applies the portal's 24x7 / on-demand choice
 Export-ModuleMember -Function Get-SitAppTag, Resolve-SitWebAppAlwaysOnApply, New-SitWebAppAlwaysOnPatch, Test-SitWebAppAlwaysOnApplied, Invoke-SitWebAppAlwaysOn,
     Test-SitWebAppNotGranted, Get-SitSettingCorrelation, Resolve-SitLiveSizing, New-SitWebAppApplyAudit, New-SitWebAppState, Get-SitWebAppLiveFact,

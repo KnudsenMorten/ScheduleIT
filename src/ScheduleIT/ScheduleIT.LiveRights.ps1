@@ -255,12 +255,19 @@ function Compare-SitIdentityRights {
         # is listed, never expected: a held role of the same name in ANOTHER resource group answers it (never reported as
         # also held); none held is never 'missing' from the product side (Invardia grants it and reads it itself). A held one
         # in the install's own group, at the subscription or above is NOT answered by it (it stays 'also held').
+        # 1.2.47 A-L4 + B-L2 (1.2.45 review): the held role's RESOURCE must be the row's too - its scope ends with the row's path
+        # after '<invardia>/' (e.g. queues/events-scheduleit, accounts/invardia-openai-01), so a same-named role on another
+        # resource in another group (a whole group, another queue, another account) is never answered by the row: it stays
+        # 'also held'. A row that names no resource answers nothing.
         $rgL = $rg.ToLowerInvariant()
         foreach ($row in @($(if ($Expected.PSObject.Properties['AzureByInvardia']) { $Expected.AzureByInvardia }) | Where-Object { $_ })) {
             if (-not $rgL) { continue }
+            $tail = ("$($row.Scope)" -replace '^\s*<invardia>', '').Trim().Trim('/').ToLowerInvariant()
+            if (-not $tail -or $tail -match '[<>\s]') { continue }
             for ($i = 0; $i -lt $held.Count; $i++) {
                 $s = $held[$i].Scope
                 if ($s -notmatch '^/subscriptions/[^/]+/resourcegroups/[^/]+(/|$)' -or $s -eq $rgL -or $s.StartsWith("$rgL/")) { continue }
+                if (-not $s.EndsWith("/$tail")) { continue }
                 if (Test-SitRoleNameMatch -Want $row.Name -Have $held[$i].RoleName) { $listed[$i] = $true }
             }
         }

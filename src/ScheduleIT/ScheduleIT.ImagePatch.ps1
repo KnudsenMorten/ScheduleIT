@@ -90,20 +90,43 @@ function ConvertFrom-SitPruneTag {
     $o
 }
 function ConvertTo-SitImagePruneKey {
-    <# Pure (lane l38d). The update report's imagePrune totals in the framework's shape (IMAGE-PRUNE point 5, decided
-       2026-12-08 / 2026-11-12): { done, deleted, perRepo: { <repo>: { before, kept, children, deleted, left, unlocked, failed } } }
-       - unlocked / failed are the amended rule's per-repository counts (2026-12-08 point 4; failed = the failedCount).
-       NOT SENT YET: the framework says a product sends the key only after Invardia says it is live in the wire contract
-       (docs/REQUIREMENTS.md "imagePrune on the heartbeat"). -Report: ConvertFrom-SitPruneTag's object; $null = $null. #>
-    param($Report)
+    <# Pure (lane l38d; SENT since 1.2.47, TELEMETRY-SAME-1 lane l47d: Invardia confirmed the key live in the wire contract,
+       heartbeatstate.ts Update.imagePrune). The heartbeat's Update.imagePrune in EXACTLY Invardia's shape (IMAGE-PRUNE point
+       5): { done (bool), deleted (int), atUtc (ISO), version, repos: [ { repo, before, kept, children, deleted, left, failed } ] }
+       - failed = the amended rule's failedCount (2026-12-08 point 4, an int); repos: at most 20, each repo lower-case,
+       matching ^[a-z0-9][a-z0-9._/-]{0,79}$ (any other left out), unique (the first wins). atUtc / version only when given
+       and valid (the field is SOFT: a bad value drops it - so it is sent clean). -Report: ConvertFrom-SitPruneTag's object;
+       $null = $null. #>
+    param($Report, [AllowEmptyString()][AllowNull()][string]$Version = '', $AtUtc = $null)
     if ($null -eq $Report) { return $null }
     $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
-    $per = [ordered]@{}
+    $nn = { param($v) $x = 0; if ($null -ne $v -and [int]::TryParse("$v", [ref]$x) -and $x -ge 0) { $x } else { 0 } }   # a whole number >= 0
+    $repos = [System.Collections.Generic.List[object]]::new(); $seen = @{}
     foreach ($r in @(& $get $Report 'repos' | Where-Object { $_ })) {
-        $per["$(& $get $r 'repo')"] = [ordered]@{ before = [int](& $get $r 'before'); kept = [int](& $get $r 'kept'); children = [int](& $get $r 'children')
-            deleted = [int](& $get $r 'deleted'); left = [int](& $get $r 'left'); unlocked = [int](& $get $r 'unlocked'); failed = [int](& $get $r 'failedCount') }
+        if ($repos.Count -ge 20) { break }
+        $name = "$(& $get $r 'repo')".Trim().ToLowerInvariant()
+        if ($name -cnotmatch '^[a-z0-9][a-z0-9._/-]{0,79}$' -or $seen.ContainsKey($name)) { continue }
+        $seen[$name] = $true
+        $repos.Add([ordered]@{ repo = $name; before = (& $nn (& $get $r 'before')); kept = (& $nn (& $get $r 'kept')); children = (& $nn (& $get $r 'children'))
+                deleted = (& $nn (& $get $r 'deleted')); left = (& $nn (& $get $r 'left')); failed = (& $nn (& $get $r 'failedCount')) })
     }
-    [ordered]@{ done = [bool](& $get $Report 'done'); deleted = [int](& $get $Report 'deleted'); perRepo = $per }
+    $o = [ordered]@{ done = [bool](& $get $Report 'done'); deleted = (& $nn (& $get $Report 'deleted')) }
+    $t = if ($AtUtc) { ConvertTo-SitRecordTime $AtUtc } else { $null }
+    if ($t) { $o.atUtc = $t.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+    if ("$Version" -match '^[0-9A-Za-z.+-]{1,50}$') { $o.version = "$Version" }
+    $o.repos = @($repos)
+    $o
+}
+function Get-SitHeartbeatImagePrune {
+    <# Pure (TELEMETRY-SAME-1, lane l47d). The heartbeat's Update.imagePrune from the updater's image-patch state
+       (releases/imagepatch-state.json: imagePrune = the release's totals, version, imagePruneAtUtc) - $null (nothing is sent)
+       when the state or its imagePrune is absent / null. #>
+    param($State)
+    if ($null -eq $State) { return $null }
+    $get = { param($k) if ($State -is [System.Collections.IDictionary]) { $State[$k] } elseif ($State.PSObject.Properties[$k]) { $State.$k } else { $null } }
+    $p = & $get 'imagePrune'
+    if ($null -eq $p) { return $null }
+    ConvertTo-SitImagePruneKey -Report $p -Version "$(& $get 'version')" -AtUtc (& $get 'imagePruneAtUtc')
 }
 function New-SitPatchWakeMessage {
     <# The wake for caj-sit-imagepatch (pure): base64 JSON { kind: 'image-patch-release', manifestB64, signature, keyId,
@@ -228,6 +251,8 @@ function Invoke-SitImagePatchStep {
         'released' {
             $ownPrune = if ($rec.Prune -and -not $rec.Prune.pending -and "$($rec.Prune.for)" -eq "$($st.taskId)") { $rec.Prune } else { $null }
             $st.outcome = 'released'; $st.imagePrune = $ownPrune; $changed = $true
+            # TELEMETRY-SAME-1 (1.2.47): when the totals were recorded - the job's release time, else this run's (Update.imagePrune.atUtc)
+            $st.imagePruneAtUtc = $(if ($ownPrune) { $pAt = ConvertTo-SitRecordTime "$($rec.At)"; if (-not $pAt) { $pAt = $NowUtc.ToUniversalTime() }; $pAt.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { '' })
             if ($d.Audit) {
                 & $Audit $d.Audit "$(Get-SitImageUpdateLabel "$($st.image)"): caj-sit-imagepatch rebuilt and swapped the images, proven ($($rec.Why))" @{ Target = "release|$($st.version)"; Outcome = 'ok'; After = @{ version = $st.version; fromVersion = $st.fromVersion; record = $rec.Why } }
                 $p = $ownPrune

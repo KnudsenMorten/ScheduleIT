@@ -59,7 +59,12 @@ public static class TokenCheck {
     // ONLY with roles AND idtyp=app - so the wording holds here by construction, not by the person check behind it (the portal
     // API accepts no application call today: PersonRefusal still needs scp user_impersonation). The portal's registration
     // asks for the idtyp optional claim on its access tokens (deploy/Deploy-SitWeb.ps1), so a real application token has it.
+    // 1.2.47 A-L3 (1.2.45 review; framework SECURITY-BASELINE-1 v3 point 2: "the app itself refuses ... any bearer carrying a
+    // nonce"): the nonce refusal is EXPLICIT and FIRST - before scp / roles - so a token with a nonce (an ID token) is refused
+    // whatever else it carries; an access token for this API has no nonce claim.
+    public const string NonceRefusal = "a nonce claim - an ID token is never a bearer for this API";
     public static string? ApiBearerRefusal(ClaimsIdentity id) {
+        if (id.FindFirst("nonce") is not null) return NonceRefusal;
         var scp = (Claim(id, "scp") ?? "").Trim();
         if (scp != "") return null;
         if (!id.FindAll("roles").Any(c => !string.IsNullOrWhiteSpace(c.Value))) return "no scp or roles claim - not an access token for this API (an ID token?)";

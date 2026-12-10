@@ -936,6 +936,44 @@ function Close-Task([string]$Id, [string]$Evidence, [switch]$Cancelled) {
     if ($r.Status -ge 300) { throw "close $Id -> HTTP $($r.Status)" }
     Say "task $Id closed$(if ($Cancelled) { ' (cancelled)' }): $Evidence"
 }
+# IMAGEPATCH-NOTFIXABLE-NOTE (1.2.47, Invardia 2026-12-10; route live in Invardia 1.0.1763): the "not fixable image-only" outcome of
+# a scan-owned task is written ON the task as one note line (POST /api/tasks/<id>/note { note }; caller rules as close), so
+# Invardia's stall detector holds the task instead of calling it stalled. Above the -Library return: the Pester suite loads it.
+function ConvertTo-SitNotFixableNote([AllowEmptyString()][AllowNull()][string]$Why) {
+    # Pure. ONE line that STARTS "Not fixable image-only: ", 3-500 characters (Invardia's field rule); the same why gives the
+    # same line (the route dedupes it: added:false), so no time or run id goes in it
+    $w = ("$Why" -replace '[\r\n\t]+', ' ' -replace '\s{2,}', ' ').Trim()
+    if (-not $w) { $w = 'every running image is already on the newest base and no Ubuntu security update is pending' }
+    $n = "Not fixable image-only: $w"
+    if ($n.Length -gt 500) { $n = $n.Substring(0, 497).TrimEnd() + '...' }
+    $n
+}
+function Send-SitNotFixableNote([string]$TaskId, [AllowEmptyString()][string]$Why) {
+    # once per task: the route keeps one copy of a line (a repeat answers 200 added:false = it is there). Never a failure: a
+    # refusal (409 closed / tooManyNotes / evidenceFull, 429 tooManyRequests, 422 fields) or a thrown call is ONE log line and
+    # the run goes on as before. -> the outcome word (tests): added | present | refused | skipped
+    if ($script:Mode -eq 'customer') { Say "not-fixable note: a customer install has no Invardia board - the outcome is this log line"; return 'skipped' }
+    if (-not (Test-SitTaskId $TaskId)) { Say "not-fixable note not posted: '$TaskId' is not a task id"; return 'skipped' }
+    $note = ConvertTo-SitNotFixableNote $Why
+    $r = $null; $callErr = ''
+    try { $r = Invoke-Inv POST "/api/tasks/$TaskId/note" ([ordered]@{ note = $note }) } catch { $callErr = (("$($_.Exception.Message)") -split "`n")[0] }
+    if ($callErr -or -not $r) { Say "not-fixable note not posted on task $TaskId (the call failed: $(if ($callErr) { $callErr } else { 'no answer' })) - the next wake tries again"; return 'refused' }
+    $st = [int]$r.Status
+    $err = "$(if ($r.Body -and $r.Body.PSObject.Properties['error']) { $r.Body.error })"
+    if ($st -eq 200 -or $st -eq 201) {
+        $added = -not ($r.Body -and $r.Body.PSObject.Properties['added'] -and $r.Body.added -eq $false)
+        if ($added) { Say "not-fixable note posted on task $TaskId (Invardia holds the task, not stalled): $note"; return 'added' }
+        Say "not-fixable note already on task $TaskId (added:false) - nothing more to post"; return 'present'
+    }
+    $why = switch ($st) {
+        409 { "409 $(if ($err) { $err } else { 'refused' }) (closed, 20 notes, or the evidence is full) - not posted again for this answer" }
+        429 { '429 tooManyRequests (10 a minute) - the next wake posts it' }
+        422 { "422 $(if ($err) { $err } else { 'the note was refused as invalid' }) - the line: $note" }
+        default { "HTTP $st$(if ($err) { " $err" }) - the next wake tries again" }
+    }
+    Say "not-fixable note not posted on task $TaskId`: $why"
+    'refused'
+}
 if ($Library) { return }
 
 # ---------------------------------------------------------------- the run
@@ -2140,7 +2178,10 @@ try {
         if ($age -lt 60) { Say "nothing moved yet ($([int]$age) min after the task) - MCR may lag; next run"; exit 0 }
         # CVE-TASK-CLOSE-ON-RESCAN-1: an image-scan task here is NOT fixable image-only (the finding is not in the base or an
         # Ubuntu package this job can update - e.g. a NuGet / SDK-tool DLL): said, never closed, no release step per wake; a code release fixes it
-        if (Test-SitScanOwnedTask $task) { Say "NOT FIXABLE IMAGE-ONLY: task $tid ($($task.title)) - every running image is already on Microsoft's newest base and no Ubuntu security update is pending, so a rebuild cannot clear its findings; a code release must (the claim stays, Invardia's scan closes it on a clean rescan)"; exit 0 }
+        if (Test-SitScanOwnedTask $task) { Say "NOT FIXABLE IMAGE-ONLY: task $tid ($($task.title)) - every running image is already on Microsoft's newest base and no Ubuntu security update is pending, so a rebuild cannot clear its findings; a code release must (the claim stays, Invardia's scan closes it on a clean rescan)"
+            # IMAGEPATCH-NOTFIXABLE-NOTE (1.2.47): the same outcome as ONE note on the task (once; any refusal = a log line only)
+            $null = Send-SitNotFixableNote $tid 'every running image is already on Microsoft''s newest base and no Ubuntu security update is pending, so a rebuild cannot clear the findings - a code release must; Invardia''s scan closes the task on a clean rescan'
+            exit 0 }
         Add-ReleaseStep $tid nothing ([datetime]::UtcNow) 'every running image is already on the newest base, no Ubuntu security update pending'
         Close-Task $tid "nothing to release: every running image is already on Microsoft's newest base ($(@($script:Images.Keys | ForEach-Object { "$_ $($script:Images[$_].base):$($script:Images[$_].tag)" }) -join ', ')) and no Ubuntu security update is pending"
         exit 0

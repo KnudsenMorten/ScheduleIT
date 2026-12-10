@@ -1,0 +1,26 @@
+{
+  "version": "1.2.47",
+  "date": "2026-12-10",
+  "type": "feature",
+  "summary": "Pick people by name everywhere, support sessions only on Invardia's signed request, a clearer installer ending, and an honest image report.",
+  "new": [
+    {
+      "title": "Pick people by name everywhere",
+      "text": "Every field that names a person or a mail recipient now lets you search by name: alert recipients, a job's extra mail, recipients per group, the sender mailbox and the mail check mailbox. A typed address still works."
+    },
+    {
+      "title": "Support sessions need Invardia's signed request",
+      "text": "Invardia support can no longer open a support session on its own request alone. Until Invardia signs each request and ScheduleIT checks it, opening one this way is refused and recorded. Closing a session still works."
+    },
+    {
+      "title": "The status report names the running images",
+      "text": "The status report sent to Invardia names the image each job and the portal actually runs, and the result of the last image clean-up. A new version is first tried only on its own images."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The installer ends with the licence state",
+      "text": "Installer 1.0.11 ends with the installation's real licence state, such as licensed and valid, instead of always saying it waits for a licence. When Invardia is busy, it waits the time Invardia asks and tries again."
+    }
+  ]
+}

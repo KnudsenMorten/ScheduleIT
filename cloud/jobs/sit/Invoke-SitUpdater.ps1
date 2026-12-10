@@ -694,6 +694,26 @@ try {
     }
 } catch { Write-SitLog "running images: the proof by layers was not done this run ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
 
+# ---- running images: the RUNNING image's own digest (RING0-REAL-IMAGES-1 (b), 1.2.47 lane l47d; Invardia 2026-12-10). The
+# heartbeat's runningImages.digest is the manifest digest of what each component RUNS (its record's <repo>:<tag> in the
+# install's OWN registry), the Microsoft base moved to baseRepo / baseDigest. Read only for a record whose digest is not known
+# for its current tag (a new deploy / patch record), one read per repo:tag, with the AcrPull this job pulls its own image
+# with (Invoke-SitAcrRead) and its Blob Data Contributor on releases - no new right. Never fails this run.
+try {
+    $rdBlob = Get-SitBlob -Account $acct -Container releases -Name 'running-images.json' -Auth $auth
+    $rdState = if ($rdBlob -and $rdBlob.Content) { $rdBlob.Content | ConvertFrom-Json -AsHashtable } else { $null }
+    if (@(Select-SitRunningDigestDue -State $rdState).Count) {
+        $rdSelf = Invoke-SitRest -Uri "https://management.azure.com$rgId/providers/Microsoft.App/jobs/caj-sit-updater?api-version=2025-01-01" -Auth $auth
+        $rdReg = "$((Split-SitImageRef "$($rdSelf.properties.template.containers[0].image)").Registry)"
+        if (-not (Test-SitOwnRegistry -Registry $rdReg -OwnRegistry $rdReg -StorageAccount $acct)) { Write-SitLog "running images: '$rdReg' is not this install's own registry - no running digest read (no token sent)" WARN }
+        else {
+            $rdCache = @{}
+            $rd = Update-SitRunningDigestBlob -Account $acct -Auth $auth -Resolve { param($Repo, $Tag) "$((Invoke-SitAcrRead -Registry $rdReg -Path "/v2/$Repo/manifests/$Tag" -Auth $auth -Cache $rdCache).digest)" }
+            foreach ($l in @($rd.Lines)) { Write-SitLog $l.Text $l.Level }
+        }
+    }
+} catch { Write-SitLog "running images: the running digests were not read this run ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run reads again" WARN }
+
 if ($failed) { exit 1 }
 Write-SitLog 'SUCCESS' OK
 exit 0

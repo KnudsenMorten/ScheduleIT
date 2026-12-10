@@ -177,14 +177,31 @@ function Get-SitInstallPackage {
        <BaseUrl>/api/install/scheduleit/package?tenantId=<tid>&ring=<n> as the installing identity (an ARM-audience bearer:
        through -Auth, so a Support-app call is recorded). The answer is flat, or nested under 'package':
        { manifestB64, signature, keyId, downloadUrl, version, sha256, size, sequence, ring }. 204 = nothing released ($null).
-       Invardia's refusals are said in plain words. The signature is checked by the caller (Test-SitSignedManifest). #>
+       Invardia's refusals are said in plain words. The signature is checked by the caller (Test-SitSignedManifest).
+       UPDATE-RETRY-AFTER-1 (1.2.47, the install-package call): ONE call through Invoke-SitInvardiaCall - a 503 / 429 waits its
+       Retry-After (both RFC 9110 forms; 30 s when missing; above 120 s or unreadable = give up), 3 attempts in all, inside
+       the run's wait budget (Reset-SitInvardiaRetry); a give-up throws "Invardia is busy ..." and leaves the run BUSY
+       (Get-SitInvardiaRetryState), which Invoke-SitProPull turns into 'waiting'. Any other status is never retried.
+       -Http { param($Method, $Uri, $Headers, $Body) } = the test seam (StatusCode, Content, RetryAfter or Headers). #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$TenantId, [Parameter(Mandatory)][ValidateRange(0, 3)][int]$Ring,
-          [Parameter(Mandatory)][hashtable]$Auth, [string]$BaseUrl = 'https://invardia.com')
+          [Parameter(Mandatory)][hashtable]$Auth, [string]$BaseUrl = 'https://invardia.com', [scriptblock]$Http)
     $u = "$BaseUrl/api/install/scheduleit/package?tenantId=$($TenantId.ToLowerInvariant())&ring=$Ring"
-    $r = try { Invoke-SitRest -Uri $u -Resource Arm -Auth $Auth -Headers @{ Accept = 'application/json' } -MaxRetries 3 }
-         catch { throw (ConvertTo-SitInstallPackageError "$($_.Exception.Message)" $Ring) }
-    if ($null -eq $r -or "$r" -eq '') { return $null }
+    $pkHeaders = @{ Accept = 'application/json' }
+    # the installing identity, ARM audience: a Proxy sign-in (the Support app, recorded; the customer's browser sign-in) sends it
+    # through its own Send, any other sign-in with its ARM token
+    $pkCall = if ($Http) { { & $Http 'GET' $u $pkHeaders $null } }
+              elseif ($Auth.Kind -eq 'Proxy') { { & $Auth.Send 'GET' $u $null $null $pkHeaders 'https://management.azure.com' } }
+              else { { Invoke-WebRequest -Uri $u -Headers @{ Authorization = "Bearer $(Get-SitAccessToken -Resource Arm -Auth $Auth)"; Accept = 'application/json' } -SkipHttpErrorCheck -TimeoutSec 60 } }
+    $ia = try { Invoke-SitInvardiaCall -What 'the install package' -Call $pkCall } catch { throw (ConvertTo-SitInstallPackageError "$($_.Exception.Message)" $Ring) }
+    if ($ia.Busy) { throw "Invardia is busy for the install package - $($ia.Why); run the install again in a few minutes" }
+    $code = [int]$ia.Response.StatusCode
+    $text = if ($ia.Response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($ia.Response.Content) } else { "$($ia.Response.Content)" }
+    if ($code -eq 204) { return $null }
+    if ($code -lt 200 -or $code -ge 300) { throw (ConvertTo-SitInstallPackageError "HTTP $code $($text.Substring(0, [math]::Min(300, $text.Length)))" $Ring) }
+    if (-not $text.Trim()) { return $null }
+    $r = try { $text | ConvertFrom-Json } catch { throw "Invardia's install package answer is not JSON (HTTP $code)" }
+    if ($null -eq $r) { return $null }
     if ($r.PSObject.Properties['package'] -and $r.package) { $r = $r.package }
     foreach ($k in 'manifestB64', 'signature', 'keyId', 'downloadUrl') { if (-not "$($r.$k)") { throw "Invardia's install package answer has no $k" } }
     $r
@@ -246,7 +263,11 @@ function Invoke-SitProPull {
     $chan = if ($Source -eq 'community') { 'Community channel' } else { 'Pro channel' }
     if ($Source -eq 'package') {
         if (-not $TenantId) { throw 'a Pro install package is asked for with the tenant id (-TenantId)' }
-        $pk = Get-SitInstallPackage -TenantId $TenantId -Ring $Ring -Auth $Auth -BaseUrl $BaseUrl
+        # UPDATE-RETRY-AFTER-1 (1.2.47): Invardia still busy after its Retry-After = 'waiting' (Get-SitInstallReleaseVerdict says
+        # "run the installer again in a few minutes"), never a failure of its own
+        $pk = $null
+        try { $pk = Get-SitInstallPackage -TenantId $TenantId -Ring $Ring -Auth $Auth -BaseUrl $BaseUrl }
+        catch { $pkBusy = (Get-SitInvardiaRetryState).Busy; if ($pkBusy) { Write-SitLog "Pro install package: waiting - $pkBusy" WARN; return 'waiting' }; throw }
         if (-not $pk) { Write-SitLog "Pro install package: nothing released to ring $Ring"; return 'none' }
         $ans = $pk
     } elseif ($Source -eq 'community') {

@@ -13,6 +13,9 @@
 -- with OPENJSON(<t>.Doc) WITH (<name> nvarchar(max) '$.<name>') and cut with LEFT() after: JSON_VALUE returns NULL for a
 -- value over 4000 characters (1.2.44 review B-M1, lane l45a), which lost every step of a long run and the counts and errors
 -- that matter most. The WITH clause names its fields, so no raw Doc is exposed.
+-- The newest N rows are taken FIRST (TOP (n) ... ORDER BY in a derived table that passes Doc through as 'Doc AS Doc', never
+-- a column of the view), and only then OPENJSON(<x>.Doc) runs outside it - on those N rows, not on every Doc of the table
+-- (1.2.45 review A-L5 + B-L1, lane l47c: v_runs, v_run_steps, v_alerts' events). Same rows and columns as before.
 -- The install's own values for the job (product, environment, install, job name, reader, the Support app's audience):
 -- written by Deploy-SitSql from the install's facts - the job reads them here, never from its start override.
 IF OBJECT_ID(N'sit.support_query_install', N'U') IS NULL
@@ -35,33 +38,37 @@ WHERE Id = 1;
 GO
 CREATE OR ALTER VIEW sitsupportread.v_runs
 AS
-SELECT TOP (500)
-  r.RowKey AS RunId, r.PartitionKey AS [Day], r.JobId, JSON_VALUE(r.Doc, '$.JobName') AS JobName, JSON_VALUE(r.Doc, '$.Group') AS [Group],
-  JSON_VALUE(r.Doc, '$.Host') AS Host, JSON_VALUE(r.Doc, '$.Runner') AS Runner, JSON_VALUE(r.Doc, '$.RunnerPool') AS RunnerPool,
-  JSON_VALUE(r.Doc, '$.Trigger') AS [Trigger], r.Status,
-  TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.StartUtc'), 127) AS StartUtc,
-  TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.EndUtc'), 127) AS EndUtc,
-  TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.ScheduledUtc'), 127) AS ScheduledUtc,
-  TRY_CONVERT(int, JSON_VALUE(r.Doc, '$.DurationSec')) AS DurationSec,
-  TRY_CONVERT(int, JSON_VALUE(r.Doc, '$.ExitCode')) AS ExitCode,
-  JSON_VALUE(r.Doc, '$.FailKind') AS FailKind,
+SELECT
+  x.RunId, x.[Day], x.JobId, JSON_VALUE(x.Doc, '$.JobName') AS JobName, JSON_VALUE(x.Doc, '$.Group') AS [Group],
+  JSON_VALUE(x.Doc, '$.Host') AS Host, JSON_VALUE(x.Doc, '$.Runner') AS Runner, JSON_VALUE(x.Doc, '$.RunnerPool') AS RunnerPool,
+  JSON_VALUE(x.Doc, '$.Trigger') AS [Trigger], x.Status,
+  x.StartUtc,
+  TRY_CONVERT(datetime2(3), JSON_VALUE(x.Doc, '$.EndUtc'), 127) AS EndUtc,
+  TRY_CONVERT(datetime2(3), JSON_VALUE(x.Doc, '$.ScheduledUtc'), 127) AS ScheduledUtc,
+  TRY_CONVERT(int, JSON_VALUE(x.Doc, '$.DurationSec')) AS DurationSec,
+  TRY_CONVERT(int, JSON_VALUE(x.Doc, '$.ExitCode')) AS ExitCode,
+  JSON_VALUE(x.Doc, '$.FailKind') AS FailKind,
   CAST(LEFT(d.ErrorDetail, 500) AS nvarchar(500)) AS ErrorDetail,
-  TRY_CONVERT(int, JSON_VALUE(r.Doc, '$.Attempt')) AS Attempt,
-  JSON_VALUE(r.Doc, '$.RetryPending') AS RetryPending,
-  JSON_VALUE(r.Doc, '$.DryRun') AS DryRun,
-  JSON_VALUE(r.Doc, '$.Test') AS Test,
-  TRY_CONVERT(int, JSON_VALUE(r.Doc, '$.Findings')) AS Findings,
-  TRY_CONVERT(int, JSON_VALUE(r.Doc, '$.TaskCount')) AS TaskCount,
+  TRY_CONVERT(int, JSON_VALUE(x.Doc, '$.Attempt')) AS Attempt,
+  JSON_VALUE(x.Doc, '$.RetryPending') AS RetryPending,
+  JSON_VALUE(x.Doc, '$.DryRun') AS DryRun,
+  JSON_VALUE(x.Doc, '$.Test') AS Test,
+  TRY_CONVERT(int, JSON_VALUE(x.Doc, '$.Findings')) AS Findings,
+  TRY_CONVERT(int, JSON_VALUE(x.Doc, '$.TaskCount')) AS TaskCount,
   CAST(LEFT(d.CurrentTask, 200) AS nvarchar(200)) AS CurrentTask,
-  TRY_CONVERT(int, JSON_VALUE(r.Doc, '$.LogLines')) AS LogLines,
-  TRY_CONVERT(float, JSON_VALUE(r.Doc, '$.CpuSec')) AS CpuSec,
-  TRY_CONVERT(float, JSON_VALUE(r.Doc, '$.PeakWorkingSetMB')) AS PeakWorkingSetMB,
-  JSON_VALUE(r.Doc, '$.JobListVersion') AS JobListVersion,
-  JSON_VALUE(r.Doc, '$.SitVersion') AS SitVersion,
-  TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.HeartbeatUtc'), 127) AS HeartbeatUtc
-FROM sit.runs AS r
-OUTER APPLY OPENJSON(r.Doc) WITH (ErrorDetail nvarchar(max) '$.ErrorDetail', CurrentTask nvarchar(max) '$.CurrentTask') AS d
-ORDER BY r.PartitionKey DESC, TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.StartUtc'), 127) DESC;
+  TRY_CONVERT(int, JSON_VALUE(x.Doc, '$.LogLines')) AS LogLines,
+  TRY_CONVERT(float, JSON_VALUE(x.Doc, '$.CpuSec')) AS CpuSec,
+  TRY_CONVERT(float, JSON_VALUE(x.Doc, '$.PeakWorkingSetMB')) AS PeakWorkingSetMB,
+  JSON_VALUE(x.Doc, '$.JobListVersion') AS JobListVersion,
+  JSON_VALUE(x.Doc, '$.SitVersion') AS SitVersion,
+  TRY_CONVERT(datetime2(3), JSON_VALUE(x.Doc, '$.HeartbeatUtc'), 127) AS HeartbeatUtc
+FROM (
+  SELECT TOP (500) r.RowKey AS RunId, r.PartitionKey AS [Day], r.JobId, r.Status, r.Doc AS Doc,
+    TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.StartUtc'), 127) AS StartUtc
+  FROM sit.runs AS r
+  ORDER BY r.PartitionKey DESC, TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.StartUtc'), 127) DESC
+) AS x
+OUTER APPLY OPENJSON(x.Doc) WITH (ErrorDetail nvarchar(max) '$.ErrorDetail', CurrentTask nvarchar(max) '$.CurrentTask') AS d;
 GO
 CREATE OR ALTER VIEW sitsupportread.v_run_steps
 AS
@@ -72,14 +79,12 @@ SELECT x.RunId, x.JobId, x.Host, TRY_CONVERT(int, s.[key]) + 1 AS StepNo,
   TRY_CONVERT(datetime2(3), JSON_VALUE(s.[value], '$.startUtc'), 127) AS StepStartUtc,
   TRY_CONVERT(int, JSON_VALUE(s.[value], '$.durationSec')) AS StepDurationSec
 FROM (
-  SELECT TOP (500) r.RowKey AS RunId, r.JobId, JSON_VALUE(r.Doc, '$.Host') AS Host, r.PartitionKey,
-    TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.StartUtc'), 127) AS StartUtc,
-    CASE WHEN ISJSON(d.TaskResults) = 1 THEN d.TaskResults END AS Steps
+  SELECT TOP (500) r.RowKey AS RunId, r.JobId, JSON_VALUE(r.Doc, '$.Host') AS Host, r.Doc AS Doc
   FROM sit.runs AS r
-  OUTER APPLY OPENJSON(r.Doc) WITH (TaskResults nvarchar(max) '$.TaskResults') AS d
   ORDER BY r.PartitionKey DESC, TRY_CONVERT(datetime2(3), JSON_VALUE(r.Doc, '$.StartUtc'), 127) DESC
 ) AS x
-CROSS APPLY OPENJSON(x.Steps) AS s;
+OUTER APPLY OPENJSON(x.Doc) WITH (TaskResults nvarchar(max) '$.TaskResults') AS d
+CROSS APPLY OPENJSON(CASE WHEN ISJSON(d.TaskResults) = 1 THEN d.TaskResults END) AS s;
 GO
 CREATE OR ALTER VIEW sitsupportread.v_jobs
 AS
@@ -172,20 +177,21 @@ FROM (
   ORDER BY TRY_CONVERT(datetime2(3), JSON_VALUE(a.Doc, '$.LastSeenUtc'), 127) DESC
 ) AS o
 UNION ALL
-SELECT e.RowType, e.AlertKey, e.Kind, e.Class, e.JobId, e.[Group], e.Variant, e.State, e.[Count], e.Mails, e.FirstUtc, e.LastSeenUtc, e.LastMailUtc, e.EventAction, e.AtUtc, e.Why
+SELECT e.RowType, e.AlertKey, e.Kind, e.Class, e.JobId, e.[Group], e.Variant, e.State, e.[Count], e.Mails, e.FirstUtc, e.LastSeenUtc, e.LastMailUtc, e.EventAction, e.AtUtc,
+  CAST(LEFT(d.Why, 400) AS nvarchar(400)) AS Why
 FROM (
   SELECT TOP (300) CASE WHEN a.PartitionKey = N'uplink' THEN N'uplink' ELSE N'event' END AS RowType, a.RowKey AS AlertKey,
     JSON_VALUE(a.Doc, '$.Kind') AS Kind, JSON_VALUE(a.Doc, '$.Class') AS Class, JSON_VALUE(a.Doc, '$.JobId') AS JobId, JSON_VALUE(a.Doc, '$.Group') AS [Group],
     JSON_VALUE(a.Doc, '$.Variant') AS Variant, JSON_VALUE(a.Doc, '$.State') AS State, TRY_CONVERT(int, JSON_VALUE(a.Doc, '$.Count')) AS [Count],
     TRY_CONVERT(int, JSON_VALUE(a.Doc, '$.Mails')) AS Mails, CAST(NULL AS datetime2(3)) AS FirstUtc, CAST(NULL AS datetime2(3)) AS LastSeenUtc,
     CAST(NULL AS datetime2(3)) AS LastMailUtc, JSON_VALUE(a.Doc, '$.Event') AS EventAction,
-    TRY_CONVERT(datetime2(3), COALESCE(JSON_VALUE(a.Doc, '$.AtUtc'), JSON_VALUE(a.Doc, '$.SentUtc')), 127) AS AtUtc, CAST(LEFT(d.Why, 400) AS nvarchar(400)) AS Why
+    TRY_CONVERT(datetime2(3), COALESCE(JSON_VALUE(a.Doc, '$.AtUtc'), JSON_VALUE(a.Doc, '$.SentUtc')), 127) AS AtUtc, a.Doc AS Doc
   FROM sit.alerts AS a
-  OUTER APPLY OPENJSON(a.Doc) WITH (Why nvarchar(max) '$.Why') AS d
   WHERE (a.PartitionKey = N'uplink' AND a.RowKey IN (N'mailfail', N'mailscope', N'setupsent', N'docscheck'))
      OR a.PartitionKey NOT IN (N'open', N'uplink')
   ORDER BY a.[Timestamp] DESC
-) AS e;
+) AS e
+OUTER APPLY OPENJSON(e.Doc) WITH (Why nvarchar(max) '$.Why') AS d;
 GO
 CREATE OR ALTER VIEW sitsupportread.v_settings
 AS

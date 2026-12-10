@@ -68,6 +68,67 @@ function Get-SitSupportVerdict {
     $null
 }
 
+# ---- SUPPORT-CHANGE-SIGNED-1 v1 (framework, owner decision 500b88c4, 2026-12-10: "A) Invardia-signed requests") -------------
+# An APPLICATION change request from the Invardia Support app runs only on Invardia's signature that this engine verifies
+# itself (SECURITY-BASELINE-1 v3 point 2). Invardia's signer and the pinned support-change key are not published yet, so every
+# such request is REFUSED with this fixed reason code, audited, and nothing changes. A request that only REMOVES access (a
+# support-session close) runs unsigned and audited. The one reason code, also the text the refusal audit row carries:
+$script:SitSupportUnsigned = "unsignedChange: an application change request needs Invardia's signature (SUPPORT-CHANGE-SIGNED-1); the signer is not live"
+function Get-SitSupportUnsignedReason { $script:SitSupportUnsigned }
+
+function Test-SitSupportChangeSigned {
+    <# Pure. THE ONE place an application change request's signature is judged (SUPPORT-CHANGE-SIGNED-1 v1). Returns the
+       refusal text, or $null = verified. Today it ALWAYS returns the refusal: the signer is not live and no support-change key
+       is pinned, so there is nothing a request could be verified against (fail closed). When the shared helper ships the
+       key's PEM file, the verifier slots in HERE - before the open's SQL call - in the rule's point 5 order: the signature +
+       a pinned kid, the schema, this product / environment / install, expiry against the queue's insertionTime
+       (-Message.InsertionTime, never a time inside the message), action support-session + target { op open, hours } equal
+       to -Request, bodySha256 over the decoded requestB64, the ticket, the level troubleshoot or above; the nonce is then
+       recorded once in the same transaction as usp_SupportOpen. -Request: the checked request; -Message: the queue message. #>
+    param($Request, $Message)
+    $null = $Request, $Message   # read by the verifier once the key is pinned
+    $script:SitSupportUnsigned
+}
+
+function Invoke-SitSupportMessage {
+    <# The decision of caj-sit-support (cloud/jobs/sit/Invoke-SitSupport.ps1) for ONE message it has taken and deleted, in this
+       order, each refusal audited with its reason and NO SQL call made:
+         1. the customer's level FIRST (Invardia 2026-12-04): none (or unknown) refuses every request, whatever it says;
+         2. the one request shape (ConvertFrom-SitSupportRequest);
+         3. the level for the action (Get-SitSupportVerdict): read refuses an open;
+         4. an OPEN is an application change request: Invardia's signature (Test-SitSupportChangeSigned, SUPPORT-CHANGE-SIGNED-1
+            v1) - refused with the fixed reason code 'unsignedChange' until the signer is live. A CLOSE only removes access:
+            it runs unsigned (framework point 1);
+         5. the signed procedure (Get-SitSupportCall; an open without a ticket is refused there), then the ok audit row.
+       -Sql { param($Query, $Parameters) -> rows } runs ONE call; -Audit { param($Action, $Reason, $OpenedBy, $Ticket, $Outcome,
+       $Why) } writes the AUDIT-1 row. -> { Ok; Action ('' when the shape was refused); Why; Request; Rows } #>
+    param([AllowEmptyString()][AllowNull()][string]$Text, [AllowEmptyString()][AllowNull()][string]$Level,
+        [Parameter(Mandatory)][scriptblock]$Sql, [Parameter(Mandatory)][scriptblock]$Audit, $Message, [datetime]$NowUtc = [datetime]::UtcNow)
+    $out = { param($Ok, $Action, $Why, $Req, $Rows) [pscustomobject]@{ Ok = [bool]$Ok; Action = "$Action"; Why = "$Why"; Request = $Req; Rows = @($Rows) } }
+    $no = Get-SitSupportVerdict -Level $Level -Action $null
+    if ($no) { $null = & $Audit 'support.refused' '' '' '' 'refused' $no; return (& $out $false '' $no $null @()) }
+    try { $req = ConvertFrom-SitSupportRequest -Text $Text -NowUtc $NowUtc }
+    catch {
+        $why = ($_.Exception.Message -split "`n")[0]
+        $null = & $Audit 'support.refused' '' '' '' 'refused' $why
+        return (& $out $false '' $why $null @())
+    }
+    $act = "support.request.$($req.Action)"
+    $no = Get-SitSupportVerdict -Level $Level -Action $req.Action
+    if (-not $no -and $req.Action -eq 'open') { $no = Test-SitSupportChangeSigned -Request $req -Message $Message }
+    if ($no) { $null = & $Audit $act $req.Reason $req.OpenedBy $req.Ticket 'refused' $no; return (& $out $false $req.Action $no $req @()) }
+    try {
+        $call = Get-SitSupportCall -Request $req
+        $rows = @(& $Sql $call.Query $call.Parameters)
+        $null = & $Audit $act $req.Reason $req.OpenedBy $req.Ticket 'ok' ''
+        & $out $true $req.Action '' $req $rows
+    } catch {
+        $why = ($_.Exception.Message -split "`n")[0]
+        $null = & $Audit $act $req.Reason $req.OpenedBy $req.Ticket 'refused' $why
+        & $out $false $req.Action $why $req @()
+    }
+}
+
 function Get-SitSupportSessionKey {
     <# Pure. The key ONE support session is known by (security review L2: at most 8 hours in total from its own start, a
        key that ran out is never opened again; Invardia 2026-12-04): the session id when there is one; else the ticket of

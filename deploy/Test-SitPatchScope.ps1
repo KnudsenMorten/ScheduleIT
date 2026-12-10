@@ -108,15 +108,21 @@ function Sync-SitPatchKeep {
 function Test-SitPatchScopeLive {
     # the live check with the deploy identity ($Auth); returns the findings. -Install: the install's profile
     # (deploy\SitInstall.ps1), default the internal install. -Split (RERUN-PATCH-SCOPE, 1.2.45): returns
-    # Split-SitPatchScopeDrift's { Stop; Deferred } instead - only for a caller that deploys caj-sit-imagepatch next
-    param([Parameter(Mandatory)]$Auth, [Parameter(Mandatory)][string]$Repo, $Install, [switch]$Split)
+    # Split-SitPatchScopeDrift's { Stop; Deferred } instead - only for a caller that deploys caj-sit-imagepatch next.
+    # -Removed (1.2.45 review B-L4, lane l47b): the jobs THIS run deleted and read back as gone (supportQuery on -> off deletes
+    # caj-sit-support-query): the resource group's job LIST may still show one for a while after its GET answers 404, and it
+    # must never count - its image needs no keeping. A removed job still NAMED in the patch job's SIT_PATCH_JOBS is said (WARN)
+    # and left out (the patch job skips a job that does not exist; Deploy-SitImagePatchJob re-writes the list)
+    param([Parameter(Mandatory)]$Auth, [Parameter(Mandatory)][string]$Repo, $Install, [switch]$Split, [string[]]$Removed = @())
     if (-not $Install) { $Install = Get-SitInstallProfile -Install internal -Repo $Repo }
+    $gone = @($Removed | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
     $base = Read-SitInstallFacts $Install
     $rights = Get-SitPatchScopeFromRights (Get-SitInstallRights -Profile $Install -Rights (Get-Content (Join-Path $Repo 'deploy\sit-identity-rights.json') -Raw | ConvertFrom-Json))
     $arm = 'https://management.azure.com'
     $rgId = "/subscriptions/$($base.subscriptionId)/resourceGroups/$($base.resourceGroup)"
     $inRg = @(foreach ($k in 'jobs', 'containerApps') {
             foreach ($x in @((Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/$k`?api-version=2025-01-01" -Auth $Auth).value)) {
+                if ($k -eq 'jobs' -and "$($x.name)" -in $gone) { continue }   # deleted by this run (read back 404): never counted
                 [pscustomobject]@{ name = $x.name; kind = $k; image = "$($x.properties.template.containers[0].image)"; env = @($x.properties.template.containers[0].env) }
             }
         })
@@ -129,7 +135,9 @@ function Test-SitPatchScopeLive {
     $envv = { param($n) "$(@($pj.env | Where-Object name -eq $n)[0].value)" }
     # a customer's caj-sit-support is never patched (Invardia ruling 2026-12-05): kept by the clean-up instead
     $excl = if ($Install.Kind -ne 'internal') { @($script:SitPatchExcludedJobs) } else { @() }
-    $da = @{ Rights = $rights; DeployedJobs = ((& $envv 'SIT_PATCH_JOBS') -split ','); DeployedApp = (& $envv 'SIT_PATCH_APP'); InRg = $inRg; Registry = $base.registry
+    $dj = @((& $envv 'SIT_PATCH_JOBS') -split ',' | Where-Object { $_ })
+    foreach ($g in @($dj | Where-Object { $_ -in $gone })) { Write-SitLog "patch scope: $g was deleted by this run but caj-sit-imagepatch's SIT_PATCH_JOBS still names it - the patch job skips a job that does not exist ('not patched'); deploy\Deploy-SitImagePatchJob.ps1 re-writes the list" WARN }
+    $da = @{ Rights = $rights; DeployedJobs = @($dj | Where-Object { $_ -notin $gone }); DeployedApp = (& $envv 'SIT_PATCH_APP'); InRg = $inRg; Registry = $base.registry
         Excluded = $excl; DeployedKeep = ((& $envv 'SIT_PATCH_KEEP') -split ',') }
     if ($Split) { return (Split-SitPatchScopeDrift @da) }
     Get-SitPatchScopeDrift @da

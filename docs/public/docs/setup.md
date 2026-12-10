@@ -69,7 +69,9 @@ You can set the alert mailbox, the recipients and the mail check mailbox later i
 4. **Builds the environment** from inside the verified release: the resource group, storage, a container registry, a Key Vault, managed identities, a Log Analytics workspace and a Container Apps environment; Azure SQL with Microsoft Entra sign-in only; the job identities' Microsoft Graph roles; the portal and its sign-in app registration with no secret; ScheduleIT's jobs in Azure, the image patch job included.
 5. **Closes what it opened** for the identity that ran it - its install-time Azure roles - and reads each back.
 6. **Writes a report** with the addresses, what was created with every right, the result with times, and the next steps. It prints the report's path, also when it stopped.
-7. **Ends with** "Deployed. Waiting for its licence to be assigned at Invardia." A trial ends with "Deployed. Waiting for its 60-day trial licence from Invardia."; Community, which needs no license, says that its updates come from the signed Community channel.
+7. **Ends with the licence state**, read the way the installation itself reads it: "Deployed. Licensed (valid)." when its licence is valid (for example when you run the installer again), "Deployed. Waiting for its licence to be assigned at Invardia." while no licence is assigned yet. A trial waiting for its licence ends with "Deployed. Waiting for its 60-day trial licence from Invardia."; Community, which needs no license, says that its updates come from the signed Community channel.
+
+When Invardia is busy (it answers HTTP 429 or 503), the installer waits the time Invardia names (Retry-After, at most 2 minutes each time, 3 attempts) before it asks you to run the two lines again later.
 
 Your computer reaches the database only during the install: a temporary firewall rule for your one public address is added, and removed at the end of the step, also when the step fails.
 
