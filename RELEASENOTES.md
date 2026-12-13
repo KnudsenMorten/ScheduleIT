@@ -3,6 +3,9 @@
 > What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
 > [docs/DESIGN.md](docs/DESIGN.md).
 
+## 1.2.50 - 2026-12-13
+- **Security fix - support sessions open as approved:** the update job read the support session's id and start from the wrong part of Invardia's answer (the support state instead of the support consent, where the framework puts them), so a support session opened without a ticket was refused and its temporary database access never granted. It now reads both from the consent answer; a session is still known only by its id or its ticket, and still ends at its time, 8 hours at most.
+
 ## 1.2.49 - 2026-12-13
 - **The on-demand portal stops again:** the watcher's "Portal deployed" setup check opened the portal's address on every 5-minute check, so an on-demand portal never scaled to zero and cost as much as 24x7. The check now opens it every cycle only when the portal runs 24x7; on demand it opens it once a day (every hour after a failed answer) and the setup step shows the last answer in between.
 

@@ -376,13 +376,16 @@ function ConvertFrom-SitSupportConsent {
             $by = "$($s.openedBy)".Trim(); if ($by.Length -lt 3) { $by = 'Invardia support' }; if ($by.Length -gt 200) { $by = $by.Substring(0, 200) }
             $tk = if ("$($s.ticketNumber)" -cmatch '^[A-Za-z0-9-]{1,40}$') { "$($s.ticketNumber)" } else { $null }
             # the session's identity (Invardia 2026-12-04): sessionId with openedUtc as its start; else the active ticket
-            # (its start = the first time this install saw it open, kept in the marker); else no admin at all
-            $sid = if ($s.PSObject.Properties['sessionId'] -and "$($s.sessionId)") { "$($s.sessionId)" } else { '' }
+            # (its start = the first time this install saw it open, kept in the marker); else no admin at all.
+            # 1.2.50 (found by a live proof at a customer installation): both are on the supportConsent answer ($c), as the
+            # framework's 2026-12-04 change says - never on the support state object ($s), which carries no sessionId; reading
+            # $s refused every session that had no ticket
+            $sid = if ($c -and $c.PSObject.Properties['sessionId'] -and "$($c.sessionId)") { "$($c.sessionId)" } else { '' }
             $start = $null
-            if ($sid -and $s.PSObject.Properties['openedUtc'] -and $s.openedUtc) {
+            if ($sid -and $c.PSObject.Properties['openedUtc'] -and $c.openedUtc) {
                 $t0 = [datetime]::MinValue
-                if ($s.openedUtc -is [datetime]) { $start = $s.openedUtc.ToUniversalTime() }
-                elseif ([datetime]::TryParse("$($s.openedUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$t0)) { $start = $t0 }
+                if ($c.openedUtc -is [datetime]) { $start = $c.openedUtc.ToUniversalTime() }
+                elseif ([datetime]::TryParse("$($c.openedUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$t0)) { $start = $t0 }
             }
             $key = Get-SitSupportSessionKey -Source invardia -Id $sid -Ticket $tk
             $session = if ($key) { [pscustomobject]@{ State = 'open'; Until = $until; Reason = $reason; Ticket = $tk; OpenedBy = $by; Minutes = $m; Key = $key; StartUtc = $start } }

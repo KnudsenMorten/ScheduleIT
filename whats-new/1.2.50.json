@@ -1,0 +1,13 @@
+{
+  "version": "1.2.50",
+  "date": "2026-12-13",
+  "type": "security",
+  "summary": "A security fix: an approved Invardia support session now opens its temporary database access, and only for that session.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Support sessions open as approved",
+      "text": "An Invardia support session that you approved no longer fails to open its temporary database access. ScheduleIT now reads the session number where Invardia sends it, so every session is still limited to its own time."
+    }
+  ]
+}
