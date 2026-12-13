@@ -272,3 +272,15 @@ function Invoke-SitDeployImagePrune {
     }
     $res
 }
+
+function Save-SitDeployPruneState {
+    <# IMAGEPRUNE-FRESH (1.2.48, task 6b621839): the deploy's clean-up (internal and the installer) recorded for the heartbeat -
+       releases/imagepatch-state.json imagePrune + imagePruneAtUtc + imagePruneVersion (this checkout's VERSION), merged with
+       the other deploy's repositories of the same version (src/ScheduleIT/ScheduleIT.ImagePatch.ps1 Save-SitImagePruneState;
+       needs the ScheduleIT module, which Deploy-SitWeb / Deploy-SitCloudJobs import). Never fails the deploy: said. #>
+    param([AllowEmptyCollection()][object[]]$Results = @(), [Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)]$Auth, [Parameter(Mandatory)][string]$Repo)
+    $ver = try { "$(Get-Content -LiteralPath (Join-Path $Repo 'VERSION') -TotalCount 1)".Trim() } catch { '' }
+    $why = Save-SitImagePruneState -Account $Account -Auth $Auth -Report (ConvertTo-SitDeployPruneReport -Results @($Results)) -ProductVersion $ver -Merge
+    if ($why) { Write-SitLog "image prune: the clean-up is NOT recorded for the heartbeat ($why) - the next deploy records it" WARN }
+    else { Write-SitLog "image prune: recorded for the heartbeat (releases/imagepatch-state.json, version $ver)" OK }
+}

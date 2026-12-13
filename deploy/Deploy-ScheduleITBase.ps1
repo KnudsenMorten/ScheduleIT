@@ -83,6 +83,11 @@ $RegistryName = $globalNames.Registry
 $VaultName    = $globalNames.KeyVault         # framework §5.5: kv-<p>-<t>
 $InstallKeySecret = 'invardia-install-key'
 Import-Module (Join-Path $PSScriptRoot '..\src\ScheduleIT\ScheduleIT.psm1') -Force   # Resolve-SitReaderScopes (pure)
+# ENGINE-JOB-RIGHT-NARROW (1.2.48, owner decision 3ef43d9b; framework RIGHTS-1 v2 point 7b): a rights file that gives a
+# ScheduleIT identity a job write right at the resource group or wider, or a right on the updater / image patch / support-query
+# jobs beyond the updater's own and the image patch's (decision a5491fd1), is REFUSED before anything is granted
+$jobRightFindings = @(Get-SitJobRightRowFindings -Rights $rights)
+if ($jobRightFindings.Count) { throw "the rights file breaks RIGHTS-1 7b (job rights per job, never resource-group wide) - nothing granted: $($jobRightFindings -join ' | ')" }
 # azure-reader's resource groups (review 1.2.16 M2): the parameter, else the kept setting, else the install's own group
 if (-not $PSBoundParameters.ContainsKey('PkgReaderResourceGroups')) {
     $kept = $inst.FactsPath
@@ -180,6 +185,14 @@ foreach ($c in 'config', 'logs', 'sit-signin-sessions', 'releases', 'sit-pkg-inb
 foreach ($tb in 'runs', 'commands', 'audit', 'agents', 'alerts', 'roles', 'hosts') { Put "$stId/tableServices/default/tables/$tb" '2023-05-01' @{} | Out-Null }
 # the wake-up queue for caj-sit-commands (owner/Invardia 2026-11-24, option B'): the portal may only enqueue to it
 Put "$stId/queueServices/default/queues/sit-commands" '2023-05-01' @{ properties = @{ metadata = @{ purpose = 'wake-up for caj-sit-commands' } } } | Out-Null
+# QUEUE-START-1 (owner decision d9d532f5 "A) Queue start"; 1.2.48): the start queue of each job that runs as another identity
+# (sit-intune-check, sit-dismiss-riskyuser, sit-pkg-proof) - only where the install's rights copy names it (the vendor's
+# install: a customer's copy drops them, Get-SitInstallRights), so its rights below can be granted and read back
+$qsAllRows = @($rights.roles | ForEach-Object { @($_.rights.azure) } | ForEach-Object { ("$_" -replace '\s*\[[^\]]*\]', '').Trim() })
+foreach ($qj in @(Get-SitQueueStartJobs)) {
+    $qq = Get-SitQueueStartQueue $qj
+    if (@($qsAllRows | Where-Object { $_ -like "*@<st>/queues/$qq" }).Count) { Put "$stId/queueServices/default/queues/$qq" '2023-05-01' @{ properties = @{ metadata = @{ purpose = "start messages for $qj (QUEUE-START-1)" } } } | Out-Null }
+}
 # the ONE queue the Invardia Support app may send to: its support requests for caj-sit-support (SECAUDIT-1a 4b), customer installs
 if ($inst.Kind -ne 'internal') { Put "$stId/queueServices/default/queues/sit-support" '2023-05-01' @{ properties = @{ metadata = @{ purpose = 'support requests for caj-sit-support' } } } | Out-Null }
 # PRIVATE-SUPPORT-READ-1 v2 (lane l44a, EPS finding S4): the support-query job's OWN queue - the signed read requests, the job's
@@ -380,12 +393,30 @@ foreach ($role in $rights.roles) {
         }
         # the image patch's wake queue (Invardia ruling 2026-12-05): its three rights are read back too
         if ($scope.Trim() -eq '<st>/queues/sit-imagepatch' -and -not (Test-SitDryRun)) { Confirm-SitRoleAssignment -Scope $sc -PrincipalId $p -RoleDefinitionId (Get-RoleDefId $name.Trim()) -RoleName $name.Trim() -Auth $auth | Out-Null; Write-SitLog "$($role.role): $($name.Trim()) on the queue sit-imagepatch read back" OK }
+        # ... and the start queues (QUEUE-START-1, 1.2.48): the new rights read back BEFORE any old job right can go
+        if ($scope.Trim() -match '^<st>/queues/(.+)$' -and $Matches[1] -in @(Get-SitQueueStartJobs | ForEach-Object { Get-SitQueueStartQueue $_ }) -and -not (Test-SitDryRun)) { $qn = $Matches[1]; Confirm-SitRoleAssignment -Scope $sc -PrincipalId $p -RoleDefinitionId (Get-RoleDefId $name.Trim()) -RoleName $name.Trim() -Auth $auth | Out-Null; Write-SitLog "$($role.role): $($name.Trim()) on the start queue $qn read back" OK }
     }
+}
+
+# ---- SUPPORT-CHANGE-SIGNED-1 point 4 (1.2.48): on the queue path the caller allow-list is RBAC - ONLY the registered Invardia
+# Support app may send to sit-support. Read back on every run of this deploy (setup and every re-run): any other principal whose
+# role, at or above the queue, can add a message is named (ERROR; nothing is removed - a customer's own assignment is theirs).
+# A signed open still needs Invardia's signature in the job, so a foreign sender cannot open anything; the line says who to remove.
+if ($inst.Kind -ne 'internal' -and -not (Test-SitDryRun)) {
+    try {
+        # the Support app (this run's own identity when the install is made through it; at level none deploy\Deploy-SitSql.ps1
+        # takes its sender away right after, read back there)
+        $okSender = @(if ($ia.Kind -eq 'support' -and "$($ia.ObjectId)") { "$($ia.ObjectId)" })
+        $sv = Test-SitSupportQueueSenders -Auth $auth -QueueId "$stId/queueServices/default/queues/sit-support" -Allowed $okSender
+        foreach ($f in @($sv.Foreign)) { Write-SitLog "sit-support: principal $($f.PrincipalId) can send support requests ($($f.Why), role $($f.RoleDefinitionId) at $($f.Scope)) - only the Invardia Support app may (SUPPORT-CHANGE-SIGNED-1); remove that role assignment" ERROR }
+        if (-not @($sv.Foreign).Count) { Write-SitLog "sit-support: only the Invardia Support app can send support requests$(if (-not $okSender.Count) { ' (here: no principal at all)' }) - read back" OK }
+    } catch { Write-SitLog "sit-support: who can send support requests was not read ($(("$_" -split "`n")[0])) - the next deploy reads again" WARN }
 }
 
 # ---- the read-back the other way (1.2.37, RIGHTS-HANDOVER-CONVERTER (e)): every Azure role assignment an id-sit-* identity
 # holds at, above or below the install's resource group that the list does NOT name is REPORTED (WARN) - never removed (the
 # deploy only grants). The updater's leftover Jobs Operator assignments of 2026-11-19 went unnoticed for 3 weeks. GET only.
+$rgJobWrite = @()
 if (-not (Test-SitDryRun)) {
     try {
         $sitPrincipals = @{}
@@ -411,7 +442,44 @@ if (-not (Test-SitDryRun)) {
             Write-SitLog (Get-SitUnlistedRightLine -Unlisted $u -RoleName $rn) WARN
         }
         if (-not $unlisted.Count) { Write-SitLog "rights read-back: every Azure role assignment of the $($sitPrincipals.Count) id-sit-* identities is in the list" OK }
+        # ENGINE-JOB-RIGHT-NARROW (1.2.48, owner decision 3ef43d9b; RIGHTS-1 v2 point 7b): a job WRITE right of a ScheduleIT
+        # identity at the resource group or wider is REFUSED (below, outside this read's own error handling), never only reported
+        # the role NAME of every assignment of ours at the resource group or wider (the Container Apps roles are judged by name)
+        foreach ($x in @($liveRa | Where-Object { $_ -and $sitPrincipals.ContainsKey("$($_.properties.principalId)") -and (Test-SitRgWideScope -Scope "$($_.properties.scope)" -RgId $rgId) })) {
+            $g = ("$($x.properties.roleDefinitionId)" -split '/')[-1].ToLowerInvariant()
+            if (-not $rdName.ContainsKey($g)) { try { $rdName[$g] = "$((Invoke-SitRest -Uri "$arm$subId/providers/Microsoft.Authorization/roleDefinitions/$g`?api-version=2022-04-01" -Auth $auth -MaxRetries 1).properties.roleName)" } catch { $rdName[$g] = '' } }
+        }
+        $rgJobWrite = @(Find-SitRgJobWriteAssignments -Live $liveRa -Principals $sitPrincipals -ResourceGroupId $rgId -RoleNames $rdName)
     } catch { Write-SitLog "rights read-back: not done ($(("$_" -split "`n")[0])) - nothing was changed; the next deploy reads again" WARN }
+}
+if ($rgJobWrite.Count) {
+    $fix = @(Format-SitRoleAssignmentRemoval -Assignments @($rgJobWrite | ForEach-Object Item) -RoleNames $rdName)
+    foreach ($w in $rgJobWrite) { Write-SitLog "rights read-back: REFUSED - $($w.Identity) holds '$(if ($w.RoleName) { $w.RoleName } else { $w.RoleDefinitionId })' on $($w.Scope): a job write right is per job only, never on the resource group or wider (RIGHTS-1 7b, owner decision 3ef43d9b)" ERROR }
+    throw "REFUSED: $($rgJobWrite.Count) job write right(s) of a ScheduleIT identity at the resource group or wider (RIGHTS-1 7b) - the install stops here; remove them, then run it again: $($fix -join ' | ')"
+}
+
+# ---- PRIVATE-SUPPORT-READ-1 point 13 (v3; PSR-2, lane l48k): SETUP registers id-sit-support-read's object id with Invardia
+# (PUT /api/support/sit/query-identity, the install key + install id - Register-SitSupportQueryIdentity), right after
+# the identity exists and is READ BACK here. Only while supportQuery is on. The install key is read from the install's own
+# vault with the Secrets Officer right this deploy already holds there; a placeholder key (a new install: Invardia issues it
+# later) = nothing sent, the updater registers once the key is there. Any failure = one line, never a failed deploy: the
+# updater registers on its next run (and again whenever the identity is re-made, IDENTITY-MOVE-1).
+if ($supportQueryNow -eq 'on' -and -not (Test-SitDryRun)) {
+    try {
+        . (Join-Path $PSScriptRoot 'SitSupportQuery.ps1')   # Get-SitSupportQueryInstallId (pure)
+        $sqId = Get-Arm "$rgId/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-sit-support-read" '2023-01-31'
+        $sqOid = "$($sqId.properties.principalId)"
+        if ($sqOid -notmatch '^[0-9a-fA-F-]{36}$' -or ($ids['id-sit-support-read'] -and "$($ids['id-sit-support-read'].principalId)" -ne $sqOid)) { throw 'id-sit-support-read does not read back with the object id this run made' }
+        $sqKey = "$((Invoke-SitRest -Uri "https://$VaultName.vault.azure.net/secrets/$InstallKeySecret`?api-version=7.4" -Resource KeyVault -Auth $auth -MaxRetries 1).value)".Trim()
+        if (-not $sqKey -or $sqKey -eq 'not-issued') { Write-SitLog "support-query identity: not registered yet - no install key in $VaultName (Invardia issues it); caj-sit-updater registers object id $sqOid once it is there" INFO }
+        else {
+            Reset-SitInvardiaRetry -BudgetSec 120
+            $sqReg = Register-SitSupportQueryIdentity -Key $sqKey -InstallId (Get-SitSupportQueryInstallId -InstallId $InstallId) -ObjectId $sqOid
+            if ($sqReg.Ok) { Write-SitLog "support-query identity: id-sit-support-read (object id $sqOid) $($sqReg.Why) with Invardia" OK }
+            else { Write-SitLog "support-query identity: not registered ($($sqReg.Why)) - caj-sit-updater registers it on its next run" WARN }
+        }
+    } catch { Write-SitLog "support-query identity: not registered ($(Hide-SitInstallKey ("$_" -split "`n")[0])) - caj-sit-updater registers it on its next run" WARN }
+    finally { $sqKey = $null }
 }
 
 $out = [ordered]@{

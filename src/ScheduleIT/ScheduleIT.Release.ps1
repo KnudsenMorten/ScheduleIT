@@ -171,6 +171,24 @@ function Invoke-SitInvardiaCall {
     $script:SitRetry.Busy = "$What`: $iaWhy - the check ends ('waiting'); the next run asks again"
     [pscustomobject]@{ Response = $iaAnswer; Busy = $true; Why = $script:SitRetry.Busy; Attempts = $iaTry }
 }
+function Step-SitUplinkBeat {
+    <# UPDATE-RETRY-AFTER-1, the heartbeat clause ("a heartbeat that already met 503/429 on one call does not ask the next
+       Invardia call in the same beat"; 1.2.48, CONF-GAPS-1211 (g)). One uplink answer of the watcher's beat: -Code (0 = not
+       reached), its Retry-After -RetryAfter (as sent: a string, a header's string[], or $null), the record's -Kind.
+       A 503 or 429 marks this run BUSY - the same mark Invoke-SitInvardiaCall sets, so neither a later uplink POST of the beat
+       (heartbeat, setup report, health, guard, run records) nor the update-signal read is made - and returns the ONE line
+       to log (the status and the Retry-After as Invardia said it). Any other code -> $null, nothing marked.
+       Retry-After is NOT waited within the beat (the clause: the beat stops; the updater's own checks are the ones that
+       wait and ask again); nothing is dropped - every unsent record waits for the next beat. #>
+    param([int]$Code, [AllowNull()]$RetryAfter, [AllowEmptyString()][string]$Kind = '')
+    if ($Code -notin 429, 503) { return $null }
+    $ra = if ($null -eq $RetryAfter) { '' } else { "$(@($RetryAfter)[0])".Trim() }
+    if ($ra.Length -gt 64) { $ra = $ra.Substring(0, 64) }   # a header as sent, never a long text in the log
+    $said = if ($ra) { "Retry-After $ra" } else { 'no Retry-After' }
+    $what = if ("$Kind".Trim()) { "the $("$Kind".Trim()) record" } else { 'a record' }
+    $script:SitRetry.Busy = "the uplink: Invardia answered HTTP $Code ($said) on $what - the rest of this beat waits for the next beat"
+    "uplink: invardia.com answered HTTP $Code ($said) on $what - the rest of this beat's posts are not sent (UPDATE-RETRY-AFTER-1); nothing is dropped, the next beat sends them"
+}
 
 function Get-SitInstallPackage {
     <# A NEW Pro install's first signed release (SIT-CUSTOMER-INSTALL-1; the SI / PIM Pro installers' call): GET
@@ -256,7 +274,12 @@ function Invoke-SitProPull {
           # 'package' (SIT-CUSTOMER-INSTALL-1, Invardia 2026-12-04: "one way for all", as SI / PIM Pro): a NEW Pro install's
           # first release, before it has a key or a licence - GET /api/install/scheduleit/package?tenantId=&ring= signed in
           # as the installing identity (ARM audience, -Auth), the same signed 'code' manifest as the Pro channel
-          [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '')
+          [ValidatePattern('^$|^[0-9a-fA-F-]{36}$')][string]$TenantId = '',
+          # RING0-REAL-IMAGES-1 (c) (1.2.48, lane l48h; ScheduleIT.CodeRelease.ps1): a CODE release is STAGED - the archive and its
+          # parts uploaded, the expand-only schema step run (-SchemaStep, with the staged release's deploy/sql folder) - and its
+          # job-code pointers are NOT written: they move only after caj-sit-imagepatch proved the release's images
+          # (Invoke-SitCodeReleaseStep). An image-only release keeps its path. -ReadCodeState: the recorded staged release (seam).
+          [switch]$ImagesFollow, [scriptblock]$SchemaStep, [scriptblock]$ReadCodeState)
     $script:SitLastPull = $null   # what this pull saw (Get-SitLastPull): the image-only step reads it (1.2.23)
     $kp = @{}; if ($Keys) { $kp.Keys = $Keys }
     $kp.Kind = if ($Source -eq 'community') { 'community' } else { 'code' }
@@ -309,7 +332,7 @@ function Invoke-SitProPull {
     }
     $m = Test-SitSignedManifest -ManifestB64 "$($ans.manifestB64)" -Signature "$($ans.signature)" -KeyId "$($ans.keyId)" @kp
     $ver = "$($m.version)"; $seq = [long]$m.sequence
-    $script:SitLastPull = [pscustomobject]@{ Result = ''; Version = $ver; Sequence = $seq; Answer = $ans; Marker = $null; RanBefore = ''; Why = '' }
+    $script:SitLastPull = [pscustomobject]@{ Result = ''; Version = $ver; Sequence = $seq; Answer = $ans; Marker = $null; RanBefore = ''; Why = ''; Staged = $null; Commit = ''; Ring = "$($m.PSObject.Properties['ring'] ? $m.ring : '')" }
     # an answer's own (unsigned) fields must say what the signed manifest says (as SI): never a mixed answer
     foreach ($k in 'version', 'sha256', 'size', 'sequence') {
         $top = $ans.PSObject.Properties[$k]; $sig = $m.PSObject.Properties[$k]
@@ -418,6 +441,21 @@ function Invoke-SitProPull {
         & $Audit 'release.hold' "$ver sequence $seq needs at least $($mf.Value) first; installed $curVer" @{ Target = "release|$ver"; Outcome = 'held' }
         return (& $ended 'held')
     }
+    # RING0-REAL-IMAGES-1 (c): a code release already STAGED for its images is not downloaded or staged again while the image
+    # patch job builds and proves them; one the job rolled back / gave up on is HELD for this sequence (code and images stay)
+    if ($ImagesFollow) {
+        # a record that cannot be read stops the pull (fail closed: never a second stage or a pointer on a guess)
+        $cst = try { if ($ReadCodeState) { & $ReadCodeState } else { Read-SitCodeReleaseState -Account $Account -Auth $Auth } } catch { throw "the staged-release record (coderelease-state.json) could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing is staged or applied this run" }
+        $hold = Get-SitCodeReleaseHold -State $cst -Version $ver -Sequence $seq
+        if ($hold.Action -eq 'pending') {
+            Write-SitLog "$chan`: $ver (sequence $seq) is staged - $($hold.Why); its job code moves after their proof"
+            $script:SitLastPull.Result = 'images-pending'; return 'images-pending'
+        }
+        if ($hold.Action -eq 'refused') {
+            Write-SitLog "$chan`: $ver (sequence $seq) NOT applied - $($hold.Why); this install stays on the release it runs (job code and images) until Invardia offers a newer one" WARN
+            $script:SitLastPull.Result = 'images-refused'; $script:SitLastPull.Why = $hold.Why; return 'images-refused'
+        }
+    }
 
     Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $WorkDir | Out-Null
     try {
@@ -453,12 +491,35 @@ function Invoke-SitProPull {
         $io = Join-Path $lay.Root 'image-only.json'; if (Test-Path -LiteralPath $io -PathType Leaf) { $script:SitLastPull.Marker = Get-SitImageOnlyMarker -Text (Get-Content -LiteralPath $io -Raw) -Version $ver }
         $commit = if (Test-Path (Join-Path $px 'COMMIT')) { "$(Get-Content (Join-Path $px 'COMMIT') -TotalCount 1)".Trim() } else { '' }
         if ($commit -notmatch '^[0-9a-f]{7,40}$') { $commit = '' }
-
-        Send-SitBlobFile -Account $Account -Container releases -Name $archive -InFile $a -ContentType 'application/zip' -Auth $Auth
-        foreach ($p in 'cloud', 'agent') { Send-SitBlobFile -Account $Account -Container releases -Name $parts[$p].name -InFile $parts[$p].path -ContentType 'application/zip' -Auth $Auth }
         $signed = [ordered]@{ manifestB64 = "$($ans.manifestB64)"; signature = "$($ans.signature)"; keyId = "$($ans.keyId)" }
         $now = [datetime]::UtcNow.ToString('o')
         $ptr = { param($p) [ordered]@{ version = $ver; commit = $commit; file = $parts[$p].name; sha256 = $parts[$p].sha256; sequence = $seq; archive = $archive; signed = $signed; publishedUtc = $now; source = $(if ($Source -eq 'community') { 'github' } else { 'invardia' }) } | ConvertTo-Json -Depth 4 -Compress }
+        # RING0-REAL-IMAGES-1 (c): a CODE release (no image-only.json) with images following is STAGED, never applied here
+        if ($ImagesFollow -and -not $script:SitLastPull.Marker -and $Source -ne 'package') {
+            # fail closed: without its commit the images cannot be built at the release commit - nothing staged, nothing moves
+            if (-not $commit) { throw "$archive names no commit (COMMIT) - its images cannot be built at the release commit; NOT applied (the job code and the images stay)" }
+            # the schema step of the STAGED release BEFORE any image or code moves: expand-only, so the old images keep reading
+            if ($SchemaStep) {
+                $cx = Join-Path $WorkDir 'cpart'; Expand-SitZipSafe -Path $parts['cloud'].path -DestinationPath $cx
+                $sd = Join-Path $cx 'repo/deploy/sql'
+                $sf = Join-Path $sd '001-schema.sql'
+                if (Test-Path -LiteralPath $sf -PathType Leaf) {
+                    $bad = @(Test-SitExpandOnlySql (Get-Content -LiteralPath $sf -Raw))
+                    if ($bad.Count) { throw "$ver's schema is not expand-only ($($bad[0])$(if ($bad.Count -gt 1) { " +$($bad.Count - 1) more" })) - the old images could not read it while the new ones are proven; NOT applied (the job code and the images stay)" }
+                }
+                & $SchemaStep $sd
+            }
+            Send-SitBlobFile -Account $Account -Container releases -Name $archive -InFile $a -ContentType 'application/zip' -Auth $Auth
+            foreach ($p in 'cloud', 'agent') { Send-SitBlobFile -Account $Account -Container releases -Name $parts[$p].name -InFile $parts[$p].path -ContentType 'application/zip' -Auth $Auth }
+            $script:SitLastPull.Staged = [ordered]@{ cloud = (& $ptr 'cloud'); agent = (& $ptr 'agent') }
+            $script:SitLastPull.Commit = $commit; $script:SitLastPull.RanBefore = "$curVer"
+            Write-SitLog "$chan`: $(if ($isRollback) { 'ROLLBACK ' })release $(if ($curVer) { "$curVer -> " })$ver STAGED (sequence $seq, commit $commit, signature + SHA-256 checked): its images are built from source and proven first; the job code moves after that" OK
+            $script:SitLastPull.Result = 'staged'
+            return 'staged'
+        }
+
+        Send-SitBlobFile -Account $Account -Container releases -Name $archive -InFile $a -ContentType 'application/zip' -Auth $Auth
+        foreach ($p in 'cloud', 'agent') { Send-SitBlobFile -Account $Account -Container releases -Name $parts[$p].name -InFile $parts[$p].path -ContentType 'application/zip' -Auth $Auth }
         # the agent first: a run that starts between the two writes then finds a consistent cloud release either way
         Set-SitBlob -Account $Account -Container releases -Name 'latest-canary.json' -Content (& $ptr 'agent') -Auth $Auth | Out-Null
         Set-SitBlob -Account $Account -Container releases -Name 'cloud-latest.json' -Content (& $ptr 'cloud') -Auth $Auth | Out-Null
@@ -524,6 +585,23 @@ function Save-SitPullOutcome {
 # Anything else is a failure of the run (never a guessed ring). The effective ring + where it came from go to
 # releases/ring-state.json; the watcher reports them in the heartbeat (Ring, Update.ringSource) and the portal header shows it.
 $script:SitRingStateBlob = 'ring-state.json'
+function Get-SitInvardiaInstallHeaders {
+    <# Pure. The headers this install sends on its key-authenticated Invardia calls (the ring call /head, the support-query
+       identity registration - PRIVATE-SUPPORT-READ-1 point 13): X-Invardia-Install-Key, and X-Invardia-Install-Id when the
+       install id is a GUID (SIT_INSTALL_ID, the heartbeat's InstallId). Never logged. #>
+    param([Parameter(Mandatory)][string]$Key, [AllowEmptyString()][AllowNull()][string]$InstallId = '')
+    $h = @{ 'X-Invardia-Install-Key' = $Key.Trim() }
+    if ("$InstallId" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { $h['X-Invardia-Install-Id'] = "$InstallId".ToLowerInvariant() }
+    $h
+}
+function Invoke-SitInvardiaJson {
+    <# One JSON call to Invardia -> { StatusCode (0 = not reached: DNS, TLS, timeout); Content; RetryAfter } - never throws on an
+       HTTP status (the caller decides; Invoke-SitInvardiaCall waits through 503 / 429). #>
+    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Uri, [hashtable]$Headers = @{}, $Body)
+    try { $r = Invoke-WebRequest -Method $Method -Uri $Uri -Headers $Headers -Body $Body -ContentType 'application/json' -SkipHttpErrorCheck -TimeoutSec 30 -ErrorAction Stop }
+    catch { return [pscustomobject]@{ StatusCode = 0; Content = ''; RetryAfter = $null } }
+    [pscustomobject]@{ StatusCode = [int]$r.StatusCode; Content = $(if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }); RetryAfter = (Get-SitAnswerRetryAfter $r) }
+}
 function Resolve-SitUpdateRing {
     <# Returns [pscustomobject]@{ State ('ok' | 'waiting'); Ring; RingSource ('record' | 'own'); Why; Head (the /head answer,
        or $null) }. State 'waiting' (UPDATE-RETRY-AFTER-1 gave up on a 503 / 429): Ring -1, RingSource '' - the caller pulls
@@ -534,16 +612,8 @@ function Resolve-SitUpdateRing {
     param([Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][AllowEmptyString()][string]$LicenceText,
           [AllowEmptyString()][AllowNull()][string]$OwnRing = '', [AllowEmptyString()][AllowNull()][string]$InstallId = '',
           [string]$BaseUrl = 'https://invardia.com', [scriptblock]$Http)
-    if (-not $Http) {
-        $Http = {
-            param($Method, $Uri, $Headers, $Body)
-            try { $r = Invoke-WebRequest -Method $Method -Uri $Uri -Headers $Headers -Body $Body -ContentType 'application/json' -SkipHttpErrorCheck -TimeoutSec 30 -ErrorAction Stop }
-            catch { return [pscustomobject]@{ StatusCode = 0; Content = ''; RetryAfter = $null } }   # not reached: DNS, TLS, timeout
-            [pscustomobject]@{ StatusCode = [int]$r.StatusCode; Content = $(if ($r.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($r.Content) } else { "$($r.Content)" }); RetryAfter = (Get-SitAnswerRetryAfter $r) }
-        }
-    }
-    $h = @{ 'X-Invardia-Install-Key' = $Key.Trim() }
-    if ("$InstallId" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { $h['X-Invardia-Install-Id'] = "$InstallId".ToLowerInvariant() }
+    if (-not $Http) { $Http = { param($Method, $Uri, $Headers, $Body) Invoke-SitInvardiaJson -Method $Method -Uri $Uri -Headers $Headers -Body $Body } }
+    $h = Get-SitInvardiaInstallHeaders -Key $Key -InstallId $InstallId
     $uri = "$BaseUrl/api/updates/scheduleit/head"
     $parse = { param($r) try { if ("$($r.Content)".Trim()) { "$($r.Content)" | ConvertFrom-Json } } catch { $null } }
     $field = { param($j, $n) if ($j -and $j.PSObject.Properties[$n]) { $j.$n } }
@@ -693,6 +763,29 @@ function Get-SitBackOfficeVersion {
         if ($v -match '^[0-9][0-9A-Za-z.+-]{0,40}$') { $v } else { '' }
     } catch { '' }
 }
+function Test-SitLicenceAskedAgain {
+    <# Pure (framework LICENCE-REQUEST: "A rejection is shown and never re-requested by itself"; CONF-GAPS-1211 (e), 1.2.48).
+       Does a PERSON's new request lift a rejection? -> $true only when a request exists (-RequestUtc, the time of the
+       sit.settings row LicenceRequestAgain) and it was made AFTER the rejection (-RejectedUtc; none recorded = any request
+       counts). Time alone never lifts a rejection: no request = $false, however long ago the rejection was. #>
+    param($RejectedUtc, $RequestUtc)
+    if ($null -eq $RequestUtc -or "$RequestUtc" -eq '') { return $false }
+    $q = ([datetime]$RequestUtc).ToUniversalTime()
+    if ($null -eq $RejectedUtc -or "$RejectedUtc" -eq '') { return $true }
+    $q -gt ([datetime]$RejectedUtc).ToUniversalTime()
+}
+function ConvertFrom-SitLicenceRequestRow {
+    <# Pure. The sit.settings row LicenceRequestAgain ({ setBy; setAt = CONVERT(char(19), SetUtc, 126) }) -> { At (UTC
+       [datetime]); By } or $null (no row, no readable time). The row is a person's new licence request after a rejection:
+       written by the Invardia Support app (the SQL admin group, audited by Invardia) on the customer's request - the portal
+       says "contact Invardia" - and read by the updater (SELECT on sit.settings, already granted). #>
+    param($Row)
+    if (-not $Row) { return $null }
+    $t = "$($Row.setAt)".Trim()
+    if (-not $t) { return $null }
+    try { $d = [datetime]::Parse($t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { return $null }
+    [pscustomobject]@{ At = $d; By = "$($Row.setBy)".Trim() }
+}
 function Invoke-SitLicenceKnock {
     <#
     .SYNOPSIS
@@ -702,12 +795,16 @@ function Invoke-SitLicenceKnock {
     | superseded <old>-><new> | current | current mismatch | check failed (1.2.32 (r), the daily safety check).
     Throws a plain-words reason on a refusal. -Http is a test seam (Method, Uri, Headers, Body -> StatusCode, Content,
     RetryAfter); every other call is the module's own.
+    LICENCE-REQUEST (1.2.48): a rejected request is NEVER asked again by itself - not after 7 days, not after 30, not when
+    the pull token is gone. Only a person's new request made after the rejection (-RequestAgainUtc / -RequestAgainBy, the
+    sit.settings row LicenceRequestAgain, ConvertFrom-SitLicenceRequestRow) asks again, and its answer clears the rejection.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$VaultName,
           [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$TenantId, [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F-]{36}$')][string]$InstallId,
           [string]$Version = '', [hashtable]$Auth = @{ Kind = 'Auto' }, [string]$BaseUrl = 'https://invardia.com',
-          [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Http, [scriptblock]$Audit = { param($Action, $Details, $More) })
+          [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Http, [scriptblock]$Audit = { param($Action, $Details, $More) },
+          [Nullable[datetime]]$RequestAgainUtc = $null, [string]$RequestAgainBy = '')
     if (-not $Http) {
         $Http = {
             param($Method, $Uri, $Headers, $Body)
@@ -723,7 +820,7 @@ function Invoke-SitLicenceKnock {
     $key = try { "$(Get-SitKeyVaultSecret -VaultName $VaultName -Name 'invardia-install-key' -Auth $Auth)".Trim() } catch { if ("$($_.Exception.Message)" -match '(?i)SecretNotFound|404|not found') { '' } else { throw } }
     $hasKey = [bool]($key -and $key -ne 'not-issued'); $key = $null
     # 1.2.31 (p): with the key the install still asks for a RENEWED or RE-ISSUED licence when one is due (never claims again)
-    if ($hasKey) { return (Invoke-SitLicenceRenewal -Account $Account -VaultName $VaultName -TenantId $TenantId -InstallId $InstallId -Version $Version -Auth $Auth -BaseUrl $BaseUrl -NowUtc $NowUtc -Http $Http -Audit $Audit) }
+    if ($hasKey) { return (Invoke-SitLicenceRenewal -Account $Account -VaultName $VaultName -TenantId $TenantId -InstallId $InstallId -Version $Version -Auth $Auth -BaseUrl $BaseUrl -NowUtc $NowUtc -Http $Http -Audit $Audit -RequestAgainUtc $RequestAgainUtc -RequestAgainBy $RequestAgainBy) }
     $sb = Get-SitBlob -Account $Account -Container releases -Name $script:SitLicenceStateBlob -Auth $Auth
     $st = if ($sb -and "$($sb.Content)".Trim()) { "$($sb.Content)" | ConvertFrom-Json -AsHashtable } else { @{} }
     $st.Remove('pullToken')   # never in the state blob: the token lives in the vault only
@@ -753,8 +850,15 @@ function Invoke-SitLicenceKnock {
         }
         $knocked = & $at 'knockedUtc'; $rejected = & $at 'rejectedUtc'
         $pullTok = & $getTok
-        $needKnock = -not $pullTok -or -not $knocked -or ($NowUtc - $knocked).TotalDays -ge 30 -or ("$($st['status'])" -eq 'Rejected' -and $rejected -and ($NowUtc - $rejected).TotalDays -ge 7)
-        if ("$($st['status'])" -eq 'Rejected' -and -not $needKnock) { return 'rejected' }
+        # LICENCE-REQUEST (1.2.48): a rejection holds until a PERSON asks again after it - never by time (the old 7 days),
+        # never by the 30-day re-knock, never because the pull token is gone
+        $askedAgain = $false
+        if ("$($st['status'])" -eq 'Rejected') {
+            if (-not (Test-SitLicenceAskedAgain -RejectedUtc $rejected -RequestUtc $RequestAgainUtc)) { return 'rejected' }
+            $askedAgain = $true
+            Write-SitLog "licence: $(if ($RequestAgainBy) { $RequestAgainBy } else { 'a person' }) asked again at $(& $iso ([datetime]$RequestAgainUtc)) after the rejection - the licence is requested again" OK
+        }
+        $needKnock = $askedAgain -or -not $pullTok -or -not $knocked -or ($NowUtc - $knocked).TotalDays -ge 30
         if ($needKnock) {
             $body = @{ product = 'scheduleit'; version = $Version; tenantId = $TenantId; installId = $InstallId.ToLowerInvariant(); edition = 'pro-single-tenant' } | ConvertTo-Json -Compress   # Invardia's catalogue edition id (Invardia 2026-12-05); the internal model stays pro/community
             # UPDATE-RETRY-AFTER-1: 503 / 429 waited through (Retry-After); not asked at all when Invardia said busy earlier
@@ -799,7 +903,7 @@ function Invoke-SitLicenceKnock {
         $a = $r.Content | ConvertFrom-Json
         switch ("$($a.status)") {
             'Pending' { $st.status = 'Pending'; $st.nextPollUtc = & $iso $NowUtc.AddSeconds($(if ($a.PSObject.Properties['pollAfterSeconds'] -and [int]$a.pollAfterSeconds -gt 0) { [int]$a.pollAfterSeconds } else { 1800 })); & $save; return 'waiting' }
-            'Rejected' { $st.status = 'Rejected'; $st.rejectedUtc = & $iso $NowUtc; & $save; & $Audit 'licence.reject' "Invardia rejected the licence request$(if ($a.PSObject.Properties['reason']) { ": $($a.reason)" })" @{ Target = 'licence|scheduleit'; Outcome = 'refused' }; Write-SitLog "licence: Invardia rejected the request$(if ($a.PSObject.Properties['reason']) { ": $($a.reason)" }) - asked again in 7 days" WARN; return 'rejected' }
+            'Rejected' { $st.status = 'Rejected'; $st.rejectedUtc = & $iso $NowUtc; & $save; & $Audit 'licence.reject' "Invardia rejected the licence request$(if ($a.PSObject.Properties['reason']) { ": $($a.reason)" })" @{ Target = 'licence|scheduleit'; Outcome = 'refused' }; Write-SitLog "licence: Invardia rejected the request$(if ($a.PSObject.Properties['reason']) { ": $($a.reason)" }) - never asked again by itself; a person's new request asks again (contact Invardia)" WARN; return 'rejected' }
             'Approved' {
                 # approved while the signer has not delivered yet (signing: true, no licence object - three customer installs,
                 # 2026-12-06 01:30): WAITING, polled again at pollAfterSeconds - never a failed run (as PIM does)
@@ -912,10 +1016,12 @@ function Get-SitLicenceRenewalDue {
                   with its OWN token, whatever the reason now (review round 2 M-a: a new knock would replace the request and
                   its token, so an approval of the old one could never be collected) - as the first-claim path
          a back-off after a refusal (422 / 429) -> wait until renewRetryAfterUtc
-         rejected -> asked again after 7 days; any knock within 24 h -> wait. No exception for a NEW supersededBy (review
-                  round 2: the note's blob is writable by servers and package runners, so a forged note must cause at most
-                  one proven knock a day) #>
-    param($Licence, [hashtable]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [bool]$HasPullToken = $false)
+         rejected -> LICENCE-REQUEST (1.2.48): NEVER asked again by itself, whatever the reason (renewal, superseded, daily) or
+                  the time since - only a person's new request made after the rejection (-RequestAgainUtc, Test-SitLicenceAskedAgain)
+                  knocks again, at once (Why 'asked again'; a back-off still holds it). Any other knock within 24 h -> wait.
+                  No exception for a NEW supersededBy (review round 2: the note's blob is writable by servers and package
+                  runners, so a forged note must cause at most one proven knock a day) #>
+    param($Licence, [hashtable]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [bool]$HasPullToken = $false, $RequestAgainUtc = $null)
     $NowUtc = $NowUtc.ToUniversalTime()
     $o = { param($a, $r, $w) [pscustomobject]@{ Action = $a; Reason = $r; Why = $w } }
     $at = { param($k) if (-not ($State.Contains($k) -and "$($State[$k])")) { return $null }; $v = $State[$k]; if ($v -is [datetime]) { return $v.ToUniversalTime() }; try { [datetime]::Parse("$v", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $null } }
@@ -937,7 +1043,15 @@ function Get-SitLicenceRenewalDue {
     # (Limit-SitStoredBackoff) - a clamp made only here would move with the clock and never end
     $retry = & $at 'renewRetryAfterUtc'
     if ($retry -and $NowUtc -lt $retry) { return (& $o 'wait' $reason 'backoff') }
-    if ($status -eq 'Rejected') { $rj = & $at 'renewRejectedUtc'; if ($rj -and ($NowUtc - $rj).TotalDays -lt 7) { return (& $o 'wait' $reason 'rejected') } }
+    if ($status -eq 'Rejected') {
+        if (-not (Test-SitLicenceAskedAgain -RejectedUtc (& $at 'renewRejectedUtc') -RequestUtc $RequestAgainUtc)) { return (& $o 'wait' $reason 'rejected') }
+        # a person asked after the rejection: at once - but a knock or a failed check made SINCE that request still holds the
+        # next one for 24 h (at most one knock a day per request, whatever Invardia answers)
+        $q = ([datetime]$RequestAgainUtc).ToUniversalTime()
+        $since = @($knocked, (& $at 'licenceCheckAttemptUtc') | Where-Object { $_ -and $_ -gt $q } | Sort-Object -Descending)[0]
+        if ($since -and ($NowUtc - $since).TotalHours -lt 24) { return (& $o 'wait' $reason 'asked within 24 h') }
+        return (& $o 'knock' $reason 'asked again')
+    }
     if ($reason -eq 'daily') {
         # 1.2.32 (r): the daily safety check - Invardia answers a proven knock whose licence is the newest valid one with
         # 'current' (no request, no mail, never a second licence), so a knock at most once per 24 h is safe. The last knock or
@@ -987,7 +1101,7 @@ function Invoke-SitLicenceRenewal {
     invardia-licence (the same secret). The install key is never claimed again. Returns
       has-key            nothing due (the old answer: nothing sent)
       pending            asked / waiting for Invardia (the stored licence stays and works)
-      rejected           Invardia rejected the request (asked again after 7 days)
+      rejected           Invardia rejected the request (never asked again by itself - only a person's new request, LICENCE-REQUEST 1.2.48)
       no newer licence   Invardia delivered nothing newer than the stored licence (nothing stored)
       current            1.2.32 (r): Invardia says the stored licence is the newest valid one (nothing stored, the check's time
                          recorded); 'current mismatch' when the answer names another licence id (WARN, nothing stored);
@@ -1001,7 +1115,8 @@ function Invoke-SitLicenceRenewal {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$VaultName, [Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$InstallId,
           [string]$Version = '', [hashtable]$Auth = @{ Kind = 'Auto' }, [string]$BaseUrl = 'https://invardia.com', [datetime]$NowUtc = [datetime]::UtcNow,
-          [Parameter(Mandatory)][scriptblock]$Http, [scriptblock]$Audit = { param($Action, $Details, $More) })
+          [Parameter(Mandatory)][scriptblock]$Http, [scriptblock]$Audit = { param($Action, $Details, $More) },
+          [Nullable[datetime]]$RequestAgainUtc = $null, [string]$RequestAgainBy = '')
     $TenantId = $TenantId.ToLowerInvariant()
     $lic = Read-SitLicenceText -VaultName $VaultName -Account $Account -Auth $Auth -Channel 'pro'
     if (-not ($lic.Trim() -and $lic.Trim() -ne 'not-issued')) { return 'has-key' }   # nothing held = nothing to prove with
@@ -1030,20 +1145,21 @@ function Invoke-SitLicenceRenewal {
     $hasTok = [bool](& $getTok)
     # A-R2 (lane l39d): a renewal back-off a 1.2.37 updater stored uncapped is clamped to now + 24 h and saved, so it ends
     if (Limit-SitStoredBackoff -State $st -Key 'renewRetryAfterUtc' -NowUtc $NowUtc) { & $save; Write-SitLog "licence: the stored renewal back-off was further than 24 h away - asked again at $($st['renewRetryAfterUtc']) at the latest" WARN }
-    $due = Get-SitLicenceRenewalDue -Licence $cur -State $st -NowUtc $NowUtc -HasPullToken $hasTok
+    $due = Get-SitLicenceRenewalDue -Licence $cur -State $st -NowUtc $NowUtc -HasPullToken $hasTok -RequestAgainUtc $RequestAgainUtc
     $what = switch ($due.Reason) { 'superseded' { "the re-issued licence$(if ("$($st['supersededBy'])") { " $($st['supersededBy'])" })" } 'daily' { 'a newer licence (the daily check)' } default { 'a renewed licence' } }
     if ($due.Action -eq 'wait' -and $due.Why -eq 'backoff' -and "$($st['renewRefusedKind'])" -eq 'validation' -and "$($st['renewRefusedBoVersion'])") {
         # as the first knock (Invardia ruling 2026-12-05): a validation 422 is asked again at once when the back office changed
         $bo = Get-SitBackOfficeVersion -BaseUrl $BaseUrl -Http $Http
         if ($bo -and $bo -ne "$($st['renewRefusedBoVersion'])") {
             Write-SitLog "licence: Invardia's back office is $bo now ($($st['renewRefusedBoVersion']) refused the renewal request as invalid) - asking again at once" OK
-            $st.Remove('renewRetryAfterUtc'); $due = Get-SitLicenceRenewalDue -Licence $cur -State $st -NowUtc $NowUtc -HasPullToken $hasTok
+            $st.Remove('renewRetryAfterUtc'); $due = Get-SitLicenceRenewalDue -Licence $cur -State $st -NowUtc $NowUtc -HasPullToken $hasTok -RequestAgainUtc $RequestAgainUtc
         }
     }
     switch ($due.Action) {
         'none' { return 'has-key' }
         'wait' { return $(if ($due.Why -eq 'rejected') { 'rejected' } elseif ("$($st['renewStatus'])" -eq 'NoNewer') { 'no newer licence' } else { 'pending' }) }
     }
+    if ($due.Why -eq 'asked again') { Write-SitLog "licence: $(if ($RequestAgainBy) { $RequestAgainBy } else { 'a person' }) asked again at $(& $iso ([datetime]$RequestAgainUtc)) after the rejection - $what is requested again" OK }
     if ($due.Action -eq 'knock') {
         # the proof of possession (CR8 B2): the stored licence's id AND the SHA-256 of its file; its end (renewalFor's "ends later")
         $body = [ordered]@{ product = 'scheduleit'; version = $Version; tenantId = $TenantId; installId = $InstallId.ToLowerInvariant(); edition = (ConvertTo-SitKnockEdition $cur.Sku)
@@ -1126,7 +1242,7 @@ function Invoke-SitLicenceRenewal {
         'Pending' { $st.renewStatus = 'Pending'; $st.renewNextPollUtc = & $iso (& $poll $a 1800); & $clearHint; & $save; Write-SitLog "licence: $what is pending at Invardia - the licence $curId stays in use" OK; return 'pending' }
         'Rejected' {
             & $setTok ''; $st.renewStatus = 'Rejected'; $st.renewRejectedUtc = & $iso $NowUtc; & $clearHint; & $save
-            Write-SitLog "licence: Invardia rejected the request for $what$(if ($a.PSObject.Properties['reason'] -and $a.reason) { ": $($a.reason)" }) - the licence $curId stays; asked again in 7 days" WARN
+            Write-SitLog "licence: Invardia rejected the request for $what$(if ($a.PSObject.Properties['reason'] -and $a.reason) { ": $($a.reason)" }) - the licence $curId stays; never asked again by itself, a person's new request asks again (contact Invardia)" WARN
             return 'rejected'
         }
         'Approved' { }

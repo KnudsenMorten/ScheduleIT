@@ -47,6 +47,58 @@ function Test-SitNeverRight {
     if ($id -and $script:SitNeverRoleIds.Contains($id)) { return $true }
     [bool](@($script:SitNeverRoleNames | Where-Object { $_ -ieq "$RoleName".Trim() }).Count)
 }
+# ENGINE-JOB-RIGHT-NARROW (1.2.48, owner decision 3ef43d9b "A) Narrow it to the engine's own jobs"; framework RIGHTS-1 v2 point
+# 7b): a job WRITE right (it can change a job's settings or command, or start it with an override under the job's identity) is
+# held per JOB on the identity's own jobs only - never on the install's resource group or wider, and never on the updater /
+# image patch / support-query jobs except the updater's own and the image patch's (owner decision a5491fd1). Owner and
+# Contributor by their built-in GUIDs (the same in every tenant), the Container Apps roles by name.
+$script:SitJobWriteRoleIds = @('8e3af657-a8ff-443c-a75c-2fe8c4bcb635', 'b24988ac-6180-42a0-ab88-20f7382dd24c')
+$script:SitJobWriteRoleNames = @('Owner', 'Contributor', 'Container Apps Contributor', 'Container Apps Jobs Contributor', 'Container Apps Jobs Operator', 'Container Apps Operator')
+# the guarded jobs and the only rows allowed on them: role -> jobs
+$script:SitGuardedJobs = @('caj-sit-updater', 'caj-sit-imagepatch', 'caj-sit-support-query')
+$script:SitGuardedJobAllowed = @{ 'updater' = @('caj-sit-updater'); 'image-patch' = @('caj-sit-updater', 'caj-sit-imagepatch') }
+function Test-SitJobWriteRole {
+    <# Pure (1.2.48). Is this Azure role a job WRITE right - by its role definition GUID (-RoleId) or its name? #>
+    param([AllowEmptyString()][string]$RoleName = '', [AllowEmptyString()][string]$RoleId = '')
+    $id = ("$RoleId" -split '/')[-1].Trim().ToLowerInvariant()
+    if ($id -and $id -in $script:SitJobWriteRoleIds) { return $true }
+    [bool](@($script:SitJobWriteRoleNames | Where-Object { $_ -ieq "$RoleName".Trim() }).Count)
+}
+function Test-SitRgWideScope {
+    <# Pure (1.2.48). Is an Azure scope the install's resource group (-RgId) or wider (a subscription, a management group, the
+       tenant root '/')? A rights-file scope token counts too: <rg>, <sub>, <pkg-reader-rgs> (whole resource groups), <mg>. #>
+    param([AllowEmptyString()][string]$Scope = '', [AllowEmptyString()][string]$RgId = '')
+    $s = "$Scope".Trim().TrimEnd('/')
+    if ($s -in '<rg>', '<sub>', '<pkg-reader-rgs>', '<mg>', '<root>') { return $true }
+    if (-not $s) { return $true }   # '/' = the tenant root
+    if ($s -match '^<') { return $false }   # any other token names a resource (<st>, <caj>/..., <acr>, ...)
+    $rg = "$RgId".Trim().TrimEnd('/')
+    if ($s -imatch '/managementgroups/' -or $s -imatch '^/subscriptions/[^/]+$') { return $true }
+    if ($s -imatch '^/subscriptions/[^/]+/resourcegroups/[^/]+$') { return $true }   # a whole resource group (the install's or another)
+    if ($rg -and ($s -ieq $rg -or $rg.StartsWith("$s/", [StringComparison]::OrdinalIgnoreCase))) { return $true }
+    $false
+}
+function Get-SitJobRightRowFindings {
+    <# Pure (1.2.48, ENGINE-JOB-RIGHT-NARROW part 1; conf:RIGHTS-1 point 7b). Every row of the rights file (-Rights) that breaks
+       point 7b: a job write right (Test-SitJobWriteRole) of a ScheduleIT identity (id-sit-*) at the resource group or wider
+       (<rg>, <sub>, <pkg-reader-rgs>, ...), and ANY Azure right on caj-sit-updater / caj-sit-imagepatch / caj-sit-support-query
+       other than the updater's on its own job and the image patch's on those two (owner decision a5491fd1). A '[when: ...]'
+       row counts (it can be granted). -> @('<role>: <row> - <why>'), empty = the file keeps the rule. The base deploy refuses
+       a file with a finding (deploy/Deploy-ScheduleITBase.ps1) and a test keeps the shipped file clean. #>
+    param([Parameter(Mandatory)]$Rights)
+    @(foreach ($r in @($Rights.roles | Where-Object { $_ })) {
+        if ("$($r.identity)" -cnotmatch '^id-sit-[a-z0-9-]+$') { continue }
+        foreach ($row in @($r.rights.azure | Where-Object { $_ })) {
+            $p = ConvertFrom-SitRightRow -Row "$row"; if (-not $p) { continue }
+            if ((Test-SitJobWriteRole -RoleName $p.Name) -and (Test-SitRgWideScope -Scope $p.Scope)) { "$($r.role): $($p.Name)@$($p.Scope) - a job write right at the resource group or wider (RIGHTS-1 7b: per job only)"; continue }
+            if ($p.Scope -match '^<caj>/(caj-sit-[a-z0-9-]+)$' -and $Matches[1] -in $script:SitGuardedJobs) {
+                $job = $Matches[1]
+                $ok = $script:SitGuardedJobAllowed.ContainsKey("$($r.role)") -and $job -in @($script:SitGuardedJobAllowed["$($r.role)"])
+                if (-not $ok) { "$($r.role): $($p.Name)@$($p.Scope) - a right on $job (only the updater's on its own job and the image patch's, decision a5491fd1)" }
+            }
+        }
+    })
+}
 function Test-SitGraphWrite {
     <# Pure. Is a Microsoft Graph application permission a WRITE (…Write…, a send permission such as Mail.Send)? Only
        Microsoft Graph's permissions are judged (-ResourceAppId; default Graph). #>
@@ -274,6 +326,9 @@ function Compare-SitIdentityRights {
         for ($i = 0; $i -lt $held.Count; $i++) {
             $h = $held[$i]; $what = "$($h.RoleName)@$(Format-SitScopeShort -Scope $h.Show -RgId $rg)"
             if ($Expected.InternetFacing -and (Test-SitNeverRight -RoleName $h.RoleName -RoleId $h.RoleId)) { $never.Add($what); continue }
+            # ENGINE-JOB-RIGHT-NARROW (1.2.48, owner 3ef43d9b; RIGHTS-1 7b): a job write right at the resource group or wider is
+            # REFUSED for every ScheduleIT identity - a SECURITY finding (identity-never-right, error), never 'also holds'
+            if ((Test-SitJobWriteRole -RoleName $h.RoleName -RoleId $h.RoleId) -and (Test-SitRgWideScope -Scope $h.Show -RgId $rg)) { $never.Add("$what (a job write right on the resource group or wider - per job only)"); continue }
             if (-not $listed.ContainsKey($i)) { $extra.Add($what) }
         }
     } else { $unread.Add($script:SitLiveRightsNeeds.azure) }
@@ -290,7 +345,7 @@ function Compare-SitIdentityRights {
     } else { $unread.Add($script:SitLiveRightsNeeds.graph) }
     $state = if ($missing.Count) { 'missing' } elseif ($unread.Count) { 'unknown' } else { 'ok' }
     $parts = @()
-    if ($never.Count) { $parts += "SECURITY: holds $($never -join ', ') (never on an internet-facing identity)" }
+    if ($never.Count) { $parts += "SECURITY: holds $($never -join ', ') ($(if ($Expected.InternetFacing) { 'never on an internet-facing identity' } else { 'never allowed' }))" }
     if ($missing.Count) { $parts += "missing (Invardia support grants it): $($missing -join ', ')" }
     if ($unread.Count) { $parts += "not read - $($script:SitLiveRightsMissingText): $($unread -join ', ')" }
     if ($extra.Count) { $parts += "also holds (reported only): $($extra -join ', ')" }
@@ -641,7 +696,7 @@ function Invoke-SitLiveRightsRead {
         }
         $c = Compare-SitIdentityRights -Expected $e -Azure $az -Graph $g -Names $names -AzureRead $azRead -GraphRead $gRead -Exists $exists
         $results.Add($c)
-        if ($c.never.Count) { & $say "ACTION REQ: SECURITY: $($e.Identity) is internet-facing and holds $($c.never -join ', ') - never allowed (SECURE-WEB-1); Invardia support removes it" 'ERROR' }
+        if ($c.never.Count) { & $say "ACTION REQ: SECURITY: $($e.Identity) $(if ($e.InternetFacing) { 'is internet-facing and ' })holds $($c.never -join ', ') - never allowed ($(if ($e.InternetFacing) { 'SECURE-WEB-1; ' })a job write right is per job only, RIGHTS-1 7b); Invardia support removes it" 'ERROR' }
         if ($c.missing.Count) { & $say "rights check: $($e.Identity) misses $($c.missing -join ', ') - Invardia support grants it (or the next installer run)" 'WARN' }
         if ($c.extra.Count) { & $say "rights check: $($e.Identity) also holds $($c.extra -join ', ') (not on its list; reported only)" 'WARN' }
     }

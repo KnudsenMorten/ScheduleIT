@@ -51,7 +51,7 @@ function ConvertFrom-SitReleaseRecord {
     param($Tags)
     $get = { param($k) if ($Tags -is [System.Collections.IDictionary]) { if ($Tags.Contains($k)) { "$($Tags[$k])" } } elseif ($Tags -and $Tags.PSObject.Properties[$k]) { "$($Tags.$k)" } }
     $r = "$(& $get 'sit-patch-release')"
-    if ($r -notmatch '^(rel-[0-9-]{7,40});(running|released|rolledback|failed)$') { return $null }
+    if ($r -notmatch '^(rel-[0-9-]{7,40}|code-[0-9-]{5,40});(running|released|rolledback|failed)$') { return $null }
     [pscustomobject]@{ TaskId = $Matches[1]; State = $Matches[2]; Why = "$(& $get 'sit-patch-release-why')"; At = "$(& $get 'sit-patch-release-at')"; Prune = (ConvertFrom-SitPruneTag "$(& $get 'sit-patch-prune')" -Counts "$(& $get 'sit-patch-prune-counts')") }
 }
 function ConvertFrom-SitPruneTag {
@@ -67,7 +67,7 @@ function ConvertFrom-SitPruneTag {
     # 'v=<rel-id>;' = the release these totals belong to; 'pending' = its clean-up has no totals yet (product review round 2, F1)
     $o = [ordered]@{ done = $false; deleted = 0; repos = @(); for = ''; pending = $false }
     foreach ($p in ("$Tag" -split ';')) {
-        if ($p -match '^v=(rel-[0-9-]{7,40})$') { $o.for = $Matches[1] }
+        if ($p -match '^v=(rel-[0-9-]{7,40}|code-[0-9-]{5,40})$') { $o.for = $Matches[1] }
         elseif ($p -eq 'pending') { $o.pending = $true }
         elseif ($p -match '^d=([01])$') { $o.done = $Matches[1] -eq '1' }
         elseif ($p -match '^x=(\d+)$') { $o.deleted = [int]$Matches[1] }
@@ -80,7 +80,7 @@ function ConvertFrom-SitPruneTag {
     if ("$Counts".Trim()) {
         $cFor = ''; $cnt = @{}
         foreach ($p in ("$Counts" -split ';')) {
-            if ($p -match '^v=(rel-[0-9-]{7,40})$') { $cFor = $Matches[1] }
+            if ($p -match '^v=(rel-[0-9-]{7,40}|code-[0-9-]{5,40})$') { $cFor = $Matches[1] }
             elseif ($p -match '^(sit-[a-z0-9-]+)=(\d+)/(\d+)$') { $cnt[$Matches[1]] = @([int]$Matches[2], [int]$Matches[3]) }
         }
         if (-not $o.for -or $cFor -eq $o.for) {
@@ -121,21 +121,99 @@ function Get-SitHeartbeatImagePrune {
     <# Pure (TELEMETRY-SAME-1, lane l47d). The heartbeat's Update.imagePrune from the updater's image-patch state
        (releases/imagepatch-state.json: imagePrune = the release's totals, version, imagePruneAtUtc) - $null (nothing is sent)
        when the state or its imagePrune is absent / null. #>
-    param($State)
+    <# IMAGEPRUNE-FRESH (1.2.48, task 6b621839): -RunningVersion (the watcher passes the version it reports) = sent ONLY when it
+       is THIS version's clean-up - the state's imagePruneVersion is the running version (or the image-only release of it,
+       <running>.N) AND imagePruneAtUtc is set; the key's version is then the running version. Anything else = $null (never
+       a stale value: the three customers sent the 1.2.35.2 totals while running 1.2.47). #>
+    param($State, [string]$RunningVersion)
     if ($null -eq $State) { return $null }
     $get = { param($k) if ($State -is [System.Collections.IDictionary]) { $State[$k] } elseif ($State.PSObject.Properties[$k]) { $State.$k } else { $null } }
     $p = & $get 'imagePrune'
     if ($null -eq $p) { return $null }
+    if ($PSBoundParameters.ContainsKey('RunningVersion')) {
+        $at = & $get 'imagePruneAtUtc'
+        if (-not "$at".Trim() -or -not (Test-SitPruneVersionCurrent -PruneVersion "$(& $get 'imagePruneVersion')" -RunningVersion $RunningVersion)) { return $null }
+        return (ConvertTo-SitImagePruneKey -Report $p -Version $RunningVersion -AtUtc $at)
+    }
     ConvertTo-SitImagePruneKey -Report $p -Version "$(& $get 'version')" -AtUtc (& $get 'imagePruneAtUtc')
+}
+function Test-SitPruneVersionCurrent {
+    <# Pure (IMAGEPRUNE-FRESH (2)): is a clean-up recorded for -PruneVersion THIS version's? Equal (a '-dirty' suffix ignored on
+       both), or an image-only release of it (<running>.N: its images were cleaned on the running code). Empty = no. #>
+    param([AllowEmptyString()][AllowNull()][string]$PruneVersion, [AllowEmptyString()][AllowNull()][string]$RunningVersion)
+    $pv = "$PruneVersion".Trim() -replace '-dirty$', ''; $rv = "$RunningVersion".Trim() -replace '-dirty$', ''
+    if (-not $pv -or -not $rv) { return $false }
+    if ($pv -eq $rv) { return $true }
+    $pv -match '^(\d+\.\d+\.\d+)\.\d+$' -and $Matches[1] -eq $rv
+}
+function ConvertTo-SitDeployPruneReport {
+    <# Pure (IMAGEPRUNE-FRESH (1), 1.2.48): a deploy's clean-up results (deploy/SitImagePrune.ps1 Invoke-SitDeployImagePrune: one
+       per repository { Repo; Ok; Skipped; Counts { deleted, kept, unlocked, failed } }) -> the imagePrune report in the image
+       patch job's shape { done, deleted, repos: [ { repo, before, kept, children, deleted, left, failed, unlocked,
+       failedCount } ] }. done = every repository read back clean (a skipped one = not done); before = deleted + kept +
+       failed, left = kept + failed (the deploy's read-back counts). No result = $null. #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Results)
+    $rs = @($Results | Where-Object { $_ })
+    if (-not $rs.Count) { return $null }
+    $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $num = { param($v) $x = 0; if ($null -ne $v -and [int]::TryParse("$v", [ref]$x) -and $x -ge 0) { $x } else { 0 } }
+    $repos = @(foreach ($r in $rs) {
+            $c = & $get $r 'Counts'
+            $del = & $num (& $get $c 'deleted'); $kept = & $num (& $get $c 'kept'); $fc = & $num (& $get $c 'failed')
+            [ordered]@{ repo = "$(& $get $r 'Repo')"; before = $del + $kept + $fc; kept = $kept; children = 0; deleted = $del; left = $kept + $fc; failed = $false
+                unlocked = (& $num (& $get $c 'unlocked')); failedCount = $fc }
+        })
+    $done = -not @($rs | Where-Object { -not (& $get $_ 'Ok') -or (& $get $_ 'Skipped') }).Count
+    [ordered]@{ done = [bool]$done; deleted = [int](@($repos | ForEach-Object { $_.deleted }) | Measure-Object -Sum).Sum; repos = $repos }
+}
+function Set-SitImagePruneRecord {
+    <# Pure (IMAGEPRUNE-FRESH (1)): the image-patch state (releases/imagepatch-state.json as read, or $null) with THIS clean-up
+       recorded - imagePrune = -Report, imagePruneAtUtc, imagePruneVersion = the product version that ran it. Every other key
+       stays (the updater's image-only record). -Merge: a clean-up of some repositories only (Deploy-SitWeb: sit-web;
+       Deploy-SitCloudJobs: sit-jobs + sit-pkgrun) - when the state already holds a clean-up of the SAME version, its other
+       repositories stay and done / deleted cover both. -> the state (ordered) #>
+    param([AllowNull()]$State, [Parameter(Mandatory)]$Report, [Parameter(Mandatory)][string]$ProductVersion, [datetime]$AtUtc = [datetime]::UtcNow, [switch]$Merge)
+    $get = { param($o, [string]$n) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$n] } elseif ($o.PSObject.Properties[$n]) { $o.$n } else { $null } }
+    $s = [ordered]@{}
+    if ($State -is [System.Collections.IDictionary]) { foreach ($k in @($State.Keys)) { $s[$k] = $State[$k] } }
+    elseif ($null -ne $State) { foreach ($p in $State.PSObject.Properties) { $s[$p.Name] = $p.Value } }
+    $repos = @(& $get $Report 'repos' | Where-Object { $_ })
+    $rep = [ordered]@{ done = [bool](& $get $Report 'done'); deleted = 0; repos = $repos }
+    $old = if ($s.Contains('imagePrune')) { $s['imagePrune'] } else { $null }
+    if ($Merge -and $old -and "$(if ($s.Contains('imagePruneVersion')) { $s['imagePruneVersion'] })" -eq $ProductVersion) {
+        $mine = @($repos | ForEach-Object { "$(& $get $_ 'repo')" })
+        $rep.repos = @(@(& $get $old 'repos' | Where-Object { $_ -and "$(& $get $_ 'repo')" -notin $mine }) + $repos)
+        $rep.done = $rep.done -and [bool](& $get $old 'done')
+    }
+    $rep.deleted = [int](@($rep.repos | ForEach-Object { $d = 0; [void][int]::TryParse("$(& $get $_ 'deleted')", [ref]$d); $d }) | Measure-Object -Sum).Sum
+    $s['imagePrune'] = $rep
+    $s['imagePruneAtUtc'] = $AtUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $s['imagePruneVersion'] = $ProductVersion
+    $s
+}
+function Save-SitImagePruneState {
+    <# IMAGEPRUNE-FRESH (1): records a clean-up in releases/imagepatch-state.json (read, Set-SitImagePruneRecord, written) - the
+       deploy's prune (internal and the installer) calls it. Never fails the caller: -> '' when written, else why not.
+       Seams: -ReadState / -WriteState. #>
+    param([string]$Account, $Auth, $Report, [string]$ProductVersion, [switch]$Merge, [scriptblock]$ReadState, [scriptblock]$WriteState, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Report) { return 'no clean-up result' }
+    if (-not "$ProductVersion".Trim()) { return 'the product version is not known' }
+    if (-not $ReadState) { $ReadState = { $b = Get-SitBlob -Account $Account -Container releases -Name $script:SitPatchStateBlob -Auth $Auth; if ($b -and "$($b.Content)".Trim()) { $b.Content | ConvertFrom-Json -AsHashtable } } }
+    if (-not $WriteState) { $WriteState = { param($S) Set-SitBlob -Account $Account -Container releases -Name $script:SitPatchStateBlob -Content ($S | ConvertTo-Json -Depth 8 -Compress) -Auth $Auth | Out-Null } }
+    try {
+        $st = & $ReadState
+        & $WriteState (Set-SitImagePruneRecord -State $st -Report $Report -ProductVersion $ProductVersion -AtUtc $NowUtc -Merge:$Merge)
+        ''
+    } catch { "$((("$($_.Exception.Message)") -split "`n")[0])" }
 }
 function New-SitPatchWakeMessage {
     <# The wake for caj-sit-imagepatch (pure): base64 JSON { kind: 'image-patch-release', manifestB64, signature, keyId,
-       downloadUrl, version, prune, at }. The signed manifest is Invardia's own bytes; the job trusts nothing else in it. #>
-    param([Parameter(Mandatory)]$Answer, [Parameter(Mandatory)][string]$Version, [AllowEmptyString()][string]$Prune = '', [string]$BaseUrl = 'https://invardia.com', [datetime]$NowUtc = [datetime]::UtcNow)
+       downloadUrl, version, prune, at }. The signed manifest is Invardia's own bytes; the job trusts nothing else in it. -Kind code-release (RING0-REAL-IMAGES-1 (c), 1.2.48): the same wake for a CODE release, whose images the job builds from source. #>
+    param([Parameter(Mandatory)]$Answer, [Parameter(Mandatory)][string]$Version, [AllowEmptyString()][string]$Prune = '', [ValidateSet('image-patch-release', 'code-release')][string]$Kind = 'image-patch-release', [string]$BaseUrl = 'https://invardia.com', [datetime]$NowUtc = [datetime]::UtcNow)
     foreach ($k in 'manifestB64', 'signature', 'keyId', 'downloadUrl') { if (-not "$($Answer.$k)") { throw "the pull answer has no $k" } }
     $url = "$($Answer.downloadUrl)"; if ($url.StartsWith('/')) { $url = "$BaseUrl$url" }
     if ($url -notmatch '^https://') { throw 'the download link is not https' }
-    $m = [ordered]@{ kind = 'image-patch-release'; manifestB64 = "$($Answer.manifestB64)"; signature = "$($Answer.signature)"; keyId = "$($Answer.keyId)"
+    $m = [ordered]@{ kind = $Kind; manifestB64 = "$($Answer.manifestB64)"; signature = "$($Answer.signature)"; keyId = "$($Answer.keyId)"
         downloadUrl = $url; version = $Version; prune = $(if ("$Prune".Trim().ToLowerInvariant() -in 'off', 'false', '0', 'no') { 'off' } else { 'on' }); at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
     [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($m | ConvertTo-Json -Compress)))
 }
@@ -226,7 +304,8 @@ function Invoke-SitImagePatchStep {
     if ($st -and -not ($st -is [System.Collections.IDictionary])) { $st = $st | ConvertTo-Json -Depth 8 | ConvertFrom-Json -AsHashtable }
     $changed = $false
     # 1. a release this run applied: an image-only one opens a new record; a normal one ends a waiting record (superseded)
-    if ($Pull -and "$($Pull.Result)" -eq 'applied-new') {
+    # RING0-REAL-IMAGES-1 (c) (1.2.48): a STAGED code release (images follow) supersedes a waiting image-only record the same way
+    if ($Pull -and "$($Pull.Result)" -in 'applied-new', 'staged') {
         if ($Pull.Marker -and $st -and "$($st.version)" -eq "$($Pull.Marker.Version)") { }   # the same release written again (a pointer repair): its record stays
         elseif ($Pull.Marker) {
             $st = New-SitPatchState -Marker $Pull.Marker -Sequence ([long]$Pull.Sequence) -RanBefore "$($Pull.RanBefore)" -NowUtc $NowUtc
@@ -253,6 +332,8 @@ function Invoke-SitImagePatchStep {
             $st.outcome = 'released'; $st.imagePrune = $ownPrune; $changed = $true
             # TELEMETRY-SAME-1 (1.2.47): when the totals were recorded - the job's release time, else this run's (Update.imagePrune.atUtc)
             $st.imagePruneAtUtc = $(if ($ownPrune) { $pAt = ConvertTo-SitRecordTime "$($rec.At)"; if (-not $pAt) { $pAt = $NowUtc.ToUniversalTime() }; $pAt.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { '' })
+            # IMAGEPRUNE-FRESH (1.2.48): whose clean-up it is - the heartbeat sends it only while that version runs
+            $st.imagePruneVersion = $(if ($ownPrune) { "$($st.version)" } else { '' })
             if ($d.Audit) {
                 & $Audit $d.Audit "$(Get-SitImageUpdateLabel "$($st.image)"): caj-sit-imagepatch rebuilt and swapped the images, proven ($($rec.Why))" @{ Target = "release|$($st.version)"; Outcome = 'ok'; After = @{ version = $st.version; fromVersion = $st.fromVersion; record = $rec.Why } }
                 $p = $ownPrune

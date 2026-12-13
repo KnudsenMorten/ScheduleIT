@@ -77,6 +77,18 @@ if ($inst.Kind -ne 'internal') {
 }
 # the rights file as THIS install uses it (a customer: without the vendor-only roles and jobs)
 $rightsDoc = Get-SitInstallRights -Profile $inst -Rights (Get-Content (Join-Path $repo 'deploy\sit-identity-rights.json') -Raw | ConvertFrom-Json) -SupportQuery (Test-SitSupportQueryOn $base)
+# INTERNAL-CONFIG-STORE (1.2.48; the 1.2.47 ring 0 deploy from a worktree whose config had no `store` dropped SIT_SQL from every
+# job): what the RUNNING jobs carry - the data store (SIT_SQL) and the mail-send runner's mailbox - is read ONCE before anything
+# is deployed. A config without `store` keeps the running SQL store or is REFUSED (Resolve-SitDeployStore); a config without
+# pkgMailbox keeps the running runner's (Resolve-SitDeployPkgMailbox); each job's PUT below is stopped when it would drop SIT_SQL
+$liveJobs = @()
+try { $liveJobs = @(@((Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/jobs?api-version=2025-01-01" -Auth $auth).value) | Where-Object { $_ -and "$($_.name)" -like 'caj-sit-*' }) }
+catch { Write-SitLog "the running jobs could not be listed ($(("$_" -split "`n")[0])) - each job's own read below still stops a PUT that would drop its SIT_SQL" WARN }
+$storeSwitch = "$env:SIT_STORE_SWITCH" -eq '1'   # tools\Switch-SitStore.ps1's own redeploy: the one way the store may change
+$storeRes = Resolve-SitDeployStore -Facts $base -Label $inst.FactsLabel -LiveSql @($liveJobs | ForEach-Object { Get-SitLiveEnvValue -Resource $_ -Name 'SIT_SQL' }) -StoreSwitch:$storeSwitch
+Write-SitLog $storeRes.Line $(if ($storeRes.Source -eq 'live') { 'WARN' } else { 'OK' })
+$mbRes = Resolve-SitDeployPkgMailbox -Facts $base -Live (Get-SitLiveEnvValue -Resource @($liveJobs | Where-Object { "$($_.name)" -eq 'caj-sit-pkg-mail-send' })[0] -Name 'SIT_PKG_MAILBOX') -Label $inst.FactsLabel
+if ($mbRes.Source -eq 'live') { $base | Add-Member -NotePropertyName pkgMailbox -NotePropertyValue $mbRes.Mailbox -Force; Write-SitLog $mbRes.Line WARN }
 
 # ---- the cloud jobs: job id -> container job, identity, script ------------------------------------------------
 $cloud = @{
@@ -301,6 +313,8 @@ if (-not $AlertFrom) { Write-SitLog 'watcher deployed WITHOUT alert mail (no -Al
         @{ name = 'SIT_SETUP_FINDINGS'; value = 'on' }
         # setupSteps 'portal-deployed': the watcher checks the portal answers (its address from the container app)
         @{ name = 'SIT_PORTAL_URL'; value = $(try { 'https://' + (Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/containerApps/ca-sit-web?api-version=2025-01-01" -Auth $auth).properties.configuration.ingress.fqdn } catch { '' }) }
+        # ENDPOINTS (framework §8.9, 1.2.48): the heartbeat's / setup report's resourceGroup until the updater has read ca-sit-web
+        @{ name = 'SIT_RESOURCE_GROUP'; value = "$($base.resourceGroup)" }
         # 1.2.25 (release review: a SECURITY alert closes only on evidence): '1' = this deploy deployed the mail-send runner;
         # '0' ONLY when caj-sit-pkg-mail-send was read back as NOT existing (GET 404); '' (unknown) when the runner was skipped
         # with an error or its existence could not be read - the watcher then keeps an open mailsend-scope alert open
@@ -339,19 +353,27 @@ $jobsToDeploy += @{ id = 'sit-commands'; name = 'ScheduleIT commands'; group = '
 # the support grant job (SECAUDIT-1a 4b, SUPPORT-ACCESS-1; part D, 1.2.18), customer installs only: EVENT-triggered by ONE
 # request on its own queue sit-support, the only queue the Invardia Support app may send to. It opens / closes the Support
 # app's just-in-time admin through the signed procedures; the Support app holds no right on the job itself.
+# 1.2.48 (SUPPORT-CHANGE-SIGNED-1 point 5): a signed open is bound to THIS install - its install id (the heartbeat's) and
+# Invardia's environment id (the updater's cache, releases/environment.json). Not read yet = not set: caj-sit-support then refuses
+# every signed open 'install' until the next installer run (fails closed; a close needs neither)
+$supEnvId = if ($inst.Kind -ne 'internal') { try { "$(((Get-SitBlob -Account $base.storageAccount -Container releases -Name 'environment.json' -Auth $auth).Content | ConvertFrom-Json).environmentId)".Trim() } catch { '' } } else { '' }
+if ($inst.Kind -ne 'internal' -and -not $supEnvId) { Write-SitLog "caj-sit-support: Invardia's environment id is not read yet (releases/environment.json) - a signed support open is refused 'install' until the next installer run" WARN }
 if ($inst.Kind -ne 'internal') {
     $cloud['sit-support'] = @{ identity = 'id-sit-support'; script = 'sit/Invoke-SitSupport.ps1'; args = ''
-        extraEnv = @(@{ name = 'SIT_SUPPORT_QUEUE'; value = 'sit-support' }) }
+        extraEnv = @(@{ name = 'SIT_SUPPORT_QUEUE'; value = 'sit-support' }
+            @{ name = 'SIT_INSTALL_ID'; value = ([guid][Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes("scheduleit|$($base.installId)"))).ToString() }
+            @{ name = 'SIT_ENVIRONMENT_ID'; value = $supEnvId }) }
     $jobsToDeploy += @{ id = 'sit-support'; name = 'ScheduleIT support access'; group = 'ScheduleIT'; enabled = $true; containerJob = 'caj-sit-support'; timeoutMinutes = 5; schedule = @{ type = 'event'; queue = 'sit-support' } }
 }
 # the support-query job (framework PRIVATE-SUPPORT-READ-1 v2, lane l44a; EPS finding S4): ONLY while the install setting
 # supportQuery is on (its role support-read is in this install's rights copy; default off = not deployed; NEW rights, owner
 # decision 15f4b90b). EVENT-triggered by its OWN queue sit-support-query (the Invardia Support app holds Message Sender on it,
 # never a right on the job), one execution at a time; its command is the image's own script (no released code, no
-# override), its hard job timeout $script:SitSupportQueryReplicaSec (15 min, the export ceiling; an inline read stops itself
-# at 120 s), no retry. A new install gets it at setup, an install without it at its next installer run (Invardia ruling
-# 2026-12-10: the update path; the updater holds no right to create a job).
-$script:SitSupportQueryReplicaSec = 900
+# override), replicaTimeout 900 s - the ONE declared run-limit exception (framework JOB-RUN-LIMIT, clarified 2026-12-12: kind
+# framework-required, rule PRIVATE-SUPPORT-READ-1 point 3; ScheduleIT.Common Get-SitJobRunLimitExceptions); the job also
+# stops ITSELF at 120 s (inline) or its 15-minute export ceiling and reports the stop (cloud/runner/Invoke-SitSupportQuery.ps1),
+# no retry. A new install gets it at setup, an install without it at its next
+# installer run (Invardia ruling 2026-12-10: the update path; the updater holds no right to create a job).
 if (@($rightsDoc.roles | Where-Object role -eq 'support-read').Count) {
     $cloud['sit-support-query'] = @{ identity = 'id-sit-support-read'; script = ''; args = ''
         extraEnv = @(@{ name = 'SIT_SUPPORT_QUERY_QUEUE'; value = 'sit-support-query' }) }
@@ -419,7 +441,22 @@ if ($cloud.Contains('sit-watcher')) {
 # 1.2.29: the updater keeps the run limit of only the jobs THIS install deploys (its record, SIT_DEPLOYED_JOBS) - a job a
 # customer never has is no "not granted" warning every 15 min (three customer installs, 2026-12-06)
 if ($cloud.Contains('sit-updater')) { $cloud['sit-updater'].extraEnv = @($cloud['sit-updater'].extraEnv) + @(@{ name = 'SIT_DEPLOYED_JOBS'; value = (@($jobsToDeploy | ForEach-Object { "$($_.containerJob)" } | Where-Object { $_ } | Sort-Object -Unique) -join ',') }) }
+# QUEUE-START-1 (owner decision d9d532f5 "A) Queue start"; framework RIGHTS-1 v2 point 7b; 1.2.48): a job that runs as ANOTHER
+# identity than its starter is started through its OWN queue once the rights file switches it on (Get-SitQueueStartState: the
+# starter's sender, the job's own receive, the planner's sender for its scheduled runs, and no Jobs Contributor of the starter
+# on it). Such a job is event-triggered by its queue with its own identity; its runner takes and checks one message
+# (SIT_START_QUEUE); caj-sit-commands and caj-sit-updater learn which jobs go through a queue (SIT_QUEUE_START). A job that is
+# off is deployed exactly as before. 1.2.48: all three are on (owner decisions d9d532f5 + f750ea9c) - at the vendor's install.
+$qsState = @(Get-SitQueueStartState -Rights $rightsDoc)
+$qsOn = @($qsState | Where-Object On | ForEach-Object Job)
+foreach ($s in $qsState) { if (-not $s.On -and @($jobsToDeploy | Where-Object { $_.containerJob -eq $s.Job }).Count) { Write-SitLog "$($s.Job): started as before (its queue start is off - $($s.Missing -join '; '))" INFO } }
+foreach ($j in @($jobsToDeploy | Where-Object { $_.containerJob -in $qsOn })) {
+    $j.schedule = @{ type = 'event'; queue = (Get-SitQueueStartQueue $j.containerJob) }   # its runs (Run now AND the planned ones) arrive as messages
+    $j.queueStart = $true
+}
+foreach ($w in 'sit-commands', 'sit-updater') { if ($cloud.Contains($w)) { $cloud[$w].extraEnv = @($cloud[$w].extraEnv) + @(@{ name = 'SIT_QUEUE_START'; value = ($qsOn -join ',') }) } }
 $acaReadBack = [System.Collections.Generic.List[string]]::new()   # ACA-WRITE-API-1 pt 3: event jobs whose scale rule did not read back with its identity
+$qsReadBack = [System.Collections.Generic.List[string]]::new()    # QUEUE-START-1: the queue-start jobs whose event trigger read back
 $trustStopped = [System.Collections.Generic.List[string]]::new()  # B-L3: parts NOT deployed because the PUT would have dropped the trust layer
 # the customer trust layer's install setting (CUSTOMER-TRUST-LAYER-1 v4, opt-in; lane l40a): read ONCE on ARM (no value is
 # needed for the jobs' Key Vault reference route; the bundle for caj-sit-updater's value route, readable while the deploy holds
@@ -447,20 +484,21 @@ foreach ($j in $jobsToDeploy) {
         if ($own.Count -ne 1 -or "$($own[0].identity)" -cne "$($c.identity)") { Write-SitLog "$($j.id): NOT deployed - $($j.containerJob) runs as the identity its rights role names ($(if ($own) { $own[0].identity } else { 'no role names this container job' })), not $($c.identity)" ERROR; continue }
     }
     if ($scriptEnv.ContainsKey([string]$c.script)) { $c.extraEnv = @($c.extraEnv) + @($scriptEnv[[string]$c.script]) }
+    # QUEUE-START-1: the runner takes ONE start message off this queue and checks it (Test-SitQueueStartMessage) before it runs
+    if ($j.Contains('queueStart')) { $c.extraEnv = @($c.extraEnv) + @(@{ name = 'SIT_START_QUEUE'; value = (Get-SitQueueStartQueue $j.containerJob) }) }
     $idInfo = $base.identities.($c.identity)
     $env = @(
         @{ name = 'SIT_JOB_ID'; value = $j.id }, @{ name = 'SIT_JOB_NAME'; value = $j.name }, @{ name = 'SIT_GROUP'; value = $j.group }
         @{ name = 'SIT_STORAGE'; value = $base.storageAccount }, @{ name = 'SIT_SCRIPT'; value = $c.script }, @{ name = 'SIT_ARGS'; value = $c.args }
         @{ name = 'SIT_TIMEOUT_MIN'; value = "$($j.timeoutMinutes)" }, @{ name = 'AZURE_CLIENT_ID'; value = $idInfo.clientId }
-    ) + @($c.extraEnv) + @(if ($base.PSObject.Properties['store'] -and $base.store -eq 'sql') { @{ name = 'SIT_SQL'; value = "$($base.sqlServer)/$($base.sqlDatabase)" } }) | Where-Object { $_ -and $_.value }   # data store (cut-over sets azure-base.json store=sql)
+    ) + @($c.extraEnv) + @(if ($storeRes.Sql) { @{ name = 'SIT_SQL'; value = $storeRes.Sql } }) | Where-Object { $_ -and $_.value }   # data store: Resolve-SitDeployStore above (the facts' store, else the running install's; never dropped)
     $cfgBlock = @{
-        # framework JOB-RUN-LIMIT: every job gets Azure's maximum run limit, 7 days - a hang is stopped by the job's own
-        # watchdog (SIT_TIMEOUT_MIN in the runner), never by a shorter replicaTimeout
-        replicaTimeout = 604800; replicaRetryLimit = 0
+        # framework JOB-RUN-LIMIT: every job gets Azure's maximum run limit, 7 days (604800 s) - a hang is stopped by the job's
+        # own watchdog (SIT_TIMEOUT_MIN in the runner), never by a shorter replicaTimeout; the ONLY other value is a job in the
+        # declared exception list (Get-SitJobRunLimitSec: caj-sit-support-query 900 s, framework-required)
+        replicaTimeout = (Get-SitJobRunLimitSec "$($j.containerJob)"); replicaRetryLimit = 0
         registries = @(@{ server = $base.registry; identity = $idInfo.id })
     }
-    # PRIVATE-SUPPORT-READ-1 point 1: the support-query job alone has a HARD job timeout (the execution is stopped after it)
-    if ($j.Contains('supportQuery')) { $cfgBlock.replicaTimeout = $script:SitSupportQueryReplicaSec }
     # framework ACA-WRITE-API-1 (owner 2026-12-06): the job's GET, PUT and DELETE at 2025-01-01 for EVERY job - 2024-03-01
     # neither returns nor keeps a scale rule's identity (Invoke-SitRest refuses an older write)
     $api = '2025-01-01'
@@ -542,6 +580,9 @@ foreach ($j in $jobsToDeploy) {
     # B-L3 (1.2.41 review): it carries the layer but no PEM could be read here - never a PUT that drops it (v4 point 12); the
     # other jobs deploy on, and the step ends NOT DONE below naming this one
     if ($tl.Stop) { $trustStopped.Add($name); continue }
+    # INTERNAL-CONFIG-STORE (2), 1.2.48: a PUT that would REMOVE SIT_SQL from a job that runs with it = STOP (throws here,
+    # before this job's PUT and every later one)
+    Assert-SitKeepsSqlStore -Name $name -Live $have -Env $env -StoreSwitch:$storeSwitch
     # a job's environment cannot change in place: one that sits in another environment is deleted first - only when none of
     # its executions runs - then created again (its secrets were read above and are carried into the new one)
     if ($have -and "$($have.properties.environmentId)" -ne $envId) {
@@ -565,7 +606,7 @@ foreach ($j in $jobsToDeploy) {
         }
         $miss = if ($rbErr) { @("the job could not be read back: $rbErr") } else { @(Test-SitScaleRuleIdentity -Resource $rb -Expected @{ wake = $idInfo.id }) }
         if ($miss.Count) { $acaReadBack.Add("$name`: $($miss -join '; ')"); Write-SitLog "$name scale rule read back (api $api): $($miss -join '; ')" ERROR }
-        else { Write-SitLog "$name scale rule 'wake' read back (api $api): identity $($c.identity) kept" OK }
+        else { Write-SitLog "$name scale rule 'wake' read back (api $api): identity $($c.identity) kept" OK; if ($j.Contains('queueStart')) { $qsReadBack.Add($name) } }
     }
     # the updater keeps this job at the run limit on every update (JOB-RUN-LIMIT; owner 2026-12-05 "Approve (Recommended)"):
     # its rights-file right on THIS job (every caj-sit-* except watch-apis, support and the 5 shared package runners, separated
@@ -610,6 +651,21 @@ if ($imgSet.Count) {
 # l42c) AFTER the ACA read-back and the shared-profiles step below, so the jobs that WERE deployed are read back and recorded
 $trustNotDone = if ($trustStopped.Count) { "NOT DONE: $($trustStopped -join ', ') NOT deployed - each carries the customer trust layer, but neither its bundle in the vault nor the value it runs with could be read, and a deploy without it would take the layer off (nothing was changed on them; the other jobs are deployed). Run the deploy again once the vault or the part can be read." } else { '' }
 if ($acaReadBack.Count) { throw "ACA-WRITE-API-1: $($acaReadBack.Count) event job(s) did not read back with the scale rule's identity - their queue trigger would start nothing: $($acaReadBack -join ' | ')$(if ($trustNotDone) { " | ALSO $trustNotDone" })" }
+# QUEUE-START-1 (owner decision d9d532f5): the starter's OLD job right on a queue-start job goes only now - after the job read
+# back event-triggered by its own queue (above) AND the starter's sender + the job's own receive read back here; read back gone
+if ($qsReadBack.Count -and -not (Test-SitDryRun)) {
+    $starterP = "$($base.identities.'id-sit-commands'.principalId)"
+    foreach ($qj in $qsReadBack) {
+        $s = @($qsState | Where-Object Job -eq $qj)[0]
+        $jobP = "$($base.identities.(@($rightsDoc.roles | Where-Object role -eq $s.Role)[0].identity).principalId)"
+        $qScope = "$rgId/providers/Microsoft.Storage/storageAccounts/$($base.storageAccount)/queueServices/default/queues/$($s.Queue)"
+        $rdId = { param($n) $q = [uri]::EscapeDataString("roleName eq '$n'"); "$(@((Invoke-SitRest -Uri "$arm/subscriptions/$($base.subscriptionId)/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01&`$filter=$q" -Auth $auth).value)[0].id)" }
+        Confirm-SitRoleAssignment -Scope $qScope -PrincipalId $starterP -RoleDefinitionId (& $rdId 'Storage Queue Data Message Sender') -RoleName 'Storage Queue Data Message Sender' -Auth $auth | Out-Null
+        foreach ($rn in 'Storage Queue Data Message Processor', 'Storage Queue Data Reader') { Confirm-SitRoleAssignment -Scope $qScope -PrincipalId $jobP -RoleDefinitionId (& $rdId $rn) -RoleName $rn -Auth $auth | Out-Null }
+        $gone = Remove-SitQueueStartOldRight -Auth $auth -JobScope "$rgId/providers/Microsoft.App/jobs/$qj" -PrincipalId $starterP -RoleDefinitionId (& $rdId 'Container Apps Jobs Contributor')
+        Write-SitLog "$qj`: started through its queue $($s.Queue) (read back); id-sit-commands' Container Apps Jobs Contributor on it $(if ($gone) { "removed ($gone assignment(s), read back gone)" } else { 'is not there' })" OK
+    }
+}
 # the profiles whose shared runner is deployed: the portal offers only those (deploy/Deploy-SitWeb.ps1 -> SIT_RIGHTS_PROFILES)
 if ($sharedProfiles) {
     $bj = Read-SitInstallFacts $inst
@@ -629,7 +685,9 @@ if ($trustNotDone) { throw $trustNotDone }
 # reads through the registry's token exchange - RAW-TOKEN-1's one raw token, to THIS install's own registry only)
 if (-not $SkipBuild) {
     . (Join-Path $PSScriptRoot 'SitImagePrune.ps1')
-    $null = Invoke-SitDeployImagePrune -Registry "$($base.registry)" -AcrId $acrId -RgId $rgId -Facts $base -Auth $auth -New ([ordered]@{ 'sit-jobs' = $Tag; 'sit-pkgrun' = $Tag })
+    $pruned = @(Invoke-SitDeployImagePrune -Registry "$($base.registry)" -AcrId $acrId -RgId $rgId -Facts $base -Auth $auth -New ([ordered]@{ 'sit-jobs' = $Tag; 'sit-pkgrun' = $Tag }))
+    # IMAGEPRUNE-FRESH (1.2.48): the clean-up recorded for the heartbeat (imagePrune of THIS version)
+    Save-SitDeployPruneState -Results $pruned -Account "$($base.storageAccount)" -Auth $auth -Repo $repo
 }
 # the image patch's scope (1.2.16; 2026-12-02 caj-sit-events was missed; per install since 1.2.23): a job deployed here must
 # be one the patch covers. A customer's caj-sit-support is never patched (Invardia ruling 2026-12-05): the patch job keeps the

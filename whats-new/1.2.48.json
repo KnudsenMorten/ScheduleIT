@@ -1,0 +1,46 @@
+{
+  "version": "1.2.48",
+  "date": "2026-12-13",
+  "type": "feature",
+  "summary": "Images that follow each new version, an Open ScheduleIT button in the Invardia portal, one mail per incident, and verified support requests.",
+  "new": [
+    {
+      "title": "Images follow each new version",
+      "text": "A new version now brings its own images: your installation builds the portal and job images for that version in its own registry, proves them, then switches over. If the proof fails, code and images go back together."
+    },
+    {
+      "title": "Open ScheduleIT from the Invardia portal",
+      "text": "Your installation now tells Invardia its portal address, so the Invardia customer portal can show an Open ScheduleIT button for each environment."
+    },
+    {
+      "title": "One mail for one incident",
+      "text": "When many jobs fail at once for the same cause, you get one mail that names the jobs and the cause, and one mail when it is resolved, instead of a mail per job. Every job's own record is kept."
+    },
+    {
+      "title": "A link to the Invardia portal",
+      "text": "Failure and incident mails keep the button to ScheduleIT and add a link to your environment's page in the Invardia portal."
+    },
+    {
+      "title": "Invardia support requests are verified",
+      "text": "A support session or a support setting change asked by Invardia support is carried out only when Invardia's signature checks out, the request is current and it has not been used before. Anything else is refused and recorded."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Removing the company CA certificate disables it",
+      "text": "The setup script 1.0.5 now disables your company CA certificate when it is removed, instead of deleting it, and setting it up again enables a new version."
+    },
+    {
+      "title": "The installers say what they downloaded",
+      "text": "The installer and the server agent installer now print what they downloaded, from where, and its checksum."
+    },
+    {
+      "title": "Steadier security image updates",
+      "text": "A brief error while reading Ubuntu's updates no longer fails the security image update; it checks again on its next run. The image clean-up result in the status report is always the current version's."
+    },
+    {
+      "title": "Status report for an installation without jobs",
+      "text": "An installation with no jobs of its own no longer reports an error for the last day's runs."
+    }
+  ]
+}

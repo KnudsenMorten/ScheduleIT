@@ -852,18 +852,29 @@ function Invoke-SitCloudCommand {
           # 1.2.22 (Invardia ruling 2026-12-05): the container jobs this worker holds a right on; a run / stop of any other
           # per-job container job is left Queued for the worker that may (caj-sit-commands) - never claimed, never failed.
           # $null = every job (caj-sit-commands).
-          [AllowNull()][AllowEmptyCollection()][string[]]$OnlyJobs = $null)
+          [AllowNull()][AllowEmptyCollection()][string[]]$OnlyJobs = $null,
+          # QUEUE-START-1 (owner decision d9d532f5; 1.2.48): the container jobs started through their OWN queue (the deploy's
+          # SIT_QUEUE_START, ConvertFrom-SitQueueStartList). The ENGINE ($OnlyJobs $null = caj-sit-commands) sends one start
+          # message there and never an ARM start; a stop of one is left to the updater when it is the updater's own job (its
+          # kept fallback right), else refused. The updater's own starts are not part of it (Invardia 2026-12-11).
+          [AllowEmptyCollection()][string[]]$QueueStartJobs = @())
     $arm = 'https://management.azure.com'
     $done = 0
     $left = [ordered]@{}   # job -> how many of its queued commands this worker leaves to caj-sit-commands (one log line each)
+    $leftUpd = [ordered]@{}   # QUEUE-START-1: job -> the stops the engine leaves to caj-sit-updater
+    $qsJobs = @(ConvertFrom-SitQueueStartList (@($QueueStartJobs) -join ','))
     foreach ($c in @(Get-SitTableEntity -Account $Account -Table commands -Filter "PartitionKey eq 'cloud' and Status eq 'Queued'" -Auth $Auth | Sort-Object RowKey)) {
         if ($null -ne $OnlyJobs -and $c.Action -ne 'test-run') {
             $oj = $JobList.jobs | Where-Object { $_.id -eq $c.JobId -and $_.runner -eq 'cloud' } | Select-Object -First 1
             if ($oj -and -not (Test-SitSharedRunnerJob $oj) -and "$($oj.containerJob)" -notin @($OnlyJobs)) { $left["$($c.JobId)"] = 1 + [int]$left["$($c.JobId)"]; continue }
         }
+        if ($null -eq $OnlyJobs -and $qsJobs.Count -and $c.Action -eq 'stop') {
+            $oj = $JobList.jobs | Where-Object { $_.id -eq $c.JobId -and $_.runner -eq 'cloud' } | Select-Object -First 1
+            if ($oj -and "$($oj.containerJob)" -in $qsJobs -and (Get-SitQueueStartCommandRefusal -Action stop -UpdaterOwns ("$($oj.containerJob)" -in $script:SitUpdaterOwnJobs)) -eq 'leave') { $leftUpd["$($c.JobId)"] = 1 + [int]$leftUpd["$($c.JobId)"]; continue }
+        }
         if (-not (Request-SitCommandClaim -Account $Account -PartitionKey 'cloud' -RowKey ([string]$c.RowKey) -By $Worker -Auth $Auth)) { continue }   # another worker has it
         $claimedUtc = [datetime]::UtcNow
-        $status = 'Done'; $result = ''
+        $status = 'Done'; $result = ''; $qsJob = $false
         try {
             # ADMIN-UX-1 phase 4: an author-only test run names no job - one message for the runner without rights
             $isTest = $c.Action -eq 'test-run'
@@ -882,6 +893,18 @@ function Invoke-SitCloudCommand {
             # ADMIN-UX-1 phase 3: a job on the SHARED Azure runner is enqueued on its profile's queue, never started itself
             # (run / rerun / chain, and a dryrun of phase 4); a per-job container job refuses dryrun as an unknown action
             elseif (Test-SitSharedRunnerJob $job) { $result = Invoke-SitSharedRunCommand -Account $Account -Job $job -Command $c -Auth $Auth }
+            # QUEUE-START-1: the engine starts a job of another identity ONLY through that job's queue - one message, no override.
+            # The updater's fallback (-OnlyJobs) does the same for a run / rerun / chain (1.2.48 review B M1: an ARM start would
+            # copy SIT_START_QUEUE and the runner would find no message - nothing run, the command still Done); its stop stays on
+            # its own ARM path below (the right it keeps on its own jobs)
+            elseif ("$($job.containerJob)" -in $qsJobs -and -not ($null -ne $OnlyJobs -and $c.Action -eq 'stop')) {
+                $qsJob = $true
+                $rp = if ("$($c.Params)") { "$($c.Params)" | ConvertFrom-Json -AsHashtable } else { $null }
+                $why = Get-SitQueueStartCommandRefusal -Action "$($c.Action)" -Params $rp -UpdaterOwns ("$($job.containerJob)" -in $script:SitUpdaterOwnJobs) -JobId "$($job.id)"
+                if ($why) { throw $why }
+                $rid = Send-SitQueueStart -Account $Account -ContainerJob "$($job.containerJob)" -JobId "$($job.id)" -Trigger $(if ($c.Action -eq 'run') { 'manual' } else { "$($c.Action)" }) -TriggeredBy "$($c.RequestedBy)" -Auth $Auth
+                $result = "queued run $rid on its start queue $(Get-SitQueueStartQueue "$($job.containerJob)")"
+            }
             elseif ($c.Action -in 'run', 'rerun', 'chain') {
                 $def = Invoke-SitRest -Uri "$arm$jobPath`?api-version=2025-01-01" -Auth $Auth
                 $ct = $def.properties.template.containers[0]
@@ -904,7 +927,7 @@ function Invoke-SitCloudCommand {
             # UPLINK-CAUSES-1238: Azure itself REFUSED to start the execution - ARM answered 5xx after Invoke-SitRest's retries
             # (Test-SitPlatform5xx, from that answer) - so the run exists only as this record: Failed, FailKind platform-5xx
             # (sit-run-0008, never a fix request), not a silent rejected command and not our own start code (sit-run-0006)
-            if (-not $isTest -and $job -and $c.Action -in 'run', 'rerun', 'chain' -and -not (Test-SitSharedRunnerJob $job) -and (Test-SitPlatform5xx $result)) {
+            if (-not $isTest -and $job -and -not $qsJob -and $c.Action -in 'run', 'rerun', 'chain' -and -not (Test-SitSharedRunnerJob $job) -and (Test-SitPlatform5xx $result)) {
                 try {
                     $rr = New-SitStartRefusedRun -Job $job -Command $c -ErrorText $result
                     Set-SitTableEntity -Account $Account -Table runs -Entity $rr -Auth $Auth
@@ -921,6 +944,7 @@ function Invoke-SitCloudCommand {
     }
     # never silent (1.2.22 review round 2 LOW, fixed in 1.2.24): ONE line per job whose queued commands this worker left
     foreach ($k in $left.Keys) { Write-SitLog "cloud $k`: $($left[$k]) queued command(s) left for caj-sit-commands - $Worker holds no right on that job" INFO }
+    foreach ($k in $leftUpd.Keys) { Write-SitLog "cloud $k`: $($leftUpd[$k]) stop(s) left for caj-sit-updater - the job is started through its queue and $Worker holds no right on it (QUEUE-START-1)" INFO }
     $done
 }
 
@@ -1081,7 +1105,7 @@ function Get-SitSetupSteps {
     # -LiveRights: the updater's rights check, every run since 1.2.38 (releases/live-rights-state.json, 1.2.33; $null = not read yet / not
     # passed): its steps (Get-SitLiveRightsSteps) are added only when the watcher passes -WithLiveRights.
     param([hashtable]$List, [object[]]$Runs = @(), [object[]]$Agents = @(), [object[]]$Alerts = @(), $PortalOk, [string]$AlertFrom,
-        $LastMailFailedUtc, [datetime]$NowUtc = [datetime]::UtcNow, $ImagePatchSelf, $LiveRights, [switch]$WithLiveRights)
+        $LastMailFailedUtc, [datetime]$NowUtc = [datetime]::UtcNow, $ImagePatchSelf, $LiveRights, [switch]$WithLiveRights, $ImagesFollow)
     $at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     $step = { param($k, $t, $s, $how, $d) $d = ConvertTo-SitRedactedText "$d"; [ordered]@{ key = $k; title = $t; state = $s; how = $how; since = '1.1.0'; checkedAt = $at; detail = $(if ($d.Length -gt 200) { $d.Substring(0, 200) } else { $d }) } }   # HEARTBEAT-SCHEMA-1: redacted, then cut
     $jobs = @(if ($List) { $List.jobs })
@@ -1108,6 +1132,9 @@ function Get-SitSetupSteps {
         # updater from the job's record) - only once an install has one. ok = updated and read back; a failed or rolled-back one
         # is 'missing' (the framework's states have no 'failed'), the reason in the detail; still running = unknown
         if ($ImagePatchSelf -and "$($ImagePatchSelf.state)") { Get-SitImagePatchSelfStep -Self $ImagePatchSelf -At $at }
+        # RING0-REAL-IMAGES-1 (c) (1.2.48, Invardia 2026-12-12): images-follow - on, or "waiting - image job <version>" (pointer-first
+        # meanwhile); only at a customer install whose updater wrote releases/images-follow.json
+        if ($ImagesFollow -and "$($ImagesFollow.line)") { Get-SitImagesFollowStep -State $ImagesFollow -At $at }
         # 1.2.33 (RIGHTS-1.8, SEC-10, SQL-ADMIN-GROUP G5a): live-rights-<role> per identity, keyvault-purge-protection,
         # keyvault-secrets-only, sql-admin-group - one live-rights (unknown) until the updater's first daily read
         if ($WithLiveRights) { Get-SitLiveRightsSteps -State $LiveRights -NowUtc $NowUtc }
@@ -1344,7 +1371,9 @@ function New-SitSetupReport {
         $LiveRights, [switch]$SendFindings,
         # UPLINK-SETUP 2026-12-08: the runs identity-permissions is judged from - -Runs plus the older runs of the weekly /
         # monthly jobs (Get-SitRightsHistoryJobs); not given = -Runs
-        [object[]]$RightsRuns = $null)
+        [object[]]$RightsRuns = $null,
+        # ENDPOINTS (framework §8.9, 1.2.48): ConvertTo-SitHeartbeatEndpoints' { endpoints; resourceGroup } - each key only when known
+        [System.Collections.IDictionary]$Endpoints = $null)
     $at = $NowUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     if ($null -eq $RightsRuns) { $RightsRuns = $Runs }
     $req = @{ 'cloud-jobs' = $false }
@@ -1354,7 +1383,13 @@ function New-SitSetupReport {
     $stepState = @{}; foreach ($s in $Steps) { $stepState[$s.key] = $s.state }
     $recent = { param($id, $min) @($Runs | Where-Object { $_.JobId -eq $id -and ($NowUtc - (ConvertTo-SitUtc $_.StartUtc)).TotalMinutes -le $min }).Count -gt 0 }
     $user = @($Runs | Where-Object { $_.JobId -notin $script:SitSystemJobs })
-    $okDay = @($user | Where-Object { $_.Status -in 'Succeeded', 'Warning' -and $_.EndUtc -and ($NowUtc - (ConvertTo-SitUtc $_.EndUtc)).TotalHours -le 24 }).Count
+    # last-run-24h ("the scheduler works end to end"): judged from the customer's OWN jobs. An install with no enabled job of
+    # its own (a new customer who has configured none - owner 2026-12-11: "they have not configured any", "so it is by
+    # design") is judged from ScheduleIT's own scheduled jobs instead (the updater / watcher run every 15 min through the
+    # same scheduler), never a red "missing" for an empty job list.
+    $noOwnJobs = $List -and -not @(@($List['jobs']) | Where-Object { $_ -and (Get-SitRowValue $_ 'enabled') -and "$(Get-SitRowValue $_ 'id')" -notin $script:SitSystemJobs }).Count
+    $dayRuns = if ($noOwnJobs) { @($Runs | Where-Object { $_.JobId -in $script:SitSystemJobs }) } else { $user }
+    $okDay = @($dayRuns | Where-Object { $_.Status -in 'Succeeded', 'Warning' -and $_.EndUtc -and ($NowUtc - (ConvertTo-SitUtc $_.EndUtc)).TotalHours -le 24 }).Count
     $failing = 0
     foreach ($g in ($user | Where-Object Status -ne 'Running' | Group-Object JobId)) { $last = $g.Group | Sort-Object { ConvertTo-SitUtc $_.StartUtc } | Select-Object -Last 1; if ($last.Status -in 'Failed', 'Refused', 'TimedOut', 'Blocked') { $failing++ } }
     $activeAgents = @($Agents | Where-Object { -not ($_.PSObject.Properties['Paused'] -and $_.Paused) })
@@ -1391,6 +1426,7 @@ function New-SitSetupReport {
     $r.findings = @(if ($SendFindings) { Get-SitLiveRightsFindings -State $LiveRights -NowUtc $NowUtc })
     $perm = Get-SitLiveRightsPermissions -State $LiveRights -NowUtc $NowUtc
     if ($perm) { $r.permissions = $perm.permissions; $r.missingIds = @($perm.missingIds) }
+    if ($Endpoints) { foreach ($k in 'endpoints', 'resourceGroup') { if ($Endpoints.Contains($k) -and $Endpoints[$k]) { $r[$k] = $Endpoints[$k] } } }
     $r
 }
 function Get-SitSqlHealth {
@@ -1751,7 +1787,7 @@ lastSentUtc = $(if ($mailSent) { $mailSent[-1].ToString("yyyy-MM-dd'T'HH:mm:ss'Z
 # HEARTBEAT-RESEND-KEEP-JOBS (1.2.38): Jobs and Alerts are NOT in it either - Invardia's SIT-2 KPI gate judges "no job got
 # worse" from Jobs (on 2026-12-09 a refused optionalComponents froze Jobs and held 1.2.37's gate). This list is only the
 # FALLBACK, for a 4xx whose answer names no field; a 4xx that names fields drops only those (Get-SitHeartbeatResend).
-$script:SitHeartbeatResendDrop = @('Pipeline', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'SignIn', 'WebApp', 'LastRunByVersion', 'optionalComponents', 'TrustLayer', 'LicenceId')
+$script:SitHeartbeatResendDrop = @('Pipeline', 'Update', 'Mail', 'setupSteps', 'Database', 'Counts', 'SignIn', 'WebApp', 'LastRunByVersion', 'optionalComponents', 'TrustLayer', 'endpoints', 'resourceGroup', 'SupportSessions', 'LicenceId')
 # never dropped, also when a 4xx names it: the envelope a heartbeat is not one without, and LastRun (the ring 0 proof)
 $script:SitHeartbeatResendKeep = @('Schema', 'Kind', 'Product', 'Version', 'Ring', 'InstallId', 'ClaimedTenantId', 'EnvironmentName', 'LastRun')
 $script:SitEdgeQuietMinutes = 15   # HB-EDGE-1 (Invardia 2026-12-08): at most ONE edge heartbeat per 15 min per install
@@ -1814,10 +1850,12 @@ function Get-SitHeartbeatResend {
 . (Join-Path $PSScriptRoot 'ScheduleIT.Package.ps1')   # script packages: manifest, hashes, validator
 . (Join-Path $PSScriptRoot 'ScheduleIT.Release.ps1')   # releases from Invardia's Pro channel (SIT-PRO-CHANNEL)
 . (Join-Path $PSScriptRoot 'ScheduleIT.ImagePatch.ps1')   # a customer install's image-only security release: wake the install's own image patch job (1.2.23)
+. (Join-Path $PSScriptRoot 'ScheduleIT.CodeRelease.ps1')   # RING0-REAL-IMAGES-1 (c): a customer's images follow a CODE release (1.2.48)
 . (Join-Path $PSScriptRoot 'ScheduleIT.Signal.ps1')    # update now + the forced update (UPDATE-NOW)
 . (Join-Path $PSScriptRoot 'ScheduleIT.Hosts.ps1')     # servers: run-as accounts, gMSA verdict, capabilities (ADMIN-UX-1 phase 2)
 . (Join-Path $PSScriptRoot 'ScheduleIT.Schedule.ps1')  # scheduling depth (ADMIN-UX-1 phase 5): windows, calendars, wait-for, LATE
 . (Join-Path $PSScriptRoot 'ScheduleIT.Cloud.ps1')     # ADMIN-UX-1 phase 3: the shared Azure runner + rights profiles
+. (Join-Path $PSScriptRoot 'ScheduleIT.QueueStart.ps1')   # QUEUE-START-1 (owner d9d532f5): a job of another identity starts only through its queue
 . (Join-Path $PSScriptRoot 'ScheduleIT.Edition.ps1')   # EDITIONS-1: the licence, edition -> features, the gates, the server count
 . (Join-Path $PSScriptRoot 'ScheduleIT.Support.ps1')
 . (Join-Path $PSScriptRoot 'ScheduleIT.WebApp.ps1')   # WEBAPP-ALWAYSON-APPLY-1: the updater applies the portal's availability choice
@@ -1865,20 +1903,25 @@ Export-ModuleMember -Function Get-SitFeatureTable, ConvertTo-SitCanonicalJson, C
 Export-ModuleMember -Function Test-SitFullTree, Test-SitFeaturesVersion,Get-SitInstallPackage, ConvertTo-SitInstallPackageError, Get-SitInstallReleaseVerdict, Hide-SitInstallKey, Read-SitLicenceText, ConvertTo-SitUplinkError, Invoke-SitLicenceKnock, Resolve-SitUplinkKey, Get-SitBackOfficeVersion
 # 1.2.31 (p) (ScheduleIT.Release.ps1): the licence's renewal and re-issue once the install key is held
 Export-ModuleMember -Function Invoke-SitLicenceRenewal, Get-SitLicenceRenewalDue, ConvertFrom-SitUplinkSupersededBy, Get-SitLicenceFileSha256, ConvertTo-SitKnockEdition, Read-SitSupersededHint, Save-SitSupersededHint
+# LICENCE-REQUEST (1.2.48, CONF-GAPS-1211 (e)): a rejection is lifted only by a person's new request, never by time
+Export-ModuleMember -Function Test-SitLicenceAskedAgain, ConvertFrom-SitLicenceRequestRow
 # RING-AUTHORITY-1 (ScheduleIT.Release.ps1): the ring from Invardia's record, the own ring as the fallback; the heartbeat's ring
 Export-ModuleMember -Function Resolve-SitUpdateRing, Save-SitRingState, Read-SitRingState, Read-SitPullState, Save-SitPullOutcome
 # UPDATE-RETRY-AFTER-1 (ScheduleIT.Release.ps1): every Invardia call of the updater honours 503 / 429 + Retry-After
-Export-ModuleMember -Function Reset-SitInvardiaRetry, Get-SitInvardiaRetryState, Get-SitRetryBudget, ConvertFrom-SitRetryAfter, Get-SitAnswerRetryAfter, Invoke-SitInvardiaCall, Get-SitLicenceBackoffSec, Limit-SitStoredBackoff, Step-SitBusyStreak
+Export-ModuleMember -Function Reset-SitInvardiaRetry, Get-SitInvardiaRetryState, Get-SitRetryBudget, ConvertFrom-SitRetryAfter, Get-SitAnswerRetryAfter, Invoke-SitInvardiaCall, Get-SitLicenceBackoffSec, Limit-SitStoredBackoff, Step-SitBusyStreak, Step-SitUplinkBeat
 # 1.2.23 (ScheduleIT.ImagePatch.ps1 + Release.ps1): the image-only release step of the updater
-Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, ConvertTo-SitImagePruneKey, Get-SitHeartbeatImagePrune, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
+Export-ModuleMember -Function Get-SitLastPull, Get-SitImageOnlyMarker, New-SitPatchState, ConvertFrom-SitReleaseRecord, ConvertFrom-SitPruneTag, ConvertTo-SitImagePruneKey, Get-SitHeartbeatImagePrune, Test-SitPruneVersionCurrent, ConvertTo-SitDeployPruneReport, Set-SitImagePruneRecord, Save-SitImagePruneState, New-SitPatchWakeMessage, Get-SitPatchWakeDecision, Invoke-SitImagePatchStep, ConvertFrom-SitSelfUpdateTag, Sync-SitSelfUpdateState
+# RING0-REAL-IMAGES-1 (c) (1.2.48, lane l48h; ScheduleIT.CodeRelease.ps1): a customer's images follow a CODE release
+Export-ModuleMember -Function Get-SitCodeTaskId, Test-SitImagesFollow, ConvertTo-SitFollowVersion, Update-SitKnownReleases, Get-SitImagesFollowState, Get-SitImagesFollowStep, Test-SitExpandOnlySql, New-SitCodeReleaseState, Get-SitCodeReleaseHold, Get-SitCodeWakeDecision, Test-SitCodePointerApply, Test-SitStagedSchemaAhead, Read-SitCodeReleaseState, Invoke-SitCodeReleaseStep, Get-SitInternalPruneUpdate
 # SIT-CUSTOMER-INSTALL-1 part D (ScheduleIT.Support.ps1): the support grant path (SECAUDIT-1a 4b, SUPPORT-ACCESS-1)
 # SIT-CUSTOMER-INSTALL-1 part F (ScheduleIT.Environment.ps1): the environment's name from Invardia, one mail format
-Export-ModuleMember -Function ConvertFrom-SitEnvironmentAnswer, Get-SitInvardiaEnvironment, Update-SitEnvironmentCache, Read-SitEnvironmentCache, Resolve-SitEnvironment, Format-SitMail
-Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, ConvertFrom-SitSupportRequest, Get-SitSupportVerdict, Get-SitSupportSessionKey, Get-SitSupportCall, ConvertFrom-SitSupportConsent, Get-SitSupportConsent, Invoke-SitSupportConsent, Get-SitSupportSettable, Get-SitSupportSettingCall, Get-SitSupportUnsignedReason, Test-SitSupportChangeSigned, Invoke-SitSupportMessage
+Export-ModuleMember -Function ConvertFrom-SitEnvironmentAnswer, Get-SitInvardiaEnvironment, Update-SitEnvironmentCache, Read-SitEnvironmentCache, Resolve-SitEnvironment, Format-SitMail, Get-SitInvardiaEnvironmentLink, New-SitInvardiaLinkLine
+Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, ConvertFrom-SitSupportRequest, Get-SitSupportVerdict, Get-SitSupportSessionKey, Get-SitSupportCall, ConvertFrom-SitSupportConsent, Get-SitSupportConsent, Invoke-SitSupportConsent, Get-SitSupportSettable, Get-SitSupportSettingCall, Get-SitSupportUnsignedReason, Test-SitSupportChangeSigned, Invoke-SitSupportMessage, ConvertFrom-SitSupportQueueText, Get-SitSupportChangeConstant, ConvertFrom-SitQueueTime, Get-SitSupportValueHash, ConvertTo-SitHeartbeatSupportSessions
 # WEBAPP-ALWAYSON-APPLY-1 (ScheduleIT.WebApp.ps1): the updater applies the portal's 24x7 / on-demand choice
 Export-ModuleMember -Function Get-SitAppTag, Resolve-SitWebAppAlwaysOnApply, New-SitWebAppAlwaysOnPatch, Test-SitWebAppAlwaysOnApplied, Invoke-SitWebAppAlwaysOn,
     Test-SitWebAppNotGranted, Get-SitSettingCorrelation, Resolve-SitLiveSizing, New-SitWebAppApplyAudit, New-SitWebAppState, Get-SitWebAppLiveFact,
     Get-SitSignInLayer, Read-SitSignInState, ConvertTo-SitHeartbeatSignIn,
+    Get-SitWebEndpointUrl, ConvertTo-SitEndpointUrl, ConvertTo-SitHeartbeatEndpoints,
     Get-SitWebAudiencePlan, Get-SitWebAudienceDrift, New-SitWebAudienceAuthBody, Invoke-SitWebAudience   # SECURITY-BASELINE-1 v2 point 2 (1.2.44 l44b)
 # PEOPLE-SEARCH-1 (ScheduleIT.Directory.ps1): the directory store - the engine half (caj-sit-commands)
 Export-ModuleMember -Function Get-SitDirectoryLookupKinds, Get-SitDirectoryUserSelect, Get-SitDirectoryGroupSelect, Test-SitDirectoryLookupKey, Get-SitDirectoryLookupGraphPath, Test-SitDirectoryNotGranted, Get-SitDirectoryNotGrantedText,
@@ -1896,10 +1939,16 @@ Export-ModuleMember -Function Get-SitAlertLevels, Get-SitAlertClass, ConvertFrom
 # 1.2.29 (ScheduleIT.Alerts.ps1): ALERT-QUIET-1, the heartbeat's Alerts, the run a restart killed; the heartbeat's Edition
 Export-ModuleMember -Function Test-SitDailyOrRarer, Get-SitAlertMailAfter, Get-SitAlertQuietHold, Get-SitMissedStarts, New-SitUserRuns24h, ConvertTo-SitUserRunsCounts, New-SitHeartbeatAlerts, Get-SitBootUtc, Get-SitInterruptedRuns, New-SitInterruptedRun,
     Test-SitTrialSpan, Get-SitHeartbeatEdition
+# 1.2.48 (lane l48e, ScheduleIT.Alerts.ps1): ALERT-INCIDENT-GROUP - one mail for an incident that breaks many jobs at once
+Export-ModuleMember -Function Get-SitIncidentCause, Get-SitIncidentPlan, Group-SitIncidentSends, New-SitIncidentMail
 # 1.2.33 (ScheduleIT.LiveRights.ps1): the updater's daily rights check (owner decisions ebf4ff4a + eaf4ff4a)
 Export-ModuleMember -Function Test-SitNeverRight, Test-SitGraphWrite, ConvertFrom-SitRightRow, Get-SitExpectedRights, Resolve-SitRightScope, Test-SitRoleNameMatch, Format-SitScopeShort, Get-SitRightsFilePath, Test-SitFullRights, Merge-SitReleaseRights, ConvertTo-SitPermissionId,
     Compare-SitIdentityRights, Get-SitReadOutcome, Get-SitPlainSecretCount, Get-SitKeyVaultSteps, Get-SitSqlAdminGroupResult, Get-SitRightsHash, Get-SitLiveRightsCheckedUtc, Get-SitLiveRightsResultHash, Get-SitLiveRightsReport,
     Get-SitLiveRightsSteps, Test-SitLiveRightsFresh, Get-SitLiveRightsFindings, Get-SitLiveRightsPermissions, Test-SitSetupFindingsOn, New-SitLiveRightsState, Invoke-SitLiveRightsRead, Get-SitSetupCatalogSteps
+# 1.2.48 (lane l48b): ENGINE-JOB-RIGHT-NARROW (owner 3ef43d9b, ScheduleIT.LiveRights.ps1) + QUEUE-START-1 (owner d9d532f5, ScheduleIT.QueueStart.ps1)
+Export-ModuleMember -Function Test-SitJobWriteRole, Test-SitRgWideScope, Get-SitJobRightRowFindings,
+    Get-SitQueueStartJobs, Get-SitQueueStartQueue, Get-SitQueueStartState, Get-SitQueueStartOn, ConvertFrom-SitQueueStartList, New-SitQueueStartRunId, New-SitQueueStartMessage,
+    Test-SitQueueStartMessage, Get-SitQueueStartCommandRefusal, Send-SitQueueStart
 # 1.2.34 (lane l34a): health telemetry - the redaction (HEARTBEAT-SCHEMA-1), the identity-permissions window (UPLINK-SETUP),
 # the run-edge heartbeat (HB-EDGE-1) and the web app's restarts (WEBAPP-HEALTH-SIGNAL-1, ScheduleIT.WebApp.ps1)
 Export-ModuleMember -Function ConvertTo-SitRedactedText, Get-SitRightsWindowHours, Get-SitRightsHistoryJobs, Get-SitHeartbeatEdge,
@@ -1911,3 +1960,6 @@ Export-ModuleMember -Function Get-SitRunDetail, New-SitForceStoppedRun, New-SitS
 # 1.2.38 (lane l38e) + 1.2.39 (lane l39e, owner decision 7469e135; ScheduleIT.SqlStatsRefresh.ps1): SQL-STATS-1238 - the stale-only
 # refresh through sitstats.usp_RefreshStatistics
 Export-ModuleMember -Function Get-SitStatsRefreshCall, ConvertFrom-SitStatsRefreshRows, Test-SitStatsRefreshDue, ConvertTo-SitStatsRefreshRecord, Invoke-SitStatsRefresh
+# 1.2.48 (lane l48k): PRIVATE-SUPPORT-READ-1 point 13 (PSR-2) - the support-query identity's oid registered with Invardia
+# (ScheduleIT.Support.ps1), on the install-key headers of the ring call (ScheduleIT.Release.ps1)
+Export-ModuleMember -Function Get-SitInvardiaInstallHeaders, Invoke-SitInvardiaJson, Register-SitSupportQueryIdentity, Get-SitSupportQueryIdentityState, Test-SitSupportQueryRegistrationDue, Invoke-SitSupportQueryRegistration

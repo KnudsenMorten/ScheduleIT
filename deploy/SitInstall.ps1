@@ -52,6 +52,10 @@ $script:SitInternalOnlyRoles = @('watch-apis', 'dismiss-riskyuser', 'intune-chec
 # (1.2.37, RIGHTS-HANDOVER-CONVERTER): the vendor's own package proof job - no role of its own (it runs as id-sit-pkg-none)
 # and never deployed at a customer (ScheduleIT.RunLimit.ps1 $SitVendorOnlyJobs), so no customer identity holds a right on it
 $script:SitInternalOnlyJobs = @('caj-sit-watch-apis', 'caj-sit-dismiss-riskyuser', 'caj-sit-intune-check', 'caj-sit-events', 'caj-sit-pkg-proof')
+# ... and their start queues (QUEUE-START-1, owner decision d9d532f5; 1.2.48): the SHIPPED rights file keeps no note, so a right
+# on one of these queues is dropped by name at a customer install - the queue never exists there (a test keeps this list equal
+# to the queues of the vendor-only queue-start jobs, ScheduleIT.QueueStart.ps1)
+$script:SitInternalOnlyQueues = @('sit-intune-check', 'sit-dismiss-riskyuser', 'sit-pkg-proof')
 # the container jobs a CUSTOMER's image patch never holds a right on (Invardia ruling 2026-12-05): the support grant job -
 # a start with an override would run as id-sit-support, which may open the Support app's just-in-time admin
 # ... and the support-query job (framework PRIVATE-SUPPORT-READ-1 v2, lane l44a): a start with an override runs as
@@ -258,13 +262,42 @@ function Get-SitInstallsDir {
     # durable folder outside its work folder (SIT_INSTALLS_DIR, install review M2) so a re-run finds them again
     param([string]$Repo = $script:SitRepo)
     if ("$env:SIT_INSTALLS_DIR".Trim()) { return "$env:SIT_INSTALLS_DIR".Trim() }
-    Join-Path $Repo 'internal\installs'
+    Get-SitInternalConfigPath -Name 'installs' -Repo $Repo
+}
+# ---- INTERNAL-CONFIG-STORE (3) + (4), 1.2.48: the internal\ config of a worktree is its MAIN checkout's ----------------------
+# The 1.2.47 ring 0 deploy ran from a release worktree whose gitignored internal\azure-base.json was hand-built without
+# `store` and `pkgMailbox`: every cloud job lost SIT_SQL (403 on config/jobs.json, 31 alert mails). A linked git worktree
+# (.git is a FILE naming <main>\.git\worktrees\<name>) therefore reads internal\ from the main checkout - the one copy that is
+# kept current - whenever that holds azure-base.json; a plain checkout, a clone and a release package read their own.
+function Get-SitMainCheckout {
+    <# The MAIN checkout of the linked git worktree -Repo, or $null (a plain checkout / clone / release package, or a .git
+       file that does not name <main>\.git\worktrees\<name>). Reads only -Repo's .git file. #>
+    param([Parameter(Mandatory)][string]$Repo)
+    $g = Join-Path $Repo '.git'
+    if (-not (Test-Path -LiteralPath $g -PathType Leaf)) { return $null }
+    $line = "$(Get-Content -LiteralPath $g -TotalCount 1)".Trim()
+    if ($line -notmatch '^gitdir:\s*(.+)$') { return $null }
+    $gd = $Matches[1].Trim()
+    if (-not [IO.Path]::IsPathRooted($gd)) { $gd = Join-Path $Repo $gd }
+    $gd = [IO.Path]::GetFullPath($gd)
+    if ($gd -notmatch '^(.+)[\\/]\.git[\\/]worktrees[\\/][^\\/]+[\\/]?$') { return $null }
+    $main = $Matches[1]
+    if ([IO.Path]::GetFullPath($main).TrimEnd('\', '/') -eq [IO.Path]::GetFullPath($Repo).TrimEnd('\', '/')) { return $null }
+    $main
+}
+function Get-SitInternalConfigPath {
+    <# The path of internal\<Name> (azure-base.json, web.json, installs, ...) a deploy / tool reads: the MAIN checkout's when
+       -Repo is a linked worktree and the main checkout holds internal\azure-base.json, else -Repo's own. Never a copy. #>
+    param([Parameter(Mandatory)][string]$Name, [string]$Repo = $script:SitRepo)
+    $main = Get-SitMainCheckout -Repo $Repo
+    if ($main -and (Test-Path -LiteralPath (Join-Path $main 'internal\azure-base.json'))) { return (Join-Path $main "internal\$Name") }
+    Join-Path $Repo "internal\$Name"
 }
 function Get-SitInstallFactsPath {
     # the facts file of an install, from its NAME only (never from a field a caller could change)
     param([Parameter(Mandatory)][string]$Name, [string]$Repo = $script:SitRepo)
     if ($Name -cnotmatch $script:SitNameRx) { throw "install name '$Name' is not ^[a-z0-9-]{2,40}$" }
-    if ($Name -eq 'internal') { return (Join-Path $Repo 'internal\azure-base.json') }
+    if ($Name -eq 'internal') { return (Get-SitInternalConfigPath -Name 'azure-base.json' -Repo $Repo) }
     Join-Path (Get-SitInstallsDir -Repo $Repo) "$Name.facts.json"
 }
 
@@ -292,7 +325,7 @@ function Get-SitInstallProfile {
             # pinned: the internal install keeps its 6-hex legacy token (GLOBAL-NAME-TOKEN-1 point 2)
             NameToken = (Get-SitNameToken -TenantId $v.TenantId -SubscriptionId $v.SubscriptionId -ResourceGroup $v.ResourceGroup -Legacy)
             FactsPath = (Get-SitInstallFactsPath -Name 'internal' -Repo $Repo); FactsLabel = 'internal\azure-base.json'
-            WebFile = (Join-Path $Repo 'internal\web.json'); Repo = $Repo
+            WebFile = (Get-SitInternalConfigPath -Name 'web.json' -Repo $Repo); Repo = $Repo
         }
     }
     foreach ($k in $keys) { if ($Override.Contains($k)) { throw "install '$Install' is a customer install: -$k comes from its profile (internal\installs\$Install.json), never a parameter" } }
@@ -445,6 +478,49 @@ function Find-SitUnlistedRoleAssignments {
         [pscustomobject]@{ Identity = $byPid[$prn]; PrincipalId = $prn; RoleDefinitionId = (& $rid $p.roleDefinitionId); Scope = "$($p.scope)"; Id = "$($x.id)" }
     }) | Sort-Object Identity, Scope
 }
+function Find-SitRgJobWriteAssignments {
+    <# Pure (1.2.48, ENGINE-JOB-RIGHT-NARROW part 2; owner decision 3ef43d9b, framework RIGHTS-1 v2 point 7b). Of the live Azure
+       role assignments (-Live: ARM roleAssignments items at, above and below the install's resource group -ResourceGroupId),
+       those of a ScheduleIT identity (-Principals: principalId -> id-sit-<role>) that are a job WRITE right
+       (Test-SitJobWriteRole: Owner / Contributor by GUID, the Container Apps roles by name - -RoleNames: role definition GUID,
+       lower case -> name) at the resource group or wider (Test-SitRgWideScope). Listed or not: the rights file can never
+       name one (Get-SitJobRightRowFindings), so each is REFUSED - the installer stops (deploy/Deploy-ScheduleITBase.ps1) with
+       the removal of each; the deploy itself never removes a right. -> { Identity; PrincipalId; RoleDefinitionId; RoleName;
+       Scope; Id; Item } #>
+    param([AllowEmptyCollection()][object[]]$Live = @(), [Parameter(Mandatory)][System.Collections.IDictionary]$Principals,
+        [Parameter(Mandatory)][string]$ResourceGroupId, [System.Collections.IDictionary]$RoleNames = @{})
+    $byPid = @{}; foreach ($k in @($Principals.Keys)) { $byPid["$k".ToLowerInvariant()] = "$($Principals[$k])" }
+    @(foreach ($x in @($Live | Where-Object { $_ })) {
+        $p = if ($x.PSObject.Properties['properties']) { $x.properties } else { $x }
+        $prn = "$($p.principalId)".ToLowerInvariant()
+        if (-not $byPid.ContainsKey($prn)) { continue }
+        $rid = ("$($p.roleDefinitionId)".Trim().TrimEnd('/') -split '/')[-1].ToLowerInvariant()
+        $rn = if ($RoleNames.Contains($rid)) { "$($RoleNames[$rid])" } else { '' }
+        if (-not (Test-SitJobWriteRole -RoleName $rn -RoleId $rid)) { continue }
+        if (-not (Test-SitRgWideScope -Scope "$($p.scope)" -RgId $ResourceGroupId)) { continue }
+        [pscustomobject]@{ Identity = $byPid[$prn]; PrincipalId = $prn; RoleDefinitionId = $rid; RoleName = $rn; Scope = "$($p.scope)"; Id = "$($x.id)"; Item = $x }
+    }) | Sort-Object Identity, Scope
+}
+function Remove-SitQueueStartOldRight {
+    <# QUEUE-START-1 (owner decision d9d532f5, 1.2.48): removes the STARTER's old role (-RoleDefinitionId: Container Apps Jobs
+       Contributor) of -PrincipalId made AT the queue-start job's scope (-JobScope; never one inherited from above, never
+       another principal's or another role's), then reads the job's assignments back until it is gone. Called by
+       deploy/Deploy-SitCloudJobs.ps1 only after the job read back event-triggered by its own queue and the new queue rights
+       read back. -> how many were removed (0 = none there). #>
+    param([Parameter(Mandatory)][string]$JobScope, [Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$RoleDefinitionId,
+        [hashtable]$Auth = @{ Kind = 'Auto' }, [int]$Reads = 6, [int]$StepSeconds = 5)
+    if ($PrincipalId -notmatch '^[0-9a-fA-F-]{36}$') { throw "no principal id for the starter - its old job right on $JobScope is kept" }
+    $list = { @((Invoke-SitRest -Uri "https://management.azure.com$JobScope/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=atScope()" -Auth $Auth).value) }
+    $mine = { param($l) @($l | Where-Object { $_ -and $_.properties -and "$($_.properties.principalId)" -ieq $PrincipalId -and ("$($_.properties.roleDefinitionId)" -split '/')[-1] -ieq ("$RoleDefinitionId" -split '/')[-1] -and "$($_.properties.scope)".TrimEnd('/') -ieq $JobScope.TrimEnd('/') }) }
+    $old = & $mine (& $list)
+    foreach ($a in $old) { Invoke-SitRest -Method DELETE -Uri "https://management.azure.com$($a.id)?api-version=2022-04-01" -Auth $Auth | Out-Null }
+    if (-not $old.Count) { return 0 }
+    for ($i = 1; ; $i++) {
+        if (-not (& $mine (& $list)).Count) { return $old.Count }
+        if ($i -ge $Reads) { throw "read back: the starter's old job right on $JobScope is still listed after the removal" }
+        Start-Sleep -Seconds $StepSeconds
+    }
+}
 function Get-SitUnlistedRightLine {
     <# Pure (1.2.37). The deploy's WARN line for one unlisted assignment (Find-SitUnlistedRoleAssignments; -RoleName: the
        role definition's name, '' when it could not be read). #>
@@ -504,7 +580,8 @@ function Get-SitInstallRights {
     $dropJobs = @(@($drop | ForEach-Object { ("$($_.job)" -split '\s')[0] } | Where-Object { $_ -match '^caj-sit-[a-z0-9-]+$' }) + $script:SitInternalOnlyJobs | Sort-Object -Unique)
     $keep = @(foreach ($r in @($copy.roles | Where-Object { $_.role -notin $script:SitInternalOnlyRoles })) {
         if ($r.PSObject.Properties['rights'] -and $r.rights -and $r.rights.PSObject.Properties['azure']) {
-            $r.rights.azure = @(@($r.rights.azure) | Where-Object { -not ($_ -match '@<caj>/(caj-sit-[a-z0-9-]+)' -and $Matches[1] -in $dropJobs) })
+            $r.rights.azure = @(@($r.rights.azure) | Where-Object { -not ($_ -match '@<caj>/(caj-sit-[a-z0-9-]+)' -and $Matches[1] -in $dropJobs) } |
+                Where-Object { -not ($_ -match '@<st>/queues/([a-z0-9-]+)' -and $Matches[1] -in $script:SitInternalOnlyQueues) })
         }
         if ($r.PSObject.Properties['rights'] -and $r.rights) {
             foreach ($k in 'azure', 'graph', 'appRoles') { if ($r.rights.PSObject.Properties[$k]) { $r.rights.$k = @(@($r.rights.$k) | Where-Object { "$_" -notmatch $script:SitVendorOnlyRightRx }) } }
@@ -571,6 +648,69 @@ function Read-SitInstallFacts {
         $env:SIT_SQL = if ($f.PSObject.Properties['store'] -and $f.store -eq 'sql' -and $f.PSObject.Properties['sqlServer'] -and $f.sqlServer) { "$($f.sqlServer)/$($f.sqlDatabase)" } else { $null }
     }
     $f
+}
+
+# ---- INTERNAL-CONFIG-STORE (1) + (2) + (4), 1.2.48: a deploy never drops the data store or the package-runner mailbox ------
+function Get-SitLiveEnvValue {
+    <# Pure. The value of env -Name in a container app / job as ARM returns it (-Resource: properties.template.containers[0]),
+       '' when it has none. #>
+    param($Resource, [Parameter(Mandatory)][string]$Name)
+    if (-not $Resource -or -not $Resource.properties -or -not $Resource.properties.template) { return '' }
+    $c = @($Resource.properties.template.containers)[0]
+    if (-not $c) { return '' }
+    "$(@(@($c.env) | Where-Object { $_ -and "$($_.name)" -eq $Name })[0].value)".Trim()
+}
+function Resolve-SitDeployStore {
+    <# Pure. The SIT_SQL a deploy sets on every cloud job / the portal, from the install's facts (-Facts, -Label = its file) and
+       what the RUNNING install's jobs / app carry (-LiveSql, every SIT_SQL value read; '' = none). Returns { Sql ('' = no SQL
+       store); Source facts | live; Line }:
+         facts store = sql            -> the facts' sqlServer/sqlDatabase (refused when either is missing)
+         facts store = something else -> no SQL, unless the running install uses SQL: then REFUSED (a deploy never removes
+                                         SIT_SQL; tools\Switch-SitStore.ps1 is the one way to change the store)
+         facts without store          -> the running install's ONE SQL store (said loudly), else REFUSED: a config without
+                                         `store` is never deployed blind (the 1.2.47 ring 0 deploy dropped SIT_SQL that way) #>
+    # -StoreSwitch: tools\Switch-SitStore.ps1's own redeploys (SIT_STORE_SWITCH=1) - the one way the store may change
+    param([Parameter(Mandatory)]$Facts, [string]$Label = 'the install''s facts', [string[]]$LiveSql = @(), [switch]$StoreSwitch)
+    $live = @($LiveSql | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+    $store = if ($Facts.PSObject.Properties['store']) { "$($Facts.store)".Trim() } else { '' }
+    $fix = 'copy the main checkout''s internal\ (a release / lane worktree reads it from there), or run deploy\Deploy-ScheduleITBase.ps1 and deploy\Deploy-SitSql.ps1 for this install'
+    if ($store -eq 'sql') {
+        $srv = if ($Facts.PSObject.Properties['sqlServer']) { "$($Facts.sqlServer)".Trim() } else { '' }
+        $db = if ($Facts.PSObject.Properties['sqlDatabase']) { "$($Facts.sqlDatabase)".Trim() } else { '' }
+        if (-not $srv -or -not $db) { throw "$Label says store sql but names no sqlServer / sqlDatabase - refused: $fix" }
+        $v = "$srv/$db"
+        $other = @($live | Where-Object { $_ -ne $v })
+        return [pscustomobject]@{ Sql = $v; Source = 'facts'; Line = "data store: SQL $v ($Label)$(if ($other) { " - the running install also used $($other -join ', '); this deploy sets $v" })" }
+    }
+    if ($store) {
+        if ($live -and $StoreSwitch) { return [pscustomobject]@{ Sql = ''; Source = 'facts'; Line = "data store: $store ($Label) - the store switch takes SIT_SQL $($live -join ', ') off" } }
+        if ($live) { throw "$Label says store '$store', but the running install uses SQL ($($live -join ', ')) - a deploy never removes SIT_SQL from a job that has it (STOP); switch the store only with tools\Switch-SitStore.ps1, or $fix" }
+        return [pscustomobject]@{ Sql = ''; Source = 'facts'; Line = "data store: $store ($Label)" }
+    }
+    if ($live.Count -eq 1) { return [pscustomobject]@{ Sql = $live[0]; Source = 'live'; Line = "data store: $Label names no store - kept the running install's SQL $($live[0]) (never dropped); $fix" } }
+    if ($live.Count -gt 1) { throw "$Label names no store and the running install's jobs use different SQL stores ($($live -join ', ')) - refused: $fix" }
+    throw "$Label names no data store (store) and no running job carries one - refused, a deploy without it would run every job without its data: $fix"
+}
+function Assert-SitKeepsSqlStore {
+    <# Pure. INTERNAL-CONFIG-STORE (2): the env a deploy is about to PUT on -Name (-Env, the list of { name; value }) against the
+       job / app as it runs now (-Live, its ARM GET; $null = new): a PUT that would REMOVE SIT_SQL from one that has it = STOP
+       (throws before the PUT). #>
+    param([Parameter(Mandatory)][string]$Name, $Live, [object[]]$Env = @(), [switch]$StoreSwitch)
+    $had = Get-SitLiveEnvValue -Resource $Live -Name 'SIT_SQL'
+    if (-not $had -or $StoreSwitch) { return }
+    $will = "$(@(@($Env) | Where-Object { $_ -and "$($_.name)" -eq 'SIT_SQL' })[0].value)".Trim()
+    if (-not $will) { throw "STOP: $Name runs with SIT_SQL $had and this deploy would remove it - nothing more is deployed (a deploy never drops the data store; check the install's facts: store / sqlServer / sqlDatabase)" }
+}
+function Resolve-SitDeployPkgMailbox {
+    <# Pure. INTERNAL-CONFIG-STORE (4): the package runner's ONE mailbox a deploy sets (SIT_PKG_MAILBOX on caj-sit-pkg-mail-send):
+       the facts' pkgMailbox, else the RUNNING runner's (-Live), so a config without it never takes the mail-send runner off.
+       Returns { Mailbox ('' = none); Source facts | live | none; Line }. #>
+    param([Parameter(Mandatory)]$Facts, [AllowEmptyString()][string]$Live = '', [string]$Label = 'the install''s facts')
+    $rx = '^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$'
+    $f = if ($Facts.PSObject.Properties['pkgMailbox']) { "$($Facts.pkgMailbox)".Trim() } else { '' }
+    if ($f -match $rx) { return [pscustomobject]@{ Mailbox = $f; Source = 'facts'; Line = '' } }
+    if ("$Live".Trim() -match $rx) { return [pscustomobject]@{ Mailbox = "$Live".Trim(); Source = 'live'; Line = "the package runner's mailbox: $Label names none - kept the running mail-send runner's $("$Live".Trim()) (never dropped)" } }
+    [pscustomobject]@{ Mailbox = ''; Source = 'none'; Line = '' }
 }
 
 function Save-SitInstallFacts {
@@ -821,7 +961,8 @@ function Get-SitReportRights {
     # the SQL rights from deploy/sql/grants.json (what ships in a release package), and the support grant job's own
     if ($SqlGrants) {
         foreach ($sec in 'objects', 'database') { foreach ($p in @($SqlGrants.$sec.PSObject.Properties)) { foreach ($g in @($p.Value)) { "SQL role $($p.Name): $g" } } }
-        'SQL role sit_support (id-sit-support): EXECUTE ON sitsupport.usp_SupportOpen, sitsupport.usp_SupportClose (signed; deploy/sql/004-support.sql)'
+        'SQL role sit_support (id-sit-support): EXECUTE ON sitsupport.usp_SupportOpen, sitsupport.usp_SupportClose (signed), sitsupport.usp_SupportApproveSetting (deploy/sql/004-support.sql; SUPPORT-CHANGE-SIGNED-1 point 5: the verified-approval row (option B); Invardia ruling 2026-12-11: in-product, one narrow procedure, the sitsupport schema DENY kept)'
+        'SQL role sit_watcher (id-sit-watcher): EXECUTE ON sitsupport.usp_SupportSessions (deploy/sql/004-support.sql; SUPPORT-ACCESS-1 point 3 telemetry (SupportSessions + sessionId); Invardia ruling 2026-12-11: in-product, one narrow read procedure, the sitsupport schema DENY kept)'
         "SQL role db_owner: $supportWho ONLY during an open support session, at most 8 h (sitsupport.usp_SupportOpen / sitsupport.usp_SupportClose)"
     }
     @(foreach ($r in @($Rights.roles)) {
@@ -1336,6 +1477,55 @@ function Remove-SitSupportQuerySender {
     if (-not $q) { return -1 }
     Remove-SitSupportSender -Auth $Auth -QueueId $QueueId -SenderRoleId $SenderRoleId
 }
+# ---- SUPPORT-CHANGE-SIGNED-1 point 4 (1.2.48): on the queue path the caller allow-list IS RBAC - only the registered Support
+# app may send to sit-support. Every deploy (setup and every re-run = the update path for rights) reads it back: every role
+# assignment AT or ABOVE the queue (subscription, resource group, storage account, queue) whose role can add a message.
+$script:SitQueueSendAction = 'Microsoft.Storage/storageAccounts/queueServices/queues/messages/add/action'
+function Test-SitRoleGrantsDataAction {
+    <# Pure. Does a role definition (ARM roleDefinitions item) grant -Action through its dataActions (wildcards '*' allowed),
+       not taken away again by notDataActions in the same permission block? #>
+    param($RoleDefinition, [string]$Action = $script:SitQueueSendAction)
+    foreach ($p in @($RoleDefinition.properties.permissions)) {
+        if (-not $p) { continue }
+        $yes = @(@($p.dataActions) | Where-Object { $_ -and $Action -like "$_" })
+        $not = @(@($p.notDataActions) | Where-Object { $_ -and $Action -like "$_" })
+        if ($yes.Count -and -not $not.Count) { return $true }
+    }
+    $false
+}
+function Get-SitQueueSenderVerdict {
+    <# Pure. -Assignments: the role assignments at or above the queue; -RoleDefinitions: roleDefinitionId (any case, full id or
+       GUID) -> its definition ($null = could not be read: counted as a sender, never assumed safe); -Allowed: the principal ids
+       that may send (the Support app's object id; none at support level none or an install not made through it).
+       -> { Foreign [{ PrincipalId; RoleDefinitionId; Scope; Why }]; AllowedHolds } #>
+    param([AllowEmptyCollection()][object[]]$Assignments = @(), [Parameter(Mandatory)][System.Collections.IDictionary]$RoleDefinitions,
+        [AllowEmptyCollection()][string[]]$Allowed = @(), [string]$Action = $script:SitQueueSendAction)
+    $ok = @($Allowed | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() })
+    $rd = @{}; foreach ($k in @($RoleDefinitions.Keys)) { $rd[(("$k".TrimEnd('/') -split '/')[-1]).ToLowerInvariant()] = $RoleDefinitions[$k] }
+    $foreign = [System.Collections.Generic.List[object]]::new(); $holds = $false
+    foreach ($a in @($Assignments | Where-Object { $_ })) {
+        $id = (("$($a.properties.roleDefinitionId)".TrimEnd('/') -split '/')[-1]).ToLowerInvariant()
+        $def = $rd[$id]
+        $sends = if ($null -eq $def) { $true } else { Test-SitRoleGrantsDataAction -RoleDefinition $def -Action $Action }
+        if (-not $sends) { continue }
+        $prin = "$($a.properties.principalId)".ToLowerInvariant()
+        if ($prin -in $ok) { $holds = $true; continue }
+        $foreign.Add([pscustomobject]@{ PrincipalId = $prin; RoleDefinitionId = $id; Scope = "$($a.properties.scope)"; Why = $(if ($null -eq $def) { 'its role could not be read' } else { 'its role can add a message' }) })
+    }
+    [pscustomobject]@{ Foreign = $foreign.ToArray(); AllowedHolds = $holds }
+}
+function Test-SitSupportQueueSenders {
+    <# The read-back (GET only): every role assignment at or above -QueueId (ARM atScope()), each role definition read once, judged
+       by Get-SitQueueSenderVerdict against -Allowed. -> its verdict. A read that fails throws (the caller says "not read"). #>
+    param([Parameter(Mandatory)][hashtable]$Auth, [Parameter(Mandatory)][string]$QueueId, [AllowEmptyCollection()][string[]]$Allowed = @())
+    $arm = 'https://management.azure.com'
+    $ras = @(Invoke-SitRest -Uri "$arm$QueueId/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&`$filter=atScope()" -Auth $Auth -All)
+    $defs = @{}
+    foreach ($rid in @($ras | ForEach-Object { "$($_.properties.roleDefinitionId)" } | Where-Object { $_ } | Sort-Object -Unique)) {
+        $defs[$rid] = try { Invoke-SitRest -Uri "$arm$rid`?api-version=2022-04-01" -Auth $Auth -MaxRetries 1 } catch { $null }
+    }
+    Get-SitQueueSenderVerdict -Assignments $ras -RoleDefinitions $defs -Allowed $Allowed
+}
 function Remove-SitSupportQueryJob {
     <# supportQuery off (PRIVATE-SUPPORT-READ-1 v2; 1.2.44 review A-M1, lane l45a): the container job caj-sit-support-query is
        deleted when it exists and read back as gone (GET until 404). -> 'removed' | 'none'. A job still there after the wait
@@ -1352,7 +1542,7 @@ function Remove-SitSupportQueryJob {
 function Remove-SitSupportReadLeftovers {
     <# supportQuery on -> off (1.2.45 review B-L3, lane l47b), AFTER caj-sit-support-query is gone (Remove-SitSupportQueryJob):
        what the read path left behind goes too, each read back -
-         1. id-sit-support-read's Azure roles at THIS install: its AcrPull on the registry and every assignment at the queue
+         1. id-sit-support-read's Azure roles at THIS install: its AcrPull on the registry and its assignments at the queue
             sit-support-query (its Message Processor + Reader; the Support app's Sender there goes with them - the decision
             15f4b90b takes it away at off, deploy\Deploy-SitSql.ps1 does the same);
          2. the queue sit-support-query itself (a request on it can never be served: its job is gone) - deleted only once no
@@ -1360,7 +1550,8 @@ function Remove-SitSupportReadLeftovers {
        The identity id-sit-support-read is not deleted here (Deploy-ScheduleITBase owns identities; it holds no right after
        this). Nothing there = nothing done. -> the lines to log. #>
     param([Parameter(Mandatory)][hashtable]$Auth, [Parameter(Mandatory)][string]$ResourceGroupId, [Parameter(Mandatory)][string]$AcrId,
-          [Parameter(Mandatory)][string]$QueueId, [Parameter(Mandatory)][string]$JobId, [string]$Identity = 'id-sit-support-read', [int]$Tries = 6, [int]$WaitSec = 5)
+          [Parameter(Mandatory)][string]$QueueId, [Parameter(Mandatory)][string]$JobId, [string]$Identity = 'id-sit-support-read', [int]$Tries = 6, [int]$WaitSec = 5,
+          [string]$SenderRoleId = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a')   # Azure built-in Storage Queue Data Message Sender (the Support app's role there)
     $arm = 'https://management.azure.com'
     $lines = [System.Collections.Generic.List[string]]::new()
     $get = { param($u) try { Invoke-SitRest -Uri $u -Auth $Auth -MaxRetries 1 } catch { if ("$_" -match 'HTTP 404') { $null } else { throw } } }
@@ -1380,16 +1571,23 @@ function Remove-SitSupportReadLeftovers {
             $lines.Add("support-query off: $Identity's $($acr.Count) role(s) on the registry (AcrPull) removed$(if (-not $dry) { ', read back' })")
         } else { $lines.Add("support-query off: $Identity holds no role on the registry") }
     } else { $lines.Add("support-query off: $Identity does not exist - no registry role to remove") }
-    # 1b + 2. the queue: every assignment AT it, then the queue itself
+    # 1b + 2. the queue: the known principals' assignments AT it (A-L2 below), then the queue itself
     $q = & $get "$arm$QueueId`?api-version=2023-05-01"
     if (-not $q -and -not $prin) { return @('support-query off: nothing of the read path is left (no id-sit-support-read, no queue sit-support-query)') }
     if (-not $q) { $lines.Add('support-query off: the queue sit-support-query is not there'); return @($lines) }
-    $onQ = @(& $atScope $QueueId)
+    # 1.2.47 review A-L2 (1.2.48): only the two KNOWN principals' rights are taken - id-sit-support-read's (any role) and the
+    # Support app's Sender (the Storage Queue Data Message Sender role, which only it holds there) - never another principal's
+    $ours = { param($a) ($prin -and "$($a.properties.principalId)" -eq $prin) -or "$($a.properties.roleDefinitionId)" -match "/$([regex]::Escape($SenderRoleId))$" }
+    $allQ = @(& $atScope $QueueId)
+    $onQ = @($allQ | Where-Object { & $ours $_ })
+    $foreign = @($allQ | Where-Object { -not (& $ours $_) })
     if ($onQ.Count) {
         & $del @($onQ | ForEach-Object { "$($_.id)" })
-        if (-not $dry) { for ($i = 0; $i -lt $Tries -and @(& $atScope $QueueId).Count; $i++) { if ($WaitSec) { Start-Sleep -Seconds $WaitSec } } }
+        if (-not $dry) { for ($i = 0; $i -lt $Tries -and @(& $atScope $QueueId | Where-Object { & $ours $_ }).Count; $i++) { if ($WaitSec) { Start-Sleep -Seconds $WaitSec } } }
     }
-    $left = if ($dry) { @() } else { @(& $atScope $QueueId) }
+    if ($foreign.Count) { $lines.Add("support-query off: $($foreign.Count) role assignment(s) of another principal on the queue sit-support-query are not ScheduleIT's - left as they are") }
+    # what still holds a right on the queue: ours that did not go, and every other principal's (the queue is kept for both)
+    $left = if ($dry) { @($foreign) } else { @(& $atScope $QueueId) }
     $lines.Add("support-query off: $($onQ.Count) role assignment(s) on the queue sit-support-query removed ($Identity's Processor / Reader, the Support app's Sender)$(if (-not $dry) { if ($left.Count) { " - $($left.Count) still read back" } else { ', read back' } })")
     # the queue goes only when it is safe: its job reads back as gone and nothing holds a right on it any more
     $jobThere = & $get "$arm$JobId`?api-version=2025-01-01"

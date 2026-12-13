@@ -264,35 +264,70 @@ function Test-SitScaleRuleIdentity {
 # below is shared by the updater (ScheduleIT.RunLimit.ps1 Invoke-SitJobRunLimit, its own four jobs every run) and the image
 # patch job (Set-Image: every job it patches, in the same PATCH as the image; 1.2.37) - moved here from ScheduleIT.RunLimit.ps1.
 $script:SitJobRunLimitSec = 604800
+# The declared exception list (framework JOB-RUN-LIMIT, clarified 2026-12-12, PIM asked: "a hard timeout another rule REQUIRES
+# is kept, declared in the product's exception list as kind framework-required with the rule cited"; kind + scope + reason,
+# in code). The deploy, the updater and the image patch read it through Get-SitJobRunLimitSec, so none of them raises an
+# exception job to 604800, and each read-back requires EXACTLY its declared limit. caj-sit-support-query keeps 900 s
+# (PRIVATE-SUPPORT-READ-1 point 3: 120 s inline / 15 min export); its own self-stop (cloud/runner/Invoke-SitSupportQuery.ps1,
+# exit 124 with the reported line) stays as well. The timer-job exception is not taken (no timer job is named).
+$script:SitJobRunLimitExceptions = @(
+    [pscustomobject]@{ Kind = 'framework-required'; Scope = 'caj-sit-support-query'; ReplicaTimeout = 900
+        Reason = 'PRIVATE-SUPPORT-READ-1 point 3: a support read ends at 120 s inline / 15 min for an export' }
+)
+
+function Get-SitJobRunLimitExceptions {
+    <# Pure. The declared run-limit exceptions: @({ Kind; Scope (the container job); ReplicaTimeout; Reason }). #>
+    @($script:SitJobRunLimitExceptions)
+}
+
+function Get-SitJobRunLimitSec {
+    <# Pure. The run limit a container job (-Name) must carry: its declared exception's ReplicaTimeout, else 604800. #>
+    param([AllowEmptyString()][AllowNull()][string]$Name)
+    $x = @($script:SitJobRunLimitExceptions | Where-Object { $_.Scope -ceq "$Name" })
+    if ($x.Count) { [int]$x[0].ReplicaTimeout } else { $script:SitJobRunLimitSec }
+}
 
 function Get-SitRunLimitConfig {
-    # replicaTimeout / replicaRetryLimit / triggerType of a job as read (ARM shape); $null values when absent. StrictMode-safe
-    # (this module runs Set-StrictMode 3.0): a property that is not there is $null (an object as read, or a hashtable)
+    # replicaTimeout / replicaRetryLimit / triggerType of a job as read (ARM shape), and its name; $null values when absent.
+    # StrictMode-safe (this module runs Set-StrictMode 3.0): a property that is not there is $null (an object as read, or a hashtable)
     param($Job)
     $get = { param($o, $n) if ($null -eq $o) { return $null }; if ($o -is [System.Collections.IDictionary]) { return $o[$n] }; $p = $o.PSObject.Properties[$n]; if ($p) { $p.Value } else { $null } }
     $c = & $get (& $get $Job 'properties') 'configuration'
     $to = & $get $c 'replicaTimeout'; $re = & $get $c 'replicaRetryLimit'
     [pscustomobject]@{
+        Name = "$(& $get $Job 'name')"
         Timeout = $(if ($null -ne $to -and "$to" -match '^\d+$') { [int]$to } else { $null })
         Retry = $(if ($null -ne $re -and "$re" -match '^\d+$') { [int]$re } else { $null })
         Trigger = $(if ($c) { "$(& $get $c 'triggerType')" } else { '' })
     }
 }
 
+function Test-SitRunLimitTimeoutWrong {
+    # Pure. Whether a timeout as read misses the job's limit: a declared exception must be EXACTLY its limit; every other
+    # job at least 604800 (only ever raised)
+    param($Have)
+    $limit = Get-SitJobRunLimitSec $Have.Name
+    if ($null -eq $Have.Timeout) { return $true }
+    if ($limit -ne $script:SitJobRunLimitSec) { return $Have.Timeout -ne $limit }
+    $Have.Timeout -lt $limit
+}
+
 function New-SitRunLimitPatch {
     <# Pure. The ONE PATCH body that brings a job as read (-Job, ARM shape) to the run limit, or $null when it already has
-       it: configuration.replicaTimeout 604800 (only RAISED - a lower value, or none) and replicaRetryLimit 0, with the
-       job's own triggerType (a configuration PATCH keeps everything else). Returns { Body; Changes; Before; After }. #>
+       it: configuration.replicaTimeout 604800 (only RAISED - a lower value, or none; a job in the declared exception list
+       gets exactly its ReplicaTimeout, Get-SitJobRunLimitSec) and replicaRetryLimit 0, with the job's own triggerType (a
+       configuration PATCH keeps everything else). Returns { Body; Changes; Before; After }. #>
     param([Parameter(Mandatory)]$Job)
     $have = Get-SitRunLimitConfig $Job
+    $limit = Get-SitJobRunLimitSec $have.Name
     $cfg = [ordered]@{}; $changes = [System.Collections.Generic.List[string]]::new()
-    if ($null -eq $have.Timeout -or $have.Timeout -lt $script:SitJobRunLimitSec) { $cfg.replicaTimeout = $script:SitJobRunLimitSec; $changes.Add("replicaTimeout $(if ($null -eq $have.Timeout) { 'none' } else { $have.Timeout }) -> $($script:SitJobRunLimitSec)") }
+    if (Test-SitRunLimitTimeoutWrong $have) { $cfg.replicaTimeout = $limit; $changes.Add("replicaTimeout $(if ($null -eq $have.Timeout) { 'none' } else { $have.Timeout }) -> $limit") }
     if ($have.Retry -ne 0) { $cfg.replicaRetryLimit = 0; $changes.Add("replicaRetryLimit $(if ($null -eq $have.Retry) { 'none' } else { $have.Retry }) -> 0") }
     if (-not $cfg.Count) { return $null }
     if ($have.Trigger) { $cfg.triggerType = $have.Trigger }
     [pscustomobject]@{ Body = @{ properties = @{ configuration = $cfg } }; Changes = $changes.ToArray()
         Before = [ordered]@{ replicaTimeout = $have.Timeout; replicaRetryLimit = $have.Retry }
-        After = [ordered]@{ replicaTimeout = $(if ($cfg.Contains('replicaTimeout')) { $script:SitJobRunLimitSec } else { $have.Timeout }); replicaRetryLimit = 0 } }
+        After = [ordered]@{ replicaTimeout = $(if ($cfg.Contains('replicaTimeout')) { $limit } else { $have.Timeout }); replicaRetryLimit = 0 } }
 }
 
 function Test-SitRunLimitApplied {
@@ -304,7 +339,7 @@ function Test-SitRunLimitApplied {
     if (-not $Job -or -not $props) { return @('the job could not be read back') }
     $have = Get-SitRunLimitConfig $Job
     $d = [System.Collections.Generic.List[string]]::new()
-    if ($null -eq $have.Timeout -or $have.Timeout -lt $script:SitJobRunLimitSec) { $d.Add("replicaTimeout $($have.Timeout), not $($script:SitJobRunLimitSec)") }
+    if (Test-SitRunLimitTimeoutWrong $have) { $d.Add("replicaTimeout $($have.Timeout), not $(Get-SitJobRunLimitSec $have.Name)") }
     if ($have.Retry -ne 0) { $d.Add("replicaRetryLimit $($have.Retry), not 0") }
     if ($Before) {
         $exp = @{}; foreach ($r in @(Get-SitScaleRuleIdentity $Before | Where-Object { $_.Identity })) { $exp[$r.Rule] = $r.Identity }
@@ -1540,7 +1575,7 @@ function New-SitTempPath {
     throw "no free temp name for $Prefix under $Root"
 }
 
-Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Invoke-SitSql, Test-SitSqlStore, ConvertTo-SitSqlWhere, Get-SitFinding, Get-SitFindingsHash, Get-SitRunCodeVersion, Write-SitLog, New-SitAuth, Get-SitAccessToken, Invoke-SitRest, Test-SitAcaWriteApi, Get-SitScaleRuleIdentity, Test-SitScaleRuleIdentity, Get-SitRunLimitConfig, New-SitRunLimitPatch, Test-SitRunLimitApplied, Invoke-SitGraph, Get-SitKeyVaultSecret, Send-SitMail,
+Export-ModuleMember -Function New-SitTempPath, Get-SitVariable, Get-SitEnum, Invoke-SitSql, Test-SitSqlStore, ConvertTo-SitSqlWhere, Get-SitFinding, Get-SitFindingsHash, Get-SitRunCodeVersion, Write-SitLog, New-SitAuth, Get-SitAccessToken, Invoke-SitRest, Test-SitAcaWriteApi, Get-SitScaleRuleIdentity, Test-SitScaleRuleIdentity, Get-SitRunLimitConfig, Get-SitJobRunLimitExceptions, Get-SitJobRunLimitSec, New-SitRunLimitPatch, Test-SitRunLimitApplied, Invoke-SitGraph, Get-SitKeyVaultSecret, Send-SitMail,
     Invoke-SitStorage, Set-SitTableEntity, Get-SitTableEntity, Remove-SitTableEntity, Request-SitCommandClaim, Get-SitBlob, Set-SitBlob, Add-SitAppendBlob, New-SitEmptyJobList, Read-SitJobListBlob, Test-SitJobListMissing,
     Save-SitBlobFile, Send-SitBlobFile, Test-SitSignedManifest, Test-SitImagePatchFrom, Assert-SitArchive, Get-SitSignedPart, Test-SitReleasePointer, Get-SitDatabaseStatsDefinition, Get-SitSqlModuleHash,
     Get-SitPublicTreeRoot, Get-SitShipInternalRoles,Get-SitPublicTreeRefusal, ConvertFrom-SitPublicTree,

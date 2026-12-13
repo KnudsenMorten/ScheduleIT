@@ -63,7 +63,10 @@ $webCommit = if ($SkipBuild -and $PSBoundParameters.ContainsKey('Tag')) { ($Tag 
 $liveApp = try { Invoke-SitRest -Uri "$arm$rgId/providers/Microsoft.App/containerApps/ca-sit-web?api-version=2025-01-01" -Auth $auth } catch { if ("$_" -match 'HTTP 404|ResourceNotFound') { $null } else { throw "the live portal could not be read for its version: $_" } }
 $liveEnv = @(if ($liveApp) { $liveApp.properties.template.containers[0].env })
 $live = [pscustomobject]@{ version = "$(@($liveEnv | Where-Object name -eq 'SIT_VERSION')[0].value)"; commit = "$(@($liveEnv | Where-Object name -eq 'SIT_COMMIT')[0].value)" }
-Assert-SitNewVersion -Version $rv.Version -Commit $webCommit -Previous $(if ($live.version) { $live })
+# DEPLOY-AFTER-FAILED-RING0 (1.2.48): a failed ring 0 attempt that deployed the portal at build commit A blocks the next build
+# commit B of the same version no longer when A and B have the same image inputs (git; a release package has no git: refused as before)
+$sameInputs = if (-not $pkg) { { param($PrevCommit) . (Join-Path $PSScriptRoot 'SitBuild.ps1'); Test-SitSameImageInputs -Repo $repo -From $PrevCommit -To $webCommit } } else { $null }
+Assert-SitNewVersion -Version $rv.Version -Commit $webCommit -Previous $(if ($live.version) { $live }) -SameImageInputs $sameInputs
 
 # ---- 1. image ----------------------------------------------------------------------------------------------------
 if (-not $Tag -and $pkg) { $Tag = $rv.Commit }
@@ -244,8 +247,14 @@ if ($s) {
     }
 }
 if (-not $notes) { $notes = @('maintenance release') }
-# the data store: the install's facts "store" = sql (set at the cut-over) -> SIT_SQL; otherwise Storage
-$storeEnv = @(if ($base.PSObject.Properties['store'] -and $base.store -eq 'sql') { @{ name = 'SIT_SQL'; value = "$($base.sqlServer)/$($base.sqlDatabase)" } })
+# the data store: the install's facts "store" = sql (set at the cut-over) -> SIT_SQL; otherwise Storage. INTERNAL-CONFIG-STORE
+# (1.2.48): facts without `store` keep the RUNNING portal's SIT_SQL or are refused, and a portal that runs with SIT_SQL never
+# loses it (Resolve-SitDeployStore / Assert-SitKeepsSqlStore, deploy\SitInstall.ps1)
+$storeSwitch = "$env:SIT_STORE_SWITCH" -eq '1'   # tools\Switch-SitStore.ps1's own redeploy: the one way the store may change
+$storeRes = Resolve-SitDeployStore -Facts $base -Label $inst.FactsLabel -LiveSql @(Get-SitLiveEnvValue -Resource $liveApp -Name 'SIT_SQL') -StoreSwitch:$storeSwitch
+Write-SitLog $storeRes.Line $(if ($storeRes.Source -eq 'live') { 'WARN' } else { 'OK' })
+$storeEnv = @(if ($storeRes.Sql) { @{ name = 'SIT_SQL'; value = $storeRes.Sql } })
+Assert-SitKeepsSqlStore -Name 'ca-sit-web' -Live $liveApp -Env $storeEnv -StoreSwitch:$storeSwitch
 # the header's ENVIRONMENT group (BRAND-2.2): the install's edition name and its OWN ring (internal\azure-base.json)
 # ENV-NAME-MASTER: the header shows Invardia's name for the environment (releases/environment.json, kept by the updater);
 # SIT_ENVIRONMENT is the install's own name, shown only until Invardia's is read - never the edition
@@ -463,7 +472,9 @@ Write-SitLog "after the swap: Single, 1 active revision $($active[0].name) at 10
 # deploy/SitImagePrune.ps1: no new right (an ACR run deletes; pull reads through RAW-TOKEN-1's one registry token exchange)
 if (-not $SkipBuild) {
     . (Join-Path $PSScriptRoot 'SitImagePrune.ps1')
-    $null = Invoke-SitDeployImagePrune -Registry "$($base.registry)" -AcrId $acrId -RgId $rgId -Facts $base -Auth $auth -New ([ordered]@{ 'sit-web' = $Tag })
+    $pruned = @(Invoke-SitDeployImagePrune -Registry "$($base.registry)" -AcrId $acrId -RgId $rgId -Facts $base -Auth $auth -New ([ordered]@{ 'sit-web' = $Tag }))
+    # IMAGEPRUNE-FRESH (1.2.48): the clean-up recorded for the heartbeat (imagePrune of THIS version)
+    Save-SitDeployPruneState -Results $pruned -Account "$($base.storageAccount)" -Auth $auth -Repo $repo
 }
 
 $out = $inst.WebFile   # the install's own portal facts

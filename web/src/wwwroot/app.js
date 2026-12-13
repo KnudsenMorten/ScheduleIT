@@ -2648,13 +2648,13 @@ new MutationObserver(ssScan).observe(document.body, { childList: true, subtree: 
 setInterval(() => { for (const s of SS_LIVE) { if (!s.isConnected) SS_LIVE.delete(s); else s.ssSync(); } }, 700);
 // the values of a multiple searchable list (the selected options)
 const ssVals = id => $$(`#${id} option:checked`).map(o => o.value).filter(Boolean);
-// the known mail addresses: the alert recipients already used anywhere, and the people ScheduleIT knows
+// the known mail addresses: the alert recipients already used anywhere (and the field's own values). Never the people
+// ScheduleIT knows or the signed-in user: those are sign-in addresses (UPNs), which need not be anyone's MAIL address - a
+// person is found by name through the directory search, which answers the mail address (1.2.48, 1.2.47 review B-L5)
 function knownMail(extra = []) {
   const s = new Set(extra.filter(Boolean));
   for (const j of S.list.jobs || []) for (const m of j.policy?.alerts?.to || []) s.add(m);
   for (const g of Object.values(S.list.rules?.alerting?.groups || {})) for (const m of g?.to || []) s.add(m);
-  for (const p of S.people || []) s.add(p);
-  if (S.me?.upn) s.add(S.me.upn);
   return [...s].sort();
 }
 // WIZARD-1 v2 (framework, owner 2026-12-10 "a framework design requirement that i can use dropdown to select people";

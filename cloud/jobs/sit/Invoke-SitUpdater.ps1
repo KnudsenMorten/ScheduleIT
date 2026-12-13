@@ -23,7 +23,36 @@ $auth = New-SitAuth -ManagedIdentity -ClientId $env:AZURE_CLIENT_ID
 # schema + grants of this release (framework §12.23 P4 / P9): one query when nothing changed; applied by the updater's
 # DDL right + the signed sit.usp_ApplyGrant once Invardia has applied deploy/sql/003-updater-ddl.sql
 $sqlDir = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'repo/deploy/sql'
-if ((Test-SitSqlStore) -and (Test-Path (Join-Path $sqlDir 'grants.json'))) {
+# RING0-REAL-IMAGES-1 (c) (1.2.48, lane l48h): a customer's images follow a CODE release (ScheduleIT.CodeRelease.ps1). The switch
+# turns ON BY ITSELF (Invardia 2026-12-12): a customer install (its image patch queue) whose caj-sit-imagepatch the updater reads
+# back running 1.2.48 or newer - the job's image tag commit (its ARM GET, Reader on the resource group; else its last ok
+# self-update record on this job's tags) against the releases this install applied (releases/images-follow.json, the job-code
+# pointer's verified release added every run). No env var, no installer run, no new right. Off = today's pointer-first update,
+# unchanged; the state goes to the setup step images-follow (the watcher). The vendor's install never takes this path.
+# While a STAGED release's expand-only schema is ahead of the running code (its images in proof, or that release rolled back),
+# the running code's older schema is NOT applied over it (Test-SitStagedSchemaAhead).
+$imgFollow = $false
+if ("$env:SIT_IMAGEPATCH_QUEUE" -and "$env:SIT_CHANNEL") {
+    try {
+        $ifRg = ("$env:SIT_STORAGE_ID" -split '/providers/')[0]
+        $ifPrev = $null; try { $ifb = Get-SitBlob -Account $env:SIT_STORAGE -Container releases -Name 'images-follow.json' -Auth $auth; if ($ifb -and "$($ifb.Content)".Trim()) { $ifPrev = $ifb.Content | ConvertFrom-Json -AsHashtable } } catch { }
+        $ifKnown = if ($ifPrev -and $ifPrev['known']) { $ifPrev['known'] } else { [ordered]@{} }
+        # the release the job code runs now (its signed pointer, verified) joins the known releases
+        try { $ifp = Get-SitBlob -Account $env:SIT_STORAGE -Container releases -Name 'cloud-latest.json' -Auth $auth; if ($ifp -and "$($ifp.Content)".Trim()) { $ifPtr = $ifp.Content | ConvertFrom-Json; $ifM = Test-SitReleasePointer -Pointer $ifPtr; $ifKnown = Update-SitKnownReleases -Known $ifKnown -Commit "$($ifPtr.commit)" -Version "$($ifM.version)" } } catch { }
+        # ... and a STAGED one (the job self-updates to the staged release's commit before its pointer moves)
+        try { $ifCs = Read-SitCodeReleaseState -Account $env:SIT_STORAGE -Auth $auth; if ($ifCs -and "$($ifCs['commit'])") { $ifKnown = Update-SitKnownReleases -Known $ifKnown -Commit "$($ifCs['commit'])" -Version "$($ifCs['version'])" } } catch { }
+        $ifJob = try { "$((Invoke-SitRest -Uri "https://management.azure.com$ifRg/providers/Microsoft.App/jobs/caj-sit-imagepatch?api-version=2025-01-01" -Auth $auth).properties.template.containers[0].image)" } catch { '' }
+        $ifSelf = try { ConvertFrom-SitSelfUpdateTag (Invoke-SitRest -Uri "https://management.azure.com$ifRg/providers/Microsoft.App/jobs/caj-sit-updater?api-version=2025-01-01" -Auth $auth).tags } catch { $null }
+        $ifSt = Get-SitImagesFollowState -JobImage $ifJob -SelfCommit $(if ($ifSelf -and "$($ifSelf.state)" -eq 'ok') { "$($ifSelf.commit)" } else { '' }) -Known $ifKnown
+        $imgFollow = Test-SitImagesFollow -Queue "$env:SIT_IMAGEPATCH_QUEUE" -On $ifSt.On
+        if (-not $ifPrev -or [bool]$ifPrev['on'] -ne $ifSt.On -or "$($ifPrev['line'])" -ne $ifSt.Line) { Write-SitLog "images-follow: $($ifSt.Line)" $(if ($ifSt.On) { 'OK' } else { 'INFO' }) }
+        try { Set-SitBlob -Account $env:SIT_STORAGE -Container releases -Name 'images-follow.json' -Content ([ordered]@{ on = $ifSt.On; jobVersion = $ifSt.JobVersion; jobCommit = $ifSt.JobCommit; line = $ifSt.Line; checkedUtc = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); known = $ifKnown } | ConvertTo-Json -Depth 5 -Compress) -Auth $auth | Out-Null } catch { }
+    } catch { $imgFollow = $false; Write-SitLog "images-follow: not read this run ($(("$($_.Exception.Message)" -split "`n")[0])) - code releases update pointer-first" WARN }
+}
+$codeAhead = $false
+if ($imgFollow) { try { $cs0 = Read-SitCodeReleaseState -Account $env:SIT_STORAGE -Auth $auth; if (Test-SitStagedSchemaAhead $cs0) { $codeAhead = $true; Write-SitLog "schema: the staged release $($cs0.version)'s schema is in place (expand-only, $($cs0.outcome)) - the running code's older schema is not applied over it" } }
+    catch { $codeAhead = $true; Write-SitLog "schema: the staged release record could not be read ($(("$($_.Exception.Message)" -split "`n")[0])) - the schema step waits for the next run" WARN } }
+if (-not $codeAhead -and (Test-SitSqlStore) -and (Test-Path (Join-Path $sqlDir 'grants.json'))) {
     try {
         if (@(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sit.usp_ApplyGrant') AS id")[0].id) { $s = Update-SitSchema -SqlDir $sqlDir -Auth $auth; if ($s -notmatch 'already applied') { Write-SitLog $s OK } }
     } catch { Write-SitLog "schema update: $($_.Exception.Message)" WARN }
@@ -182,7 +211,8 @@ if ($kv) {
 $rgId = ($stId -split '/providers/')[0]
 $list = Read-SitJobListBlob -Account $acct -Auth $auth -AsHashtable
 # only on its own jobs (1.2.22): a run / stop of any other container job stays Queued for caj-sit-commands
-Invoke-SitCloudCommand -Account $acct -ResourceGroupId $rgId -JobList $list -Worker 'caj-sit-updater' -Auth $auth -OnlyJobs $ownJobs | Out-Null
+# QUEUE-START-1 (1.2.48 review B M1): a run of an own job that starts through its queue is sent as its start message
+Invoke-SitCloudCommand -Account $acct -ResourceGroupId $rgId -JobList $list -Worker 'caj-sit-updater' -Auth $auth -OnlyJobs $ownJobs -QueueStartJobs @(ConvertFrom-SitQueueStartList "$env:SIT_QUEUE_START") | Out-Null
 
 # ---- the SHARED Azure runner (ADMIN-UX-1 phase 3; SHARED-AZURE-RUNNER-1): every due run of an Azure job without a container
 # job of its own, for the next 2 h, as a message on its profile's queue sit-pkg-<profile>, hidden until its start (<= 7 days).
@@ -193,6 +223,18 @@ try {
     if ($sp.Jobs) { Write-SitLog "shared runner: $($sp.Sent) run(s) of $($sp.Jobs) Azure job(s) enqueued for the next 2 h" OK }
     foreach ($f in $sp.Failed) { $failed++; Write-SitLog "shared runner planning: $f" ERROR }
 } catch { $failed++; Write-SitLog "shared runner planning: $($_.Exception.Message)" ERROR }
+# ---- QUEUE-START-1 (owner decisions d9d532f5 + f750ea9c, 2026-12-11; 1.2.48): the SCHEDULED runs of the jobs started through
+# their own queue (the deploy's SIT_QUEUE_START: only the jobs the rights file switches on) - the same planner, each due run of
+# the next 2 h as a delayed six-field start message on the job's queue (this job's Message Sender there, nothing else); the
+# same high-water marks, so a re-run never plans a start twice, and the run id of (job, start) refuses a duplicate run
+$qsPlanJobs = @(ConvertFrom-SitQueueStartList "$env:SIT_QUEUE_START")
+if ($qsPlanJobs.Count) {
+    try {
+        $qp = Invoke-SitSharedRunPlanning -Account $acct -JobList $list -Auth $auth -QueueStartJobs $qsPlanJobs
+        if ($qp.Jobs) { Write-SitLog "queue start: $($qp.Sent) scheduled run(s) of $($qp.Jobs) job(s) enqueued on their own queue for the next 2 h" OK }
+        foreach ($f in $qp.Failed) { $failed++; Write-SitLog "queue start planning: $f" ERROR }
+    } catch { $failed++; Write-SitLog "queue start planning: $($_.Exception.Message)" ERROR }
+}
 
 # ---- cloud job TRIGGERS follow the job list (portal schedule / activate / deactivate) and the UTC offset (DST) --------
 # Only the trigger of a USER cloud job is changed (Schedule + cron, or Manual when deactivated / manual) - never its image,
@@ -201,7 +243,12 @@ try {
 # the trigger its deploy set.
 $notMine = @($list.jobs | Where-Object { $_.runner -eq 'cloud' -and $_.containerJob -and $_.containerJob -notin 'caj-sit-watcher', 'caj-sit-updater' -and $_.containerJob -notin $ownJobs -and -not (Test-SitSharedRunnerJob $_) } | ForEach-Object containerJob | Sort-Object -Unique)
 if ($notMine) { Write-SitLog "trigger sync: $($notMine -join ', ') - not this job's (separated by design); the deploy keeps its trigger" }
+# QUEUE-START-1 (1.2.48): a job started through its own queue is EVENT-triggered by that queue (the deploy set it) - its trigger
+# is never turned back into a cron or Manual here
+$qsOn = @(ConvertFrom-SitQueueStartList "$env:SIT_QUEUE_START")
+if (@($list.jobs | Where-Object { $_.containerJob -in $qsOn }).Count) { Write-SitLog "trigger sync: $($qsOn -join ', ') - started through its own queue (event-triggered by it); not synced" }
 foreach ($j in @($list.jobs | Where-Object { $_.runner -eq 'cloud' -and $_.containerJob -and $_.containerJob -notin 'caj-sit-watcher', 'caj-sit-updater' -and $_.containerJob -in $ownJobs })) {
+    if ($j.containerJob -in $qsOn) { continue }   # QUEUE-START-1: event-triggered by its own queue
     try {
         $jobPath = "$rgId/providers/Microsoft.App/jobs/$($j.containerJob)"
         $want = if ($j.enabled -and $j.schedule.type -ne 'manual') { @{ type = 'Schedule'; cron = (ConvertTo-SitUtcCron $j.schedule) } } else { @{ type = 'Manual'; cron = '' } }
@@ -455,6 +502,20 @@ $kv = if ($env:SIT_KEYVAULT) { $env:SIT_KEYVAULT } elseif ("$acct" -match '^stsi
 # on a 401 / 403. The Community channel (anonymous, out of scope of the rule) keeps the own ring. The effective ring and its
 # source go to releases/ring-state.json: the heartbeat's Ring + Update.ringSource, the portal header. No ring = no pull.
 $updSource = 'invardia'
+# RING0-REAL-IMAGES-1 (c) (1.2.48, lane l48h): with images following, a CODE release is STAGED by the pull (its pointers wait for
+# the images' proof) and its schema step runs first - the staged release's deploy/sql, expand-only (Test-SitExpandOnlySql in the
+# pull), through the same procedure as the run-start step; a failed or refused step stages nothing (the next run tries again)
+$followArgs = @{}
+if ($imgFollow) {
+    $followArgs = @{ ImagesFollow = $true; SchemaStep = {
+            param($Dir)
+            if (-not (Test-SitSqlStore)) { return }
+            if (-not (Test-Path -LiteralPath (Join-Path $Dir 'grants.json') -PathType Leaf)) { throw 'the staged release has no deploy/sql/grants.json - its schema step cannot run' }
+            if (-not @(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sit.usp_ApplyGrant') AS id")[0].id) { throw 'sit.usp_ApplyGrant is not there yet (the installer applies deploy/sql/003) - the staged release waits for it' }
+            $s = Update-SitSchema -SqlDir $Dir -Auth $auth
+            Write-SitLog "schema of the staged release (expand-only, before its images move): $s" OK
+        } }
+}
 # UPDATE-RETRY-AFTER-1 + RING-AUTHORITY-1 4(c): from here every Invardia call (licence knock / pull / key claim, the ring call,
 # the signal, the manifest, the archive, the Community channel) waits through a 503 / 429 (Retry-After, 3 attempts); the waits
 # of this run share ONE budget that fits in its run limit (SIT_TIMEOUT_MIN, a reserve kept for the steps after it; at most
@@ -484,7 +545,15 @@ if ($kv) {
         try {
             $tidK = Get-SitTokenTenant (Get-SitAccessToken -Resource Storage -Auth $auth)
             if ("$env:SIT_INSTALL_ID" -notmatch '^[0-9a-fA-F-]{36}$' -or -not $tidK) { throw 'no install id (SIT_INSTALL_ID) or tenant - run deploy/Deploy-SitCloudJobs.ps1' }
-            $kr = Invoke-SitLicenceKnock -Account $acct -VaultName $kv -TenantId $tidK -InstallId $env:SIT_INSTALL_ID -Version "$env:SIT_PRODUCT_VERSION" -Auth $auth -Audit ${function:Audit}
+            # LICENCE-REQUEST (1.2.48): a rejected request is asked again ONLY after a person's new request - the sit.settings
+            # row LicenceRequestAgain (its time + who; SELECT on sit.settings is the updater's existing grant). Unreadable = no request.
+            $lra = $null
+            if (Test-SitSqlStore) {
+                try { $lra = ConvertFrom-SitLicenceRequestRow (@(Invoke-SitSql -Auth $auth -Query "SELECT SetBy AS setBy, CONVERT(char(19), SetUtc, 126) AS setAt FROM sit.settings WHERE Name = N'LicenceRequestAgain'")[0]) }
+                catch { Write-SitLog "licence: a person's new licence request could not be read ($(("$($_.Exception.Message)" -split "`n")[0])) - a rejection stays" WARN }
+            }
+            $kr = Invoke-SitLicenceKnock -Account $acct -VaultName $kv -TenantId $tidK -InstallId $env:SIT_INSTALL_ID -Version "$env:SIT_PRODUCT_VERSION" -Auth $auth -Audit ${function:Audit} `
+                -RequestAgainUtc $(if ($lra) { $lra.At } else { $null }) -RequestAgainBy $(if ($lra) { $lra.By } else { '' })
             if ($kr -ne 'has-key') { Write-SitLog "licence / install key: $kr" }
         } catch { $failed++; if (-not $kr) { $kr = 'failed' }; Write-SitLog "licence / install key: $(Hide-SitInstallKey ($_.Exception.Message -split "`n")[0])" ERROR }
         # 1.2.31 (h): the edition was published FIRST (above); a knock that claimed the key or stored the licence changes it,
@@ -537,7 +606,8 @@ if ($kv -and $updSource -eq 'community') {
     else {
         try {
             try { Save-SitRingState -Account $acct -Ring ([int]$env:SIT_RING) -RingSource own -Why 'the Community channel takes the install''s own ring' -Auth $auth } catch { Write-SitLog "ring-state.json not written: $(("$_" -split "`n")[0])" WARN }
-            Invoke-SitProPull -Source community -CommunityUrl (Get-SitCommunityChannel "$env:SIT_COMMUNITY_CHANNEL") -Account $acct -VaultName $kv -Ring ([int]$env:SIT_RING) -Auth $auth -Audit ${function:Audit} | Out-Null
+            if ($imgFollow) { Invoke-SitProPull -Source community -CommunityUrl (Get-SitCommunityChannel "$env:SIT_COMMUNITY_CHANNEL") -Account $acct -VaultName $kv -Ring ([int]$env:SIT_RING) @followArgs -Auth $auth -Audit ${function:Audit} | Out-Null }
+            else { Invoke-SitProPull -Source community -CommunityUrl (Get-SitCommunityChannel "$env:SIT_COMMUNITY_CHANNEL") -Account $acct -VaultName $kv -Ring ([int]$env:SIT_RING) -Auth $auth -Audit ${function:Audit} | Out-Null }
         } catch { $failed++; Write-SitLog "Community channel: $($_.Exception.Message)" ERROR }
     }
 }
@@ -579,11 +649,27 @@ elseif ($kv) {
                 if ($fr.lastResult -ne 'updated' -and $fr.final) { $failed++ }
             } else {
                 if ($sig) { Write-SitLog "update now: $($sig.version) asked by $($sig.by) ($($sig.scope)) - pulling now" }
-                Invoke-SitProPull -Account $acct -VaultName $kv -Ring $ring -Auth $auth -Audit ${function:Audit} | Out-Null
+                # RING0-REAL-IMAGES-1 (c): with images following, a code release is STAGED (its pointers wait for the images' proof)
+                if ($imgFollow) { Invoke-SitProPull -Account $acct -VaultName $kv -Ring $ring @followArgs -Auth $auth -Audit ${function:Audit} | Out-Null }
+                else { Invoke-SitProPull -Account $acct -VaultName $kv -Ring $ring -Auth $auth -Audit ${function:Audit} | Out-Null }
             }
         }
     } catch { $failed++; Write-SitLog "Pro channel: $($_.Exception.Message)" ERROR }
 } else { $failed++; Write-SitLog 'Pro channel: no vault known (SIT_KEYVAULT) - this install gets no updates' ERROR }
+# PRIVATE-SUPPORT-READ-1 point 13 (v3; PSR-2, lane l48k): the support-query identity's object id registered with Invardia -
+# PUT /api/support/sit/query-identity on the install key + install id of the ring call. Only while the read path is on
+# (caj-sit-support-query and id-sit-support-read exist); the oid read with this job's EXISTING Reader on its own resource
+# group (owner decision ebf4ff4a, no new right); due when it changed (a re-made identity, IDENTITY-MOVE-1) or 24 h after the
+# last 200 (releases/support-query-identity.json). The install key is read only when a call is due. A non-2xx = one WARN
+# line, retried next run - never a failed run; 503 / 429 per UPDATE-RETRY-AFTER-1 (a busy Invardia earlier in this run =
+# not asked).
+if ($kv) {
+    try {
+        $sqReg = Invoke-SitSupportQueryRegistration -Account $acct -ResourceGroupId $rgId -InstallId "$env:SIT_INSTALL_ID" -Auth $auth `
+            -ReadKey { "$(Get-SitKeyVaultSecret -VaultName $kv -Name 'invardia-install-key' -Auth $auth)" }
+        if ($sqReg.Text) { Write-SitLog $sqReg.Text $sqReg.Level }
+    } catch { Write-SitLog "support-query identity: not registered this run ($(Hide-SitInstallKey ("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+}
 # 1.2.38 review A-L2 (lane l39d): the runs in a row whose check ended 'waiting' because Invardia stayed busy - an ALERT line
 # past 8 runs (2 h; Step-SitBusyStreak says why 8), the streak kept in releases/invardia-busy.json. Never fails the run.
 try {
@@ -636,6 +722,16 @@ if ("$env:SIT_IMAGEPATCH_QUEUE") {
         foreach ($l in $ip.Lines) { Write-SitLog $l.Text $l.Level }
         if ($ip.Failed) { $failed++ }
     } catch { $failed++; Write-SitLog "image-only release: $(("$($_.Exception.Message)" -split "`n")[0]) - the next run tries again" ERROR }
+    # RING0-REAL-IMAGES-1 (c) (1.2.48, lane l48h): a CODE release's images (ScheduleIT.CodeRelease.ps1) - a staged release opens
+    # its record and wakes caj-sit-imagepatch (kind code-release, the same queue and wake path); the job's record moves the
+    # job-code pointers ONLY on 'released' (proven images); a rollback / give-up holds the release (code and images stay)
+    if ($imgFollow) {
+        try {
+            $cr = Invoke-SitCodeReleaseStep -Account $acct -ResourceGroupId $rgId -Pull (Get-SitLastPull) -Auth $auth -Audit ${function:Audit} -Prune "$pruneNow" -Queue "$env:SIT_IMAGEPATCH_QUEUE"
+            foreach ($l in $cr.Lines) { Write-SitLog $l.Text $l.Level }
+            if ($cr.Failed) { $failed++ }
+        } catch { $failed++; Write-SitLog "code release images: $(("$($_.Exception.Message)" -split "`n")[0]) - the job code stays where it is; the next run tries again" ERROR }
+    }
     # the image patch job's SELF-UPDATE record (1.2.31 (f)) -> releases/imagepatch-self.json, the heartbeat's setupStep
     # image-patch-self (the watcher). Never fails this run: the job itself says a refused self-update.
     try {
@@ -656,6 +752,23 @@ try {
         if ($ir.Changed) { Write-SitLog "running images: the image patch's records copied ($(@($imgRecs | ForEach-Object { "$($_.repo) $(if ($_.base) { $_.base.Substring(0, 19) } else { 'base unknown' }) on $(@($_.components).Count)" }) -join '; '))" OK }
     }
 } catch { Write-SitLog "running images: the image patch's records could not be copied ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+# IMAGEPRUNE-FRESH's leftover (1.2.48, lane l48h): the VENDOR's install - caj-sit-imagepatch's own clean-up (after a proven
+# patch) leaves its totals on THIS job's tags (sit-patch-prune / -counts / -at; it holds no storage right); recorded here in
+# releases/imagepatch-state.json for the version this code runs (Get-SitInternalPruneUpdate), so the heartbeat sends a fresh
+# imagePrune. A customer install's goes through the release record above. Never fails this run.
+if (-not "$env:SIT_CHANNEL") {
+    try {
+        $ipTags = (Invoke-SitRest -Uri "https://management.azure.com$rgId/providers/Microsoft.App/jobs/caj-sit-updater?api-version=2025-01-01" -Auth $auth).tags
+        $ipVerFile = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'repo/VERSION'
+        $ipVer = if (Test-Path -LiteralPath $ipVerFile) { "$(Get-Content -LiteralPath $ipVerFile -TotalCount 1)".Trim() } else { "$env:SIT_PRODUCT_VERSION" }
+        $ipb = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Auth $auth
+        $ipNew = Get-SitInternalPruneUpdate -Tags $ipTags -State $(if ($ipb -and "$($ipb.Content)".Trim()) { $ipb.Content | ConvertFrom-Json -AsHashtable } else { $null }) -RunningVersion $ipVer
+        if ($ipNew) {
+            Set-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Content ($ipNew | ConvertTo-Json -Depth 8 -Compress) -Auth $auth | Out-Null
+            Write-SitLog "image prune: caj-sit-imagepatch's clean-up of $($ipNew.imagePruneAtUtc) recorded for $ipVer ($(if ($ipNew.imagePrune.done) { 'done' } else { 'NOT done' }), $($ipNew.imagePrune.deleted) deleted)" OK
+        }
+    } catch { Write-SitLog "image prune: the image patch job's clean-up totals were not recorded ($(("$($_.Exception.Message)" -split "`n")[0])) - the next run tries again" WARN }
+}
 
 # ---- running images: PROOF BY LAYERS (1.2.33 lane l33e; src/ScheduleIT.Common/ScheduleIT.BaseImages.ps1 Invoke-SitLayerProof).
 # An image built before the image records (1.2.31) and never rebuilt has no record, so the heartbeat left it out ("Not

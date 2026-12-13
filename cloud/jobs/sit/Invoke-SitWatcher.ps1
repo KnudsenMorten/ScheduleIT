@@ -133,6 +133,10 @@ $sent = @{}; foreach ($a in @(Get-SitTableEntity -Account $acct -Table alerts -F
 $envInfo = Resolve-SitEnvironment -Cache (Read-SitEnvironmentCache -Account $acct -Auth $auth) -Configured "$env:SIT_ENVIRONMENT_NAME"
 $verFileM = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'repo/VERSION'
 $mailVersion = if (Test-Path $verFileM) { (Get-Content $verFileM -TotalCount 1).Trim() } else { "$env:SIT_PRODUCT_VERSION" }
+# UPLINK-CAUSES "Order and links" (1.2.48; Invardia 2026-12-11: ADD the link, KEEP our own): a customer FAILURE mail (a job's
+# FAILED alert, an incident) also links the customer's environment page in Invardia's portal - Invardia's environment id
+# from the kept answer (releases/environment.json); unknown = no such line
+$invLink = Get-SitInvardiaEnvironmentLink -EnvironmentId "$($envInfo.EnvironmentId)"
 function Format-Mail([string]$Kind, [string]$What, [string]$Body, [string]$Type = 'Text') {
     Format-SitMail -Kind $Kind -What $What -Body $Body -BodyType $Type -Environment $envInfo -TenantId "$env:SIT_TENANT_ID" -Version $mailVersion -PortalUrl "$env:SIT_PORTAL_URL"
 }
@@ -143,7 +147,7 @@ function Get-JobAlerts([string]$JobId) { $j = $jobById[$JobId]; if ($j -and $j.C
 # same problem is never a new alert every hour). -Info = the mail's explanation (What / Cause / Done / Next / Link / Extra)
 # or a scriptblock that builds it only when a mail is due (a run's log is read only then). A DIGEST is a report, not a
 # problem: one a day, under its day key, as before.
-function Add-Alert([string]$Key, [string]$Kind, [string]$Subject, $Body, [string]$Type = 'Text', [string]$JobId, $Info = $null, $Count = $null, [string]$Variant = '', [switch]$Event, [string]$Below = '') {
+function Add-Alert([string]$Key, [string]$Kind, [string]$Subject, $Body, [string]$Type = 'Text', [string]$JobId, $Info = $null, $Count = $null, [string]$Variant = '', [switch]$Event, [string]$Below = '', $Cause = $null) {
     if ($Kind -eq 'DIGEST') {
         $k = $Key -replace '[\\/#?]', '_'
         if (-not $sent.ContainsKey($k) -and -not @($alerts | Where-Object { $_.Key -eq $k })) { $alerts.Add(@{ Key = $k; Kind = $Kind; Subject = $Subject; Body = $Body; Type = $Type; JobId = $JobId; Report = $true }) }
@@ -152,7 +156,8 @@ function Add-Alert([string]$Key, [string]$Kind, [string]$Subject, $Body, [string
     $k = ConvertTo-SitProblemKey $Key
     if (@($alerts | Where-Object { $_.Key -eq $k })) { return }   # the first one in a cycle counts
     $grp = if ($JobId -and $jobById[$JobId]) { "$($jobById[$JobId].group)" } else { '' }
-    $alerts.Add(@{ Key = $k; Kind = $Kind; Subject = $Subject; Body = $Body; Type = $Type; JobId = $JobId; Group = $grp; Info = $Info; Count = $Count; Variant = $Variant; Event = [bool]$Event; Below = $Below })
+    # IncCause (ALERT-INCIDENT-GROUP, 1.2.48): a failed run's shared-cause signature (Get-SitIncidentCause) - many jobs with one = one mail
+    $alerts.Add(@{ Key = $k; Kind = $Kind; Subject = $Subject; Body = $Body; Type = $Type; JobId = $JobId; Group = $grp; Info = $Info; Count = $Count; Variant = $Variant; Event = [bool]$Event; Below = $Below; IncCause = $Cause })
 }
 $logCache = @{}
 function Get-LogLines($r) {
@@ -229,7 +234,7 @@ foreach ($g in ($runs | Where-Object { $_.Status -in 'Succeeded', 'Failed', 'Ref
     $more = if ($n -gt 1) { " ($n failed runs in a row since $((L ([datetime]$streak[0].StartUtc)).ToString('HH:mm')))" } else { '' }
     $what = "$($r.JobId) $($r.Status.ToUpper()) at $((L ([datetime]$r.StartUtc)).ToString('yyyy-MM-dd HH:mm')) (Copenhagen) $(if ($r.Runner -eq 'cloud') { 'in Azure' } else { "on $($r.Host)" })$(if ($r.Message) { ' - ' + $r.Message })$more."
     $below = Get-SitAlertQuietHold -Kind FAILED -Count $n -MailAfter (Get-SitAlertMailAfter $jobById[$g.Name] -JobId $g.Name)
-    Add-Alert "fail|$($g.Name)" 'FAILED' "ScheduleIT: $($r.JobId) $($r.Status.ToUpper())$(if ($n -gt 1) { " x$n" })" $null 'HTML' $r.JobId -Info @{ Sb = { param($a) New-RunInfo $a.r $a.w }; A = @{ r = $r; w = $what } } -Count $n -Below $below
+    Add-Alert "fail|$($g.Name)" 'FAILED' "ScheduleIT: $($r.JobId) $($r.Status.ToUpper())$(if ($n -gt 1) { " x$n" })" $null 'HTML' $r.JobId -Info @{ Sb = { param($a) New-RunInfo $a.r $a.w }; A = @{ r = $r; w = $what } } -Count $n -Below $below -Cause (Get-SitIncidentCause -Run $r)
 }
 # ACTION: the job RAN (green) but found something a person must fix ("ACTION REQ:" lines, counted by the runner). One
 # open alert per job; a new or changed set of findings (its hash) mails again at once; resolved when a run has none.
@@ -458,6 +463,103 @@ $work = @(@($alerts | Where-Object Report) + @($decisions | Where-Object { $_.Ac
     $p = if ($_.Problem) { $_.Problem } else { @{ Key = $_.Key; Kind = "$($_.Row.Kind)"; Subject = "$($_.Row.Subject)"; JobId = "$($_.Row.JobId)"; Group = "$($_.Row.Group)" } }
     @{ Key = $_.Key; Kind = "$($_.Row.Kind)"; Subject = "$($_.Row.Subject)"; JobId = "$($_.Row.JobId)"; Group = "$($_.Row.Group)"; Decision = $_; Problem = $p }
 }))
+# ALERT-INCIDENT-GROUP (1.2.48; Invardia 2026-12-10, the 31 mails of the 1.2.47 ring 0 deploy): new FAILED alerts that share
+# one cause (>= 3 this cycle, or a cause mailed as an incident in the last hour) go out as ONE incident mail naming the jobs,
+# their recoveries as ONE resolved mail (Get-SitIncidentPlan); every job keeps its own open row and record. The incidents
+# mailed lately: alerts rows uplink / incident|<id>. Unreadable = grouped within this cycle only.
+$incRows = @()
+try { $incRows = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink'" -Auth $auth | Where-Object { "$($_.RowKey)" -like 'incident|*' }) }
+catch { Write-SitLog "the recent incidents could not be read ($(("$_" -split "`n")[0])) - failures are grouped within this cycle only" WARN }
+$incPlan = Get-SitIncidentPlan -NowUtc $nowUtc -Incidents $incRows -Items @($work | Where-Object { -not $_.Report } | ForEach-Object {
+    $ic = if ($_.Problem -is [System.Collections.IDictionary] -and $_.Problem.Contains('IncCause')) { $_.Problem.IncCause } else { $null }
+    [pscustomobject]@{ Key = $_.Key; Kind = $_.Kind; Action = "$($_.Decision.Action)"; CauseId = $(if ($ic) { "$($ic.Id)" } else { '' }); Incident = "$($_.Decision.Row.Incident)" } })
+$deferred = [System.Collections.Generic.List[object]]::new()
+# the record (alert view) and the open row of one alert decision - after its mail went out or not; returns the failed writes
+function Save-AlertRows($d, $res, [string]$lv, [bool]$SentOk, [string]$Why = '') {
+    $bad = 0
+    # the record of this event (the alert view): SentUtc only when a mail went out (the heartbeat's last mail reads it). Its
+    # own try: a record that cannot be written never makes a mail that went out count as unsent (it would go out twice)
+    if ($res.Record) {
+        $act = if ($res.MailAction) { $res.MailAction } else { $d.Action }
+        $rec = @{ PartitionKey = $now.ToString('yyyyMMdd'); RowKey = "$($d.Key)|$act|$($nowUtc.ToString('HHmmss'))"; Kind = "$($d.Row.Kind)"; Subject = "$($d.Row.Subject)"; Action = $act; Level = $lv; Count = [int]$d.Row.Count; Why = $(if ($Why) { $Why } else { $res.Why }); Problem = $d.Key }
+        if ("$($d.Row['Incident'])") { $rec.Incident = "$($d.Row['Incident'])" }
+        if ($SentOk) { $rec.SentUtc = [datetime]::UtcNow }
+        try { Set-SitTableEntity -Account $acct -Table alerts -Entity $rec -Auth $auth | Out-Null } catch { $bad++; Write-SitLog "alert $($d.Key): its record could not be written: $(("$_" -split "`n")[0])" ERROR }
+    }
+    # the open row: its state, count and last mail (a problem not seen now that stays open is not written)
+    if ($d.Action -ne 'kept') {
+        $row = @{}; foreach ($kk in $d.Row.Keys) { if ($null -ne $d.Row[$kk]) { $row[$kk] = $d.Row[$kk] } }
+        try { Set-SitTableEntity -Account $acct -Table alerts -Entity $row -Auth $auth | Out-Null } catch { $bad++; Write-SitLog "alert $($d.Key): its open row could not be written: $(("$_" -split "`n")[0])" ERROR }
+    }
+    $bad
+}
+# ---- Invardia backend (SCHEDULEIT-BACKEND-1, framework §8.4 / §8.17): ONE install = this cloud watcher -------------------
+# heartbeat once an hour (an hour counts as sent only after a 2xx), run records for finished user-job runs in end order,
+# <= 20 POSTs per cycle ~2.5 s apart, stop at the first non-ok; the watermark (last sent EndUtc + RowKey) lives in
+# alerts/uplink. Off until the key secret exists. Never fails the watcher; never logs the key.
+# UPLINK-CAUSES "Order and links" (1.2.48, CONF-GAPS-1211 (c)): the RUN RECORDS go FIRST, here - before the alert mails
+# below - so Invardia (and its run alert to the owner) has a failed run before the customer's mail about it goes out. The
+# heartbeat, setup report, health and guard follow AFTER the mails (they report what the mails did). This block has its
+# own try / catch and never exits: a failed or refused post never stops a mail.
+# UPDATE-RETRY-AFTER-1 heartbeat clause (1.2.48, CONF-GAPS-1211 (g)): a 503 / 429 on ANY post of the beat (Step-SitUplinkBeat)
+# ends the beat's posts - every later one is not made, nothing is dropped (the watermark stays at the last 2xx run record,
+# the hour / setup / health / guard states are not written) and the next beat sends them.
+# 1.2.29: the key is read from the install's own vault on EVERY run (SIT_INSTALL_KEY_URL; Resolve-SitUplinkKey), never a
+# Container Apps secret reference that Azure refreshed only every ~30 min (a freshly claimed key was sent stale: 401)
+$uk = Resolve-SitUplinkKey -SecretUrl "$env:SIT_INSTALL_KEY_URL" -EnvKey "$env:INVARDIA_UPLINK_KEY" -Auth $auth
+if ($uk.Why) { Write-SitLog "uplink: $($uk.Why)$(if ($uk.Source -eq 'env') { ' - the deployed key is used this run' })" WARN }
+$uplinkKey = $uk.Key
+$uplinkReady = $false   # the later part (heartbeat, setup, health, guard) runs only when this one set the install up
+$uplinkBusy = { [bool]"$((Get-SitInvardiaRetryState).Busy)" }   # Invardia said 503 / 429 in this beat (or the signal read gave up)
+if ($uplinkKey -and $env:SIT_INSTALL_ID) {
+    try {
+        $uri = 'https://invardia.com/api/uplink/v1/report'
+        # the product version = VERSION of the RELEASED code (repo/ in the cloud code package); the job's env value is only
+        # set by a cloud-jobs deploy, so a portal-only image patch (1.1.0.3) left it behind (Invardia 2026-11-26). Env = fallback.
+        $verFile = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'repo/VERSION'
+        $prodVer = if (Test-Path $verFile) { (Get-Content $verFile -TotalCount 1).Trim() } else { $env:SIT_PRODUCT_VERSION }
+        # RING-AUTHORITY-1 point 4(d): Ring = the updater's EFFECTIVE ring, Update.ringSource = record | own (releases/ring-state.json;
+        # none yet = the own ring, 'own')
+        $ringNow = Read-SitRingState -Account $acct -OwnRing "$env:SIT_RING" -Auth $auth
+        $inst = @{ Version = $prodVer; Ring = $ringNow.Ring; RingSource = $ringNow.RingSource; InstallId = $env:SIT_INSTALL_ID; TenantId = $env:SIT_TENANT_ID; Environment = $envInfo.Name }   # ENV-NAME-MASTER: Invardia's name, never a fixed one
+        $state = @{}; foreach ($e in @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink'" -Auth $auth)) { $state[$e.RowKey] = $e }
+        $posts = 0
+        function Send-Uplink($rec) {
+            $script:uplinkBody = ''   # the last answer's text, for the heartbeat's resend line (1.2.25)
+            # UPDATE-RETRY-AFTER-1: Invardia already said busy in this beat - no further post (it waits for the next beat)
+            if (& $uplinkBusy) { return 0 }
+            Start-Sleep -Milliseconds $(if ($script:posts) { 2500 } else { 0 }); $script:posts++
+            try {
+                $resp = Invoke-WebRequest -Method Post -Uri $uri -Headers @{ 'X-Ait-Uplink-Code' = $uplinkKey } -ContentType 'application/json' -Body ($rec | ConvertTo-Json -Depth 8 -Compress) -SkipHttpErrorCheck -TimeoutSec 30
+                $code = [int]$resp.StatusCode; $script:uplinkBody = [string]$resp.Content
+            } catch { Write-SitLog "uplink: invardia.com $($rec.Kind) error $($_.Exception.Message)" WARN; return 0 }
+            # a 503 / 429: ONE line naming the status and Retry-After, and the beat's posts stop (Step-SitUplinkBeat)
+            $busyLine = Step-SitUplinkBeat -Code $code -RetryAfter (Get-SitAnswerRetryAfter $resp) -Kind "$($rec.Kind)"
+            if ($busyLine) { Write-SitLog $busyLine WARN; return $code }
+            if ($code -lt 200 -or $code -ge 300) { Write-SitLog "uplink: invardia.com $($rec.Kind) HTTP $code $(([string]$resp.Content).Substring(0, [math]::Min(300, ([string]$resp.Content).Length)))" WARN }
+            $code
+        }
+        $uplinkReady = $true
+        # run records: first activation starts from NOW (no history flood)
+        if (-not $state.ContainsKey('wm')) { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'wm'; EndUtc = $nowUtc; RunKey = '' } -Auth $auth; $state['wm'] = @{ EndUtc = $nowUtc; RunKey = '' } }
+        $wmEnd = ConvertTo-SitUtc $state['wm'].EndUtc; $wmKey = [string]$state['wm'].RunKey
+        $todo = @($runs | Where-Object { $_.Status -ne 'Running' -and $_.EndUtc -and $_.JobId -notin 'sit-updater', 'sit-watcher', 'sit-commands', 'sit-events', 'sit-watch-apis', 'sit-support' } |
+            ForEach-Object { [pscustomobject]@{ End = (ConvertTo-SitUtc $_.EndUtc); Key = [string]$_.RowKey; Run = $_ } } |
+            Where-Object { $_.End -gt $wmEnd -or ($_.End -eq $wmEnd -and $_.Key -gt $wmKey) } | Sort-Object End, Key)
+        # the run records take at most 15 of the cycle's 20 posts: the heartbeat (+ its resend), the setup report and health
+        # after the mails keep theirs; a longer backlog goes on the next cycles, in end order
+        $runPostCap = 15
+        $sentRuns = 0
+        foreach ($t in $todo) {
+            if ($posts -ge $runPostCap) { break }
+            $code = Send-Uplink (ConvertTo-SitUplinkRun -Run $t.Run -Install $inst)
+            if ($code -lt 200 -or $code -ge 300) { break }   # not sent (busy / refused / not reached): the watermark stays - nothing dropped
+            Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'wm'; EndUtc = $t.End; RunKey = $t.Key } -Auth $auth
+            $sentRuns++
+        }
+        Write-SitLog "uplink: $sentRuns of $($todo.Count) run record(s) sent$(if (& $uplinkBusy) { ' - Invardia is busy: the rest wait for the next beat' })"
+    } catch { Write-SitLog "uplink: run records skipped this cycle - $(("$($_.Exception.Message)" -split "`n")[0]) - the alert mails go out as usual" WARN }
+} else { Write-SitLog 'uplink: off (no install key in the vault yet)' }
 foreach ($al in $work) {
     $res = $null; $d = $null; $lv = ''; $sentOk = $false
     $allowed = Test-SitAlertAllowed -Kind $al.Kind -State $edState   # EDITIONS-1: a Pro alert kind on Community is recorded, not mailed
@@ -496,6 +598,14 @@ foreach ($al in $work) {
         $d.Row.State = $res.State; $d.Row.Level = $lv
         # the open row says why it is not mailed (the alerts view shows "mail after 3 in a row"); '' once it is mailed
         if ($d.Action -in 'new', 'changed', 'remind', 'seen') { $d.Row.Why = "$(if (-not $res.Send -and $res.State -ne 'mailed') { $res.Why })" }
+        # ALERT-INCIDENT-GROUP: part of an incident = no mail of its own; the incident's ONE mail goes after this loop
+        $ip = $incPlan["$($d.Key)"]
+        if ($res.Send -and $ip -and (($ip.Mode -in 'mail', 'joined' -and $res.MailAction -eq 'new' -and $d.Action -eq 'new') -or ($ip.Mode -in 'resolved', 'remind' -and $res.MailAction -eq $ip.Mode))) {
+            if ($ip.Mode -in 'mail', 'joined') { $d.Row.Incident = $ip.Id }
+            $deferred.Add([pscustomobject]@{ Key = $d.Key; Id = $ip.Id; Mode = $ip.Mode; Rcpt = @($rcpt); D = $d; Res = $res; Lv = $lv; JobId = "$($al.JobId)"
+                Cause = $(if ($al.Problem -is [System.Collections.IDictionary] -and $al.Problem.Contains('IncCause')) { $al.Problem.IncCause } else { $null }) })
+            continue
+        }
         if ($res.Send) {
             $info = $al.Problem.Info; if ($info -is [hashtable] -and $info.Sb) { try { $info = & $info.Sb $info.A } catch { Write-SitLog "alert $($d.Key): its analysis could not be built - mailed without it: $(("$_" -split "`n")[0])" WARN; $info = @{} } }
             if (-not $info) { $info = @{} }
@@ -505,7 +615,7 @@ foreach ($al in $work) {
             # its package mailbox (release review of 1.2.22, M2)
             # (never a customer CA alert: its words are the framework's shared text set alone, CT-MAIL-1..5 - lane l41a)
             if ($al.Kind -eq 'SECURITY' -and -not $prob.Cause -and $al.Key -notmatch '^trustca\|') { $si = Get-SitScopeAlertInfo -Key $al.Key -Mailbox $(if ($msView) { "$($msView.From)" } else { '' }); $prob.Cause = $si.Cause; $prob.Done = $si.Done; $prob.Next = $si.Next }
-            $mm = New-SitAlertMail -Problem $prob -MailAction $res.MailAction -Row $d.Row -NowUtc $nowUtc
+            $mm = New-SitAlertMail -Problem $prob -MailAction $res.MailAction -Row $d.Row -NowUtc $nowUtc -InvardiaLink $(if ($al.Kind -eq 'FAILED') { $invLink } else { '' })
             $al.Kind = $mm.Kind; $al.Subject = $mm.What; $al.Body = $mm.Body; $al.Type = $mm.Type
         }
     }
@@ -528,17 +638,44 @@ foreach ($al in $work) {
         if (-not $al.Report -and $d.Action -in 'new', 'changed') { $d.Row.State = 'pending' }   # tried again next cycle
         elseif (-not $al.Report -and $d.Action -eq 'resolved') { $d.Row.State = 'resolved' }
     }
-    # the record of this event (the alert view): SentUtc only when a mail went out (the heartbeat's last mail reads it). Its
-    # own try: a record that cannot be written never makes a mail that went out count as unsent (it would go out twice)
-    if (-not $al.Report -and $res.Record) {
-        $rec = @{ PartitionKey = $now.ToString('yyyyMMdd'); RowKey = "$($d.Key)|$(if ($res.MailAction) { $res.MailAction } else { $d.Action })|$($nowUtc.ToString('HHmmss'))"; Kind = "$($d.Row.Kind)"; Subject = "$($d.Row.Subject)"; Action = $(if ($res.MailAction) { $res.MailAction } else { $d.Action }); Level = $lv; Count = [int]$d.Row.Count; Why = $res.Why; Problem = $d.Key }
-        if ($sentOk) { $rec.SentUtc = [datetime]::UtcNow }
-        try { Set-SitTableEntity -Account $acct -Table alerts -Entity $rec -Auth $auth } catch { $failed++; Write-SitLog "alert $($d.Key): its record could not be written: $(("$_" -split "`n")[0])" ERROR }
+    # the record of this event and the open row (Save-AlertRows above)
+    if (-not $al.Report) { $failed += Save-AlertRows $d $res $lv $sentOk }
+}
+# ALERT-INCIDENT-GROUP: ONE mail per incident (per recipient list) for the alerts deferred above; then each job's own rows
+foreach ($ig in @(Group-SitIncidentSends -Members @($deferred))) {
+    $mem = @($ig.Members); $iRow = @($incRows | Where-Object { "$($_.RowKey)" -eq "incident|$($ig.Id)" })[0]
+    $cz = @($mem | Where-Object { $_.Cause } | ForEach-Object Cause)[0]
+    $jobsOf = @($mem | ForEach-Object { if ($_.JobId) { $_.JobId } else { "$($_.D.Row.JobId)" } } | Where-Object { $_ } | Sort-Object -Unique)
+    $mailIt = $ig.Mode -in 'mail', 'resolved', 'remind'
+    if (-not $mailOn) { $mailIt = $false }   # no sender or no recipients: never a mail (Resolve-SitAlertSend already held them)
+    $sentOk = $false; $why = ''
+    if ($ig.Mode -eq 'joined') { $why = "part of incident $($ig.Id) (one mail went for it at $(if ($iRow) { "$($iRow.MailedUtc)" }) - no mail of its own)" }
+    if ($mailIt) {
+        try {
+            $mm = New-SitIncidentMail -Jobs $jobsOf -Cause $(if ($cz) { "$($cz.Shown)" } else { '' }) -Code $(if ($cz) { "$($cz.Code)" } else { "$(if ($iRow) { $iRow.Code })" }) -MailAction $(if ($ig.Mode -in 'resolved', 'remind') { $ig.Mode } else { 'new' }) -PortalUrl "$env:SIT_PORTAL_URL" -FirstUtc $(if ($iRow -and $iRow.FirstUtc) { $iRow.FirstUtc } else { $nowUtc }) -NowUtc $nowUtc -InvardiaLink $invLink
+            $fm = Format-Mail $mm.Kind $mm.What $mm.Body $mm.Type
+            Send-SitMail -From $env:SIT_ALERT_FROM -To $ig.Rcpt -Subject $fm.Subject -Body $fm.Body -BodyType $fm.BodyType -Auth $auth
+            Write-SitLog "sent: incident $($ig.Id) ($($ig.Mode)) - ONE mail for $($jobsOf.Count) job(s): $($jobsOf -join ', ')" OK; $sentOk = $true
+            $why = "one incident mail for $($jobsOf.Count) jobs ($($ig.Id))"
+        } catch {
+            $failed++; Write-SitLog "mail FAILED for incident $($ig.Id): $($_.Exception.Message)" ERROR
+            try { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'mailfail'; LastFailedUtc = [datetime]::UtcNow } -Auth $auth } catch { }
+        }
     }
-    # the open row: its state, count and last mail (a problem not seen now that stays open is not written)
-    if (-not $al.Report -and $d.Action -ne 'kept') {
-        $row = @{}; foreach ($kk in $d.Row.Keys) { if ($null -ne $d.Row[$kk]) { $row[$kk] = $d.Row[$kk] } }
-        try { Set-SitTableEntity -Account $acct -Table alerts -Entity $row -Auth $auth } catch { $failed++; Write-SitLog "alert $($d.Key): its open row could not be written: $(("$_" -split "`n")[0])" ERROR }
+    foreach ($x in $mem) {
+        # a joined job counts as mailed by its incident's mail: its recovery and its reminder go with the incident's (never alone)
+        if ($sentOk -or $ig.Mode -eq 'joined') { $x.D.Row.Mails = [int]$x.D.Row.Mails + 1; $x.D.Row.LastMailUtc = [datetime]::UtcNow }
+        elseif ($mailIt -and $ig.Mode -eq 'mail') { $x.D.Row.State = 'pending' }   # the incident mail failed: tried again next cycle
+        $failed += Save-AlertRows $x.D $x.Res $x.Lv $sentOk $why
+    }
+    # the incident row: when it began, its jobs, when it was mailed (a later job of the same cause joins it within the hour)
+    if ($ig.Mode -in 'mail', 'joined') {
+        $known = @(if ($iRow -and "$($iRow.Jobs)") { "$($iRow.Jobs)" -split ',' })
+        $ent = @{ PartitionKey = 'uplink'; RowKey = "incident|$($ig.Id)"; Jobs = ((@($known) + $jobsOf | Where-Object { $_ } | Sort-Object -Unique) -join ','); LastUtc = $nowUtc
+            FirstUtc = $(if ($iRow -and $iRow.FirstUtc -and $ig.Mode -eq 'joined') { $iRow.FirstUtc } else { $nowUtc }); Cause = $(if ($cz) { "$($cz.Shown)" } else { '' }); Code = $(if ($cz) { "$($cz.Code)" } else { '' }) }
+        if ($sentOk) { $ent.MailedUtc = $nowUtc } elseif ($iRow -and $iRow.MailedUtc) { $ent.MailedUtc = $iRow.MailedUtc }
+        if ($ent.Jobs.Length -gt 4000) { $ent.Jobs = $ent.Jobs.Substring(0, 4000) }
+        try { Set-SitTableEntity -Account $acct -Table alerts -Entity $ent -Auth $auth } catch { $failed++; Write-SitLog "incident $($ig.Id): its row could not be written: $(("$_" -split "`n")[0])" ERROR }
     }
 }
 if ($proHeld) { Write-SitLog "$proHeld digest / findings / slow-run alert(s) recorded, not mailed: they are ScheduleIT Pro alerts and this install runs Community" }
@@ -579,7 +716,9 @@ try {
     $liveRights = $null; try { $lb = Get-SitBlob -Account $acct -Container releases -Name 'live-rights-state.json' -Auth $auth; if ($lb) { $liveRights = $lb.Content | ConvertFrom-Json } } catch { Write-SitLog "live rights record not read: $(("$_" -split "`n")[0])" WARN }
     # 1.2.31 (f): the image patch job's self-update (the updater's copy of its record); none yet = no step
     $ipSelf = $null; try { $sb = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-self.json' -Auth $auth; if ($sb) { $ipSelf = $sb.Content | ConvertFrom-Json } } catch { }
-    $setupSteps = @(Get-SitSetupSteps -List $list -Runs $runs -Agents $agents -Alerts @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey ge '$($days[0])' and PartitionKey lt 'u'" -Auth $auth) -PortalOk $portalOk -AlertFrom $env:SIT_ALERT_FROM -LastMailFailedUtc $(if ($mf) { $mf[0].LastFailedUtc }) -NowUtc $nowUtc -ImagePatchSelf $ipSelf -LiveRights $liveRights -WithLiveRights)
+    # RING0-REAL-IMAGES-1 (c) (1.2.48): the updater's images-follow read-back (a customer install only); none = no step
+    $ipFollow = $null; try { $fb = Get-SitBlob -Account $acct -Container releases -Name 'images-follow.json' -Auth $auth; if ($fb -and "$($fb.Content)".Trim()) { $ipFollow = $fb.Content | ConvertFrom-Json } } catch { }
+    $setupSteps = @(Get-SitSetupSteps -List $list -Runs $runs -Agents $agents -Alerts @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey ge '$($days[0])' and PartitionKey lt 'u'" -Auth $auth) -PortalOk $portalOk -AlertFrom $env:SIT_ALERT_FROM -LastMailFailedUtc $(if ($mf) { $mf[0].LastFailedUtc }) -NowUtc $nowUtc -ImagesFollow $ipFollow -ImagePatchSelf $ipSelf -LiveRights $liveRights -WithLiveRights)
     Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setup'; Steps = ($setupSteps | ConvertTo-Json -Depth 4 -Compress -AsArray); AtUtc = [datetime]::UtcNow } -Auth $auth
 } catch { Write-SitLog "setup checks: $($_.Exception.Message)" WARN }
 # ---- MAIL-2 point 8 (1.2.19): while a REQUIRED Get Started step is open, ONE mail a day to the alert recipients (the
@@ -603,38 +742,13 @@ try {
         }
     }
 } catch { Write-SitLog "get started mail: $($_.Exception.Message)" WARN }
-# ---- Invardia backend (SCHEDULEIT-BACKEND-1, framework §8.4 / §8.17): ONE install = this cloud watcher -------------------
-# heartbeat once an hour (an hour counts as sent only after a 2xx), run records for finished user-job runs in end order,
-# <= 20 POSTs per cycle ~2.5 s apart, stop at the first non-ok; the watermark (last sent EndUtc + RowKey) lives in
-# alerts/uplink. Off until the key secret exists. Never fails the watcher; never logs the key.
-# 1.2.29: the key is read from the install's own vault on EVERY run (SIT_INSTALL_KEY_URL; Resolve-SitUplinkKey), never a
-# Container Apps secret reference that Azure refreshed only every ~30 min (a freshly claimed key was sent stale: 401)
-$uk = Resolve-SitUplinkKey -SecretUrl "$env:SIT_INSTALL_KEY_URL" -EnvKey "$env:INVARDIA_UPLINK_KEY" -Auth $auth
-if ($uk.Why) { Write-SitLog "uplink: $($uk.Why)$(if ($uk.Source -eq 'env') { ' - the deployed key is used this run' })" WARN }
-$uplinkKey = $uk.Key
-if ($uplinkKey -and $env:SIT_INSTALL_ID) {
+# ---- Invardia backend, part 2 (after the mails): the heartbeat, the setup report, health and guard. The install, the key and
+# Send-Uplink were set up in part 1 (before the alert mails), which already sent the run records (UPLINK-CAUSES "Order and
+# links"). Nothing here is asked once Invardia said 503 / 429 in this beat (UPDATE-RETRY-AFTER-1 heartbeat clause).
+if ($uplinkReady) {
     try {
-        $uri = 'https://invardia.com/api/uplink/v1/report'
-        # the product version = VERSION of the RELEASED code (repo/ in the cloud code package); the job's env value is only
-        # set by a cloud-jobs deploy, so a portal-only image patch (1.1.0.3) left it behind (Invardia 2026-11-26). Env = fallback.
-        $verFile = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'repo/VERSION'
-        $prodVer = if (Test-Path $verFile) { (Get-Content $verFile -TotalCount 1).Trim() } else { $env:SIT_PRODUCT_VERSION }
-        # RING-AUTHORITY-1 point 4(d): Ring = the updater's EFFECTIVE ring, Update.ringSource = record | own (releases/ring-state.json;
-        # none yet = the own ring, 'own')
-        $ringNow = Read-SitRingState -Account $acct -OwnRing "$env:SIT_RING" -Auth $auth
-        $inst = @{ Version = $prodVer; Ring = $ringNow.Ring; RingSource = $ringNow.RingSource; InstallId = $env:SIT_INSTALL_ID; TenantId = $env:SIT_TENANT_ID; Environment = $envInfo.Name }   # ENV-NAME-MASTER: Invardia's name, never a fixed one
+        # the uplink rows again: the mails above may have written one the heartbeat reports (mailfail)
         $state = @{}; foreach ($e in @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink'" -Auth $auth)) { $state[$e.RowKey] = $e }
-        $posts = 0
-        function Send-Uplink($rec) {
-            Start-Sleep -Milliseconds $(if ($script:posts) { 2500 } else { 0 }); $script:posts++
-            $script:uplinkBody = ''   # the last answer's text, for the heartbeat's resend line (1.2.25)
-            try {
-                $resp = Invoke-WebRequest -Method Post -Uri $uri -Headers @{ 'X-Ait-Uplink-Code' = $uplinkKey } -ContentType 'application/json' -Body ($rec | ConvertTo-Json -Depth 8 -Compress) -SkipHttpErrorCheck -TimeoutSec 30
-                $code = [int]$resp.StatusCode; $script:uplinkBody = [string]$resp.Content
-            } catch { Write-SitLog "uplink: invardia.com $($rec.Kind) error $($_.Exception.Message)" WARN; return 0 }
-            if ($code -lt 200 -or $code -ge 300) { Write-SitLog "uplink: invardia.com $($rec.Kind) HTTP $code $(([string]$resp.Content).Substring(0, [math]::Min(300, ([string]$resp.Content).Length)))" WARN }
-            $code
-        }
         $hour = $nowUtc.ToString('yyyyMMddHH')
         # a FORCED update's result (UPDATE-NOW; Invardia 2026-11-29: "send your normal HEARTBEAT immediately, out of cycle"):
         # the updater leaves it in releases/update-state.json; reported once per result, on the watcher's next run
@@ -657,7 +771,7 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
         # install key) and says so out of cycle, once per raisedAt. Never "switched off": a customer or a fault may have
         # stopped it.
         $silentDue = $false
-        if (-not $forcedDue) {
+        if (-not $forcedDue -and -not (& $uplinkBusy)) {   # UPDATE-RETRY-AFTER-1: busy in this beat = not asked (the next beat reads it)
             try {
                 $ls = Get-SitUpdateSignal -Key $uplinkKey
                 if ($ls -and $ls.PSObject.Properties['force'] -and $ls.force -eq $true -and "$($ls.scope)" -eq 'environment') {
@@ -680,7 +794,23 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
         # starts and ends within 15 min sends only its end). The hb row keeps the newest edge any sent heartbeat covered
         # (EdgeMark) and when the last EDGE heartbeat went (EdgeSentUtc); both written only after a 2xx. The hourly one is unchanged.
         $edge = Get-SitHeartbeatEdge -Runs $runs -NowUtc $nowUtc -LastMark $(if ($state.ContainsKey('hb')) { $state['hb'].EdgeMark }) -LastEdgeUtc $(if ($state.ContainsKey('hb')) { $state['hb'].EdgeSentUtc })
-        if ($forcedDue -or $edge.Due -or -not $state.ContainsKey('hb') -or $state['hb'].Hour -ne $hour) {
+        # ENDPOINTS (framework §8.9, 1.2.48; customer-visible: Invardia's "Open ScheduleIT" button): the portal's address and the
+        # resource group for the heartbeat AND the setup report - as the UPDATER read them from the running ca-sit-web
+        # (releases/signin-state.json portalUrl / resourceGroup, at most 48 h old), else the deploy's (SIT_PORTAL_URL /
+        # SIT_RESOURCE_GROUP). Read once per run, only when one of the two is sent (ConvertTo-SitHeartbeatEndpoints)
+        $script:epFields = $null
+        $getEp = {
+            if ($null -eq $script:epFields) {
+                $epRec = $null
+                try { $epb = Get-SitBlob -Account $acct -Container releases -Name 'signin-state.json' -Auth $auth; if ($epb -and $epb.Content) { $epRec = $epb.Content | ConvertFrom-Json } }
+                catch { Write-SitLog "uplink: the portal address record could not be read ($(("$_" -split "`n")[0])) - the deploy's address is sent" WARN }
+                $script:epFields = ConvertTo-SitHeartbeatEndpoints -Record $epRec -FallbackUrl "$env:SIT_PORTAL_URL" -FallbackResourceGroup "$env:SIT_RESOURCE_GROUP" -NowUtc $nowUtc
+            }
+            $script:epFields
+        }
+        # UPDATE-RETRY-AFTER-1: once Invardia said 503 / 429 in this beat, the heartbeat waits for the next beat (its hour is
+        # not marked sent, so nothing is lost)
+        if (-not (& $uplinkBusy) -and ($forcedDue -or $edge.Due -or -not $state.ContainsKey('hb') -or $state['hb'].Hour -ne $hour)) {
             $msc = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailscope'" -Auth $auth)
             # 1.2.31 (n) + review M1: what each job / app RUNS - ONLY what the writers of the images recorded after they read the
             # image back (the deploys, caj-sit-imagepatch through the updater's copy): releases/running-images.json, newest
@@ -713,7 +843,8 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             # recorded (releases/imagepatch-state.json). No state / no totals = nothing is set; a read that fails = left out.
             try {
                 $ipb = Get-SitBlob -Account $acct -Container releases -Name 'imagepatch-state.json' -Auth $auth
-                $ipKey = Get-SitHeartbeatImagePrune -State $(if ($ipb -and $ipb.Content) { $ipb.Content | ConvertFrom-Json -AsHashtable } else { $null })
+                # IMAGEPRUNE-FRESH (1.2.48): only THIS version's clean-up (its version = the running one, atUtc set), never a stale one
+                $ipKey = Get-SitHeartbeatImagePrune -State $(if ($ipb -and $ipb.Content) { $ipb.Content | ConvertFrom-Json -AsHashtable } else { $null }) -RunningVersion "$prodVer"
                 if ($ipKey) { $hb.Update.imagePrune = $ipKey }
             } catch { Write-SitLog "uplink: the image prune totals could not be read ($(("$_" -split "`n")[0])) - left out" WARN }
             # SIZING-1 + WEBAPP-ONDEMAND-1 point 4: the Sizing block on EVERY heartbeat (the owner: at least daily), as the last
@@ -762,8 +893,22 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
             # back office 1.0.1726, state / reason with helper 1.0.3); the layer off = { enabled false, nothing listed }; left out
             # when the record is older than 24 h or not known. Soft: in $SitHeartbeatResendDrop, so a refusal never costs the heartbeat.
             $tl = ConvertTo-SitHeartbeatTrustLayer -Record $trustRec -NowUtc $nowUtc; if ($tl) { $hb.TrustLayer = $tl }
+            # ENDPOINTS (framework §8.9, 1.2.48): endpoints [{ kind webapp, url, label ScheduleIT }] + resourceGroup - each only when known
+            $ep = & $getEp; foreach ($ek in @($ep.Keys)) { $hb[$ek] = $ep[$ek] }
+            # SupportSessions (framework SUPPORT-ACCESS-1 point 3, + sessionId 2026-12-11; 1.2.48, Invardia ruling 2026-12-11: one
+            # narrow read procedure for the watcher): the support sessions of this install, newest first, at most 20 - customer
+            # installs only (the procedure exists there only). A read that fails leaves the field out (never the heartbeat); soft,
+            # in $SitHeartbeatResendDrop. No reason, no person; sessionId only as a lower-case guid.
+            if (Test-SitSqlStore) {
+                try {
+                    if (@(Invoke-SitSql -Auth $auth -Query "SELECT OBJECT_ID('sitsupport.usp_SupportSessions') AS id")[0].id) {
+                        $hb.SupportSessions = ConvertTo-SitHeartbeatSupportSessions -Rows @(Invoke-SitSql -Auth $auth -Query 'EXEC sitsupport.usp_SupportSessions')
+                    }
+                } catch { Write-SitLog "uplink: the support sessions could not be read ($(("$_" -split "`n")[0])) - SupportSessions left out" WARN }
+            }
             $code = Send-Uplink $hb
-            if ($code -ge 400 -and $code -lt 500) {
+            # a 429 is "busy", never a refused field: no resend (UPDATE-RETRY-AFTER-1) - the hour stays unsent for the next beat
+            if ($code -ge 400 -and $code -lt 500 -and -not (& $uplinkBusy)) {
                 # §8.17: a refused heartbeat is lost - resend once without the optional fields, but KEEP LastRun (1.2.25: it
                 # carries a release's ring 0 proof, RING0-PROOF-1). The first attempt and the resend are logged apart.
                 # 1.2.38 HEARTBEAT-RESEND-KEEP-JOBS: Jobs and Alerts are kept too (the KPI gate judges from Jobs); a 4xx whose
@@ -794,9 +939,10 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
         # ON for every identified install, like the heartbeat - sent unless SIT_SETUP_REPORT is 'off' (deploy -NoSetupReport);
         # an empty / missing value (an install deployed before 1.2.32) is ON. Never where the heartbeat does not go: the same
         # identified gate (install key + SIT_INSTALL_ID) as this block (Test-SitSetupReportOn)
-        # review round 1 (1.2.32, A3): its own try / catch - an error here is a WARN and never skips the run records below
+        # review round 1 (1.2.32, A3): its own try / catch - an error here is a WARN and never skips health / guard below
+        # (the run records went before the mails, part 1). UPDATE-RETRY-AFTER-1: not asked once Invardia said busy in this beat
         try {
-            if ((Test-SitSetupReportOn -Setting "$env:SIT_SETUP_REPORT" -UplinkKey $uplinkKey -InstallId "$env:SIT_INSTALL_ID") -and $setupSteps) {
+            if (-not (& $uplinkBusy) -and (Test-SitSetupReportOn -Setting "$env:SIT_SETUP_REPORT" -UplinkKey $uplinkKey -InstallId "$env:SIT_INSTALL_ID") -and $setupSteps) {
                 $lat = $null; try { $lat = ((Get-SitBlob -Account $acct -Container releases -Name 'latest.json' -Auth $auth).Content | ConvertFrom-Json).version } catch { }
                 # the report and its hash from a set of runs (the identity-permissions probes read the latest failed runs' logs)
                 $build = {
@@ -811,7 +957,7 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
                     $m2 = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailscope'" -Auth $auth)
                     $scopeOfSender = if ($m2 -and "$($m2[0].From)".Trim() -and "$($m2[0].From)".Trim() -ieq "$wantFrom".Trim()) { "$($m2[0].State)" } else { '' }
                     $rep = New-SitSetupReport -Install $inst -Steps $setupSteps -Runs $runs -Agents $agents -List $list -AlertTo $to -AlertFrom $wantFrom -MailProbe $probeMailbox -MailRestriction $scopeOfSender -LatestAgent $lat -SqlStore (Test-SitSqlStore) -AuthDenied $denied -NowUtc $nowUtc -OnDemandHosts $onDemandHosts `
-                        -LiveRights $liveRights -SendFindings:(Test-SitSetupFindingsOn -Setting "$env:SIT_SETUP_FINDINGS") -RightsRuns $rr
+                        -LiveRights $liveRights -SendFindings:(Test-SitSetupFindingsOn -Setting "$env:SIT_SETUP_FINDINGS") -RightsRuns $rr -Endpoints (& $getEp)
                     $sig = (@($rep.getStarted | ForEach-Object { "$($_.step)=$($_.state)" }) + @($rep.controls | ForEach-Object { "$($_.id)=$($_.state)/$($_.value)" }) + @($rep.findings | ForEach-Object { "f:$($_.id)=$($_.severity)/$($_.count)" }) + @(if ($rep.Contains('permissions')) { "p:$($rep.permissions.expected)/$($rep.permissions.missing)/$($rep.permissions.extra)/$(@($rep.missingIds) -join ',')" })) -join ';'
                     @{ Rep = $rep; Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sig))).Substring(0, 16) }
                 }
@@ -835,24 +981,32 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
                     # review round 1 (1.2.32, B3): a refused report is recorded (hash + UTC day) and resent only when either changes
                     if (Test-SitSetupReportDue -Hash $hash -Day $today -Sent $state['setupsent'] -Refused $state['setuprefused']) {
                         $code = Send-Uplink $rep
+                        # ENDPOINTS (1.2.48): a 4xx on a report that carries endpoints / resourceGroup is sent ONCE more without
+                        # them, so the new fields never cost the setup report (the heartbeat drops them the same way)
+                        if ($code -ge 400 -and $code -lt 500 -and -not (& $uplinkBusy) -and ($rep.Contains('endpoints') -or $rep.Contains('resourceGroup'))) {
+                            $rep.Remove('endpoints'); $rep.Remove('resourceGroup')
+                            Write-SitLog "uplink: setup report ($hash) answered HTTP $code - sent again without endpoints / resourceGroup" WARN
+                            $code = Send-Uplink $rep
+                        }
                         if ($code -ge 200 -and $code -lt 300) { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setupsent'; Hash = $hash; BaseHash = $base.Hash; Day = $today; SentUtc = [datetime]::UtcNow } -Auth $auth; Write-SitLog "uplink: setup report sent ($hash)" OK }
-                        else { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setuprefused'; Hash = $hash; BaseHash = $base.Hash; Day = $today; Code = [int]$code; RefusedUtc = [datetime]::UtcNow } -Auth $auth; Write-SitLog "uplink: setup report ($hash) answered HTTP $code - sent again when it changes or tomorrow" WARN }
+                        # busy (503 / 429, UPDATE-RETRY-AFTER-1): NOT recorded as refused - the next beat sends it (nothing dropped)
+                        elseif (-not (& $uplinkBusy)) { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'setuprefused'; Hash = $hash; BaseHash = $base.Hash; Day = $today; Code = [int]$code; RefusedUtc = [datetime]::UtcNow } -Auth $auth; Write-SitLog "uplink: setup report ($hash) answered HTTP $code - sent again when it changes or tomorrow" WARN }
                     } elseif ($lastRow -and "$($lastRow.BaseHash)" -ne $base.Hash) {
                         # the full report is the one already sent: remember this first report's hash, so the older runs are not read again
                         try { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = $(if ($lastRow -eq $state['setupsent']) { 'setupsent' } else { 'setuprefused' }); Hash = "$($lastRow.Hash)"; BaseHash = $base.Hash; Day = $today } -Auth $auth } catch { Write-SitLog "uplink: the setup report's BaseHash could not be saved ($((("$($_.Exception.Message)") -split "`n")[0])) - the older runs are read again next run" WARN }   # 1.2.35 review minor (1.2.36): said, never swallowed
                     }
                 }            }
         } catch { Write-SitLog "uplink: setup report skipped this cycle - $(("$($_.Exception.Message)" -split "`n")[0])" WARN }
-        # run records: first activation starts from NOW (no history flood)
-        if (-not $state.ContainsKey('wm')) { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'wm'; EndUtc = $nowUtc; RunKey = '' } -Auth $auth; $state['wm'] = @{ EndUtc = $nowUtc; RunKey = '' } }
         # Kind 'health' (framework 12.11d, HEALTH-ALL-1) and Kind 'guard' (GUARD-1), 1.2.35 - ON by default for every identified
         # install, behind the same consent gate as the setup report (Test-SitSetupReportOn; never where the heartbeat does not go).
         # health: once per UTC-day cycle from facts this run already read (src/ScheduleIT/ScheduleIT.Health.ps1); guard: a record
         # when a guard starts tripping or what it holds changes, and one when it clears. A cycle / guard state is kept only once
         # Invardia answered (2xx, or a 4xx a resend cannot fix); no answer / 5xx = tried again next run. Its own try / catch.
+        # UPDATE-RETRY-AFTER-1 (1.2.48): a 429 is "busy", never an answer - its state is not kept; once Invardia said busy in
+        # this beat neither is asked (the next beat sends them)
         try {
-            if (Test-SitSetupReportOn -Setting "$env:SIT_SETUP_REPORT" -UplinkKey $uplinkKey -InstallId "$env:SIT_INSTALL_ID") {
-                $answered = { param($code) $code -ge 200 -and $code -lt 500 }
+            if (-not (& $uplinkBusy) -and (Test-SitSetupReportOn -Setting "$env:SIT_SETUP_REPORT" -UplinkKey $uplinkKey -InstallId "$env:SIT_INSTALL_ID")) {
+                $answered = { param($code) $code -ge 200 -and $code -lt 500 -and $code -ne 429 }
                 $cycleId = "sit-$($nowUtc.ToString('yyyy-MM-dd'))"
                 if ("$(if ($state['health']) { $state['health'].SentCycleId })" -ne $cycleId) {
                     $dbOk = $null
@@ -867,27 +1021,15 @@ if ($uplinkKey -and $env:SIT_INSTALL_ID) {
                 }
                 $gTrips = Get-SitGuardTrips -List $list -Runs $runs -Agents $agents -QuietHosts $quietHosts -NowUtc $nowUtc
                 foreach ($g in @(Get-SitGuardRecords -Trips $gTrips -State $state -Install $inst -NowUtc $nowUtc -PortalUrl "$env:SIT_PORTAL_URL")) {
+                    if (& $uplinkBusy) { break }   # UPDATE-RETRY-AFTER-1: the rest wait for the next beat, their states unchanged
                     $code = Send-Uplink $g.Record
                     if (& $answered $code) { Set-SitTableEntity -Account $acct -Table alerts -Entity $g.Row -Auth $auth }
                     Write-SitLog "uplink: guard $($g.Id) $($g.Record.GuardOutcome) answered HTTP $code" $(if ($code -ge 200 -and $code -lt 300) { 'OK' } else { 'WARN' })
                 }
             }
         } catch { Write-SitLog "uplink: health / guard report skipped this cycle - $(("$($_.Exception.Message)" -split "`n")[0])" WARN }
-        $wmEnd = ConvertTo-SitUtc $state['wm'].EndUtc; $wmKey = [string]$state['wm'].RunKey
-        $todo = @($runs | Where-Object { $_.Status -ne 'Running' -and $_.EndUtc -and $_.JobId -notin 'sit-updater', 'sit-watcher', 'sit-commands', 'sit-events', 'sit-watch-apis', 'sit-support' } |
-            ForEach-Object { [pscustomobject]@{ End = (ConvertTo-SitUtc $_.EndUtc); Key = [string]$_.RowKey; Run = $_ } } |
-            Where-Object { $_.End -gt $wmEnd -or ($_.End -eq $wmEnd -and $_.Key -gt $wmKey) } | Sort-Object End, Key)
-        $sentRuns = 0
-        foreach ($t in $todo) {
-            if ($posts -ge 20) { break }
-            $code = Send-Uplink (ConvertTo-SitUplinkRun -Run $t.Run -Install $inst)
-            if ($code -lt 200 -or $code -ge 300) { break }
-            Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'wm'; EndUtc = $t.End; RunKey = $t.Key } -Auth $auth
-            $sentRuns++
-        }
-        Write-SitLog "uplink: $sentRuns of $($todo.Count) run record(s) sent"
-    } catch { Write-SitLog "uplink: skipped this cycle - $($_.Exception.Message)" WARN }
-} else { Write-SitLog 'uplink: off (no install key in the vault yet)' }
+    } catch { Write-SitLog "uplink: heartbeat / setup / health skipped this cycle - $($_.Exception.Message)" WARN }
+}
 # the support sweep (SECAUDIT-1a 4c: one of several independent sweepers): a support session past its time is closed,
 # also when the support job and the updater do not run. A customer install only (the procedure exists there only).
 if (Test-SitSqlStore) {

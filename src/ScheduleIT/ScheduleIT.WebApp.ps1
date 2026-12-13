@@ -343,13 +343,16 @@ function Read-SitSignInState {
     param([Parameter(Mandatory)][string]$AppId, [hashtable]$Auth = @{ Kind = 'Auto' }, [datetime]$NowUtc = [datetime]::UtcNow)
     $name = ($AppId -split '/')[-1]
     $at = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-    $rec = { param($l, $v) [ordered]@{ layer = $l; version = $v; app = $name; checkedUtc = $at } }
+    # ENDPOINTS (framework §8.9, 1.2.48): the SAME read gives the portal's address (Get-SitWebEndpointUrl) and the resource group
+    # (from the app's id) - the heartbeat's endpoints[] / resourceGroup (ConvertTo-SitHeartbeatEndpoints); no new right
+    $rg = if ($AppId -match '/resourceGroups/([^/]+)/') { $Matches[1] } else { $null }
+    $rec = { param($l, $v, $u) [ordered]@{ layer = $l; version = $v; app = $name; checkedUtc = $at; portalUrl = $u; resourceGroup = $rg } }
     try {
         $app = try { Invoke-SitRest -Uri "https://management.azure.com$AppId`?api-version=$($script:SitWebAppArmApi)" -Auth $Auth } catch { if ("$_" -match 'HTTP 404|ResourceNotFound') { $null } else { throw } }
-        if (-not $app) { return [pscustomobject]@{ Record = (& $rec $null $null); Line = "sign-in layer: no $name in this install - SignIn is left out of the heartbeat"; Level = 'INFO' } }
+        if (-not $app) { return [pscustomobject]@{ Record = (& $rec $null $null $null); Line = "sign-in layer: no $name in this install - SignIn is left out of the heartbeat"; Level = 'INFO' } }
         $ac = try { Invoke-SitRest -Uri "https://management.azure.com$AppId/authConfigs/current?api-version=$($script:SitAuthConfigArmApi)" -Auth $Auth } catch { if ("$_" -match 'HTTP 404|NotFound') { $null } else { throw } }
         $s = Get-SitSignInLayer -App $app -AuthConfig $ac
-        [pscustomobject]@{ Record = (& $rec $s.layer $s.version); Line = "sign-in layer: $name reads $($s.layer)$(if ($s.version) { " $($s.version)" })$(if ($s.layer -eq 'none') { ' - the web app has NO sign-in layer (open)' })"; Level = $(if ($s.layer -eq 'none') { 'WARN' } else { 'INFO' }) }
+        [pscustomobject]@{ Record = (& $rec $s.layer $s.version (Get-SitWebEndpointUrl -App $app)); Line = "sign-in layer: $name reads $($s.layer)$(if ($s.version) { " $($s.version)" })$(if ($s.layer -eq 'none') { ' - the web app has NO sign-in layer (open)' })"; Level = $(if ($s.layer -eq 'none') { 'WARN' } else { 'INFO' }) }
     } catch {
         $em = ("$($_.Exception.Message)" -split "`n")[0]
         $why = if (Test-SitWebAppNotGranted $em) { $script:SitWebAppNotGrantedText } else { $em }
@@ -378,6 +381,56 @@ function ConvertTo-SitHeartbeatSignIn {
     if ($age -gt $script:SitSignInMaxAgeHours -or $age -lt -1) { return $null }
     $o = [ordered]@{ layer = $layer }
     if ($layer -eq 'signin-front' -and "$($Record.version)" -match '^[0-9A-Za-z.+-]{1,50}$') { $o.version = "$($Record.version)" }
+    $o
+}
+
+# ---- ENDPOINTS (framework §8.9, owner 2026-10-09; customer-visible since owner 2026-12-11 via Invardia: "they need a button
+# for the urls") - the heartbeat and the setup report carry endpoints [{ kind webapp, url, label ScheduleIT }] + resourceGroup.
+# The address is read from the RUNNING ca-sit-web (a bound custom domain, else its ingress fqdn) by the updater with the right
+# it already holds on the app (Read-SitSignInState, releases/signin-state.json portalUrl / resourceGroup); the deploy's own
+# read of the same app (SIT_PORTAL_URL, SIT_RESOURCE_GROUP) is the fallback until the updater has read it. https only, no
+# path, no query, never a secret.
+$script:SitEndpointHostRx = '^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
+function Get-SitWebEndpointUrl {
+    <# Pure. The portal's https address from the container app as ARM returns it (-App): a bound custom domain (bindingType
+       not Disabled) first, else ingress.fqdn - 'https://<host>' (lower case, no path, no query); $null when there is no
+       usable host name. #>
+    param($App)
+    if (-not $App -or -not $App.properties -or -not $App.properties.configuration -or -not $App.properties.configuration.ingress) { return $null }
+    $ing = $App.properties.configuration.ingress
+    $hosts = @(@(@($ing.customDomains) | Where-Object { $_ -and "$($_.name)".Trim() -and "$($_.bindingType)" -ne 'Disabled' } | ForEach-Object { "$($_.name)".Trim() }) + @("$($ing.fqdn)".Trim()))
+    foreach ($h in $hosts) { $h = $h.ToLowerInvariant().TrimEnd('.'); if ($h -match $script:SitEndpointHostRx) { return "https://$h" } }
+    $null
+}
+function ConvertTo-SitEndpointUrl {
+    <# Pure. A URL as Invardia stores it (§8.9: https only, no query string, no secrets): 'https://<host>' with an optional
+       plain path; $null for anything else (http, a query, a fragment, user info, a port-less garbage host). #>
+    param([AllowEmptyString()][AllowNull()][string]$Url)
+    $u = "$Url".Trim()
+    if ($u -notmatch '^https://([^/?#@:\s]+)(/[A-Za-z0-9._~/-]*)?$') { return $null }
+    $h = $Matches[1].ToLowerInvariant().TrimEnd('.'); $p = "$($Matches[2])".TrimEnd('/')
+    if ($h -notmatch $script:SitEndpointHostRx) { return $null }
+    "https://$h$p"
+}
+function ConvertTo-SitHeartbeatEndpoints {
+    <# Pure. The heartbeat's / setup report's ENDPOINTS fields: [ordered]@{ endpoints = @([ordered]@{ kind = 'webapp'; url;
+       label = 'ScheduleIT' }); resourceGroup } - each key only when known. From the updater's record (-Record,
+       releases/signin-state.json: portalUrl / resourceGroup) while it is at most 48 h old, else the deploy's values
+       (-FallbackUrl = SIT_PORTAL_URL, -FallbackResourceGroup = SIT_RESOURCE_GROUP). An empty result = nothing sent. #>
+    param($Record, [AllowEmptyString()][string]$FallbackUrl = '', [AllowEmptyString()][string]$FallbackResourceGroup = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $get = { param($o, $k) if (-not $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { if ($o.Contains($k)) { $o[$k] } } elseif ($o.PSObject.Properties[$k]) { $o.$k } }
+    $fresh = $false
+    if ($Record) {
+        $t = Get-SitUtcOrNull (& $get $Record 'checkedUtc')
+        if ($t) { $age = ($NowUtc.ToUniversalTime() - $t).TotalHours; $fresh = $age -le $script:SitSignInMaxAgeHours -and $age -ge -1 }
+    }
+    $url = if ($fresh) { ConvertTo-SitEndpointUrl "$(& $get $Record 'portalUrl')" } else { $null }
+    if (-not $url) { $url = ConvertTo-SitEndpointUrl $FallbackUrl }
+    $rg = if ($fresh) { "$(& $get $Record 'resourceGroup')".Trim() } else { '' }
+    if (-not $rg) { $rg = "$FallbackResourceGroup".Trim() }
+    $o = [ordered]@{}
+    if ($url) { $o.endpoints = @([ordered]@{ kind = 'webapp'; url = $url; label = 'ScheduleIT' }) }
+    if ($rg -match '^[A-Za-z0-9._()-]{1,90}$' -and $rg -notmatch '\.$') { $o.resourceGroup = $rg }
     $o
 }
 

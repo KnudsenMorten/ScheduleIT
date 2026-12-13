@@ -59,9 +59,30 @@ function Resolve-SitEnvironment {
     param($Cache, [AllowEmptyString()][AllowNull()][string]$Configured)
     if ($Cache -and "$($Cache.name)".Trim()) {
         return [pscustomobject]@{ Name = "$($Cache.name)"; DisplayName = $(if ("$($Cache.displayName)") { "$($Cache.displayName)" } else { "$($Cache.name)" })
-            Handle = $(if ("$($Cache.handle)") { "$($Cache.handle)" } else { "$Configured" }); CustomerName = "$($Cache.customerName)"; Source = 'Invardia' }
+            Handle = $(if ("$($Cache.handle)") { "$($Cache.handle)" } else { "$Configured" }); CustomerName = "$($Cache.customerName)"; Source = 'Invardia'
+            EnvironmentId = "$($Cache.environmentId)".Trim() }   # Invardia's id of this environment (UPLINK-CAUSES link; '' = not known)
     }
-    [pscustomobject]@{ Name = "$Configured"; DisplayName = "$Configured"; Handle = "$Configured"; CustomerName = ''; Source = 'the configured name' }
+    [pscustomobject]@{ Name = "$Configured"; DisplayName = "$Configured"; Handle = "$Configured"; CustomerName = ''; Source = 'the configured name'; EnvironmentId = '' }
+}
+
+# UPLINK-CAUSES "Order and links" (framework 8.16; Invardia ruling 2026-12-11, lane l48j: ADD the link, KEEP our own): a
+# customer failure mail links the customer's own environment page in Invardia's portal. The line's words are the shared
+# wording SecurityInsight ships for the same link (the owner's wording, 2026-10-16) - no new customer-facing words.
+$script:SitInvardiaPortalLink = @{ UrlFormat = 'https://portal.invardia.com/#/environments/{0}'; Text = 'See details and history:' }
+function Get-SitInvardiaEnvironmentLink {
+    <# Pure. https://portal.invardia.com/#/environments/<environmentId> for Invardia's environment id (a GUID, lower-cased);
+       '' when the id is unknown or not a GUID - then the mail carries no such line (never a broken or a front-page link). #>
+    param([AllowNull()][AllowEmptyString()][string]$EnvironmentId = '')
+    $id = "$EnvironmentId".Trim()
+    if ($id -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { return '' }
+    $script:SitInvardiaPortalLink.UrlFormat -f $id.ToLowerInvariant()
+}
+function New-SitInvardiaLinkLine {
+    <# Pure. The ONE HTML line of the Invardia environment link ("See details and history: <link>"), '' without a link. #>
+    param([AllowNull()][AllowEmptyString()][string]$Url = '')
+    if (-not "$Url".Trim()) { return '' }
+    $u = [Net.WebUtility]::HtmlEncode("$Url".Trim())
+    "<p style=""margin:8px 0 0 0"" data-sit-invardia-link>$([Net.WebUtility]::HtmlEncode($script:SitInvardiaPortalLink.Text)) <a href=""$u"">$u</a></p>"
 }
 
 $script:SitMailSeverity = @{ FAILED = 'Failed'; SILENT = 'Warning'; MISSED = 'Warning'; LATE = 'Warning'; AGENT = 'Warning'; DURATION = 'Warning'; SECURITY = 'Warning'; DOCS = 'Warning'; ACTION = 'Action needed'; DIGEST = ''; UNDELIVERED = 'Failed'; RESOLVED = 'Resolved' }

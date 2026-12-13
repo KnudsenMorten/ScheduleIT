@@ -45,6 +45,46 @@ IF OBJECT_ID(N'sitsupport.support_grants') IS NULL
         opened_by    nvarchar(200) NOT NULL,
         CONSTRAINT CK_support_grants_8h CHECK (expires_utc <= DATEADD(MINUTE, 481, added_utc)));
 GO
+-- SUPPORT-CHANGE-SIGNED-1 v1 point 5 / 6 (d) (1.2.48): the nonce + requestId of every signed support-session open, recorded
+-- ONCE by sitsupport.usp_SupportOpen in the SAME transaction as the open (a second use of either = 'replay', nothing opened).
+-- Append-only: rows are only inserted (an UPDATE is refused by its trigger), and removed only by the open's own purge once
+-- they are more than 24 h past their expiry (the support job never acts on a message that old). No role holds a right on it.
+IF OBJECT_ID(N'sitsupport.support_change_nonces') IS NULL
+    CREATE TABLE sitsupport.support_change_nonces (
+        nonce        char(32)         COLLATE Latin1_General_BIN2 NOT NULL CONSTRAINT PK_support_change_nonces PRIMARY KEY,
+        request_id   uniqueidentifier NOT NULL CONSTRAINT UQ_support_change_nonces_request UNIQUE,
+        expires_utc  datetime2(3)     NOT NULL,
+        recorded_utc datetime2(3)     NOT NULL CONSTRAINT DF_support_change_nonces_recorded DEFAULT SYSUTCDATETIME(),
+        requested_by nvarchar(200)    NOT NULL,
+        ticket       nvarchar(40)     NULL,
+        CONSTRAINT CK_support_change_nonces_hex CHECK (nonce NOT LIKE '%[^0-9a-f]%'));
+GO
+CREATE OR ALTER TRIGGER sitsupport.tr_support_change_nonces_append_only ON sitsupport.support_change_nonces INSTEAD OF UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    THROW 50109, N'sitsupport.support_change_nonces is append-only', 1;
+END
+GO
+-- SUPPORT-CHANGE-SIGNED-1 for a SETTING change (1.2.48; Invardia 2026-12-11, option B - no new right, a strict consume): the
+-- support job caj-sit-support writes ONE row here ONLY after it verified a signed setting request in full (point 5:
+-- signature, schema, install, expiry, action setting + target { name }, bodySha256, ticket, level) - the setting name, the
+-- SHA-256 of the EXACT value text (UTF-16LE, = HASHBYTES('SHA2_256', @value)), requestId and nonce, in the same transaction as
+-- the nonce ledger (sitsupport.usp_SupportApproveSetting). sitsupport.usp_SupportSetSetting proceeds only when, IN ITS OWN
+-- TRANSACTION, it marks an unconsumed row for exactly this setting + value hash + requestId, verified less than 15 minutes ago,
+-- consumed. verified_utc is written by the DATABASE. Rows leave only by the approval's 24 h purge.
+IF OBJECT_ID(N'sitsupport.support_setting_approvals') IS NULL
+    CREATE TABLE sitsupport.support_setting_approvals (
+        request_id   uniqueidentifier NOT NULL CONSTRAINT PK_support_setting_approvals PRIMARY KEY,
+        nonce        char(32)         COLLATE Latin1_General_BIN2 NOT NULL CONSTRAINT UQ_support_setting_approvals_nonce UNIQUE,
+        setting      nvarchar(40)     COLLATE Latin1_General_BIN2 NOT NULL,
+        value_sha256 char(64)         COLLATE Latin1_General_BIN2 NOT NULL CONSTRAINT CK_support_setting_approvals_hex CHECK (value_sha256 NOT LIKE '%[^0-9a-f]%' AND LEN(value_sha256) = 64),
+        verified_utc datetime2(3)     NOT NULL CONSTRAINT DF_support_setting_approvals_verified DEFAULT SYSUTCDATETIME(),
+        expires_utc  datetime2(3)     NOT NULL,
+        requested_by nvarchar(200)    NOT NULL,
+        ticket       nvarchar(40)     NULL,
+        consumed_utc datetime2(3)     NULL);
+GO
 IF DATABASE_PRINCIPAL_ID(N'sit_support') IS NULL CREATE ROLE sit_support;
 IF DATABASE_PRINCIPAL_ID(N'sit_support_read') IS NULL CREATE ROLE sit_support_read;
 GO
@@ -126,12 +166,25 @@ BEGIN
     IF @quiet = 0 SELECT @n AS closed;
 END
 GO
+-- @requestId / @nonce / @expiresUtc / @requestedBy (1.2.48, SUPPORT-CHANGE-SIGNED-1): a signed open the support job VERIFIED
+-- (its signature, install binding, expiry, target, body hash, ticket and level); its nonce and requestId are recorded in
+-- sitsupport.support_change_nonces in the same transaction as the role and its marker - a nonce or requestId seen before is
+-- 'replay' (THROW 50107) and nothing is opened. The updater's open of the session Invardia's record reports (the install's own
+-- pull, outside the rule) passes none of them.
 CREATE OR ALTER PROCEDURE sitsupport.usp_SupportOpen @reason nvarchar(200), @ticket nvarchar(40) = NULL, @openedBy nvarchar(200), @minutes int = 480,
-    @sessionKey nvarchar(100) = NULL, @sessionStartUtc datetime2(3) = NULL
+    @sessionKey nvarchar(100) = NULL, @sessionStartUtc datetime2(3) = NULL,
+    @requestId uniqueidentifier = NULL, @nonce char(32) = NULL, @expiresUtc datetime2(3) = NULL, @requestedBy nvarchar(200) = NULL
 AS
 BEGIN
     SET NOCOUNT ON; SET XACT_ABORT ON;
+    -- the signed request's ledger fields come all together, in their shape, or not at all
+    IF (@requestId IS NOT NULL OR @nonce IS NOT NULL OR @expiresUtc IS NOT NULL OR @requestedBy IS NOT NULL)
+       AND (@requestId IS NULL OR @nonce IS NULL OR @expiresUtc IS NULL OR @requestedBy IS NULL OR LEN(@nonce) <> 32
+            OR @nonce COLLATE Latin1_General_BIN2 LIKE '%[^0-9a-f]%')
+        THROW 50108, N'schema: a signed open names its requestId, nonce (32 lower-case hex), expiresUtc and requestedBy together', 1;
     EXEC sitsupport.usp_SupportClose @how = N'expiry', @quiet = 1;   -- a session past its time is closed first, never extended
+    -- the ledger keeps a nonce at least 24 h past its expiry (the job refuses any message older than that)
+    DELETE sitsupport.support_change_nonces WHERE expires_utc < DATEADD(HOUR, -24, SYSUTCDATETIME());
     DECLARE @level nvarchar(16), @app uniqueidentifier;
     SELECT @level = level, @app = app_id FROM sitsupport.support_consent WHERE id = 1;
     -- consent first (SUPPORT-ACCESS-1): only troubleshoot / setup ever open admin; read and none never do
@@ -158,6 +211,14 @@ BEGIN
         IF @first IS NOT NULL AND DATEADD(MINUTE, 480, @first) < @until SET @until = DATEADD(MINUTE, 480, @first);
     END
     BEGIN TRAN;
+    IF @nonce IS NOT NULL
+    BEGIN
+        -- SUPPORT-CHANGE-SIGNED-1 point 6 (d): recorded ONCE, in THIS transaction - a copied message, a re-sent one or an
+        -- old envelope in a fresh message is a replay; the primary key / unique key stop a race the check below misses
+        IF EXISTS (SELECT 1 FROM sitsupport.support_change_nonces WITH (UPDLOCK, HOLDLOCK) WHERE nonce = @nonce OR request_id = @requestId)
+            THROW 50107, N'replay: this signed request (its nonce or requestId) was used before - nothing opened', 1;
+        INSERT sitsupport.support_change_nonces (nonce, request_id, expires_utc, requested_by, ticket) VALUES (@nonce, @requestId, @expiresUtc, LEFT(@requestedBy, 200), @ticket);
+    END
     IF EXISTS (SELECT 1 FROM sitsupport.support_grants WITH (UPDLOCK, HOLDLOCK) WHERE closed_utc IS NULL)
         -- a new open extends the open session, never past 8 hours from its own start
         UPDATE sitsupport.support_grants
@@ -175,7 +236,8 @@ BEGIN
     INSERT sit.audit (PartitionKey, RowKey, Doc)
     VALUES (FORMAT(SYSUTCDATETIME(), 'yyyyMM'), FORMAT(SYSUTCDATETIME(), 'yyyyMMddHHmmssfff') + N'-' + CONVERT(nvarchar(36), NEWID()),
             (SELECT N'support.open' AS Action, LEFT(@openedBy, 200) AS Actor, N'job' AS ActorSource, N'support|' + ISNULL(@sessionKey, N'session') AS Target, @reason AS Reason,
-                    CONCAT(N'support admin session open until ', CONVERT(nvarchar(30), @until, 127), N'Z (level ', @level, CASE WHEN @ticket IS NOT NULL THEN N', ticket ' + @ticket ELSE N'' END, N')') AS Details,
+                    CONCAT(N'support admin session open until ', CONVERT(nvarchar(30), @until, 127), N'Z (level ', @level, CASE WHEN @ticket IS NOT NULL THEN N', ticket ' + @ticket ELSE N'' END,
+                           CASE WHEN @nonce IS NOT NULL THEN CONCAT(N', signed request ', CONVERT(nvarchar(36), @requestId), N' for ', LEFT(@requestedBy, 200), N', Support app ', CONVERT(nvarchar(36), @app)) ELSE N'' END, N')') AS Details,
                     N'ok' AS Outcome, CAST(0 AS bit) AS WhatIf, @sessionKey AS CorrelationId, CONVERT(nvarchar(30), SYSUTCDATETIME(), 127) + N'Z' AS AtUtc FOR JSON PATH, WITHOUT_ARRAY_WRAPPER));
     COMMIT;
     IF IS_ROLEMEMBER(N'db_owner', N'Invardia Support') <> 1 THROW 50104, N'the Support app''s admin did not read back after the open', 1;
@@ -228,15 +290,60 @@ GO
 --     procedure takes NO new right, and no role is granted EXECUTE on it);
 --   * a ticket (letters, digits, -; the session's own ticket when the session has one) and a reason (3-200);
 --   * the setting is on the list, and its value passes the same checks the portal's save applies;
---   * (1.2.47) Invardia's signature on the request (SUPPORT-CHANGE-SIGNED-1) - not live yet, so every such call is refused
---     'unsignedChange' and nothing is written or queued (below, before the write).
+--   * (1.2.47) Invardia's signature on the request (SUPPORT-CHANGE-SIGNED-1) - a direct SQL call has no engine to verify it,
+--     so every such call is refused 'unsignedChange' and nothing is written or queued (below, before the write).
 -- Through the normal save path: the two portal settings are written to sit.settings exactly as the portal writes them
 -- (the same row, the same canonical text: web/src/AlertLevel.cs Format, web/src/NumberFormat.cs Choices); maintenance
 -- windows and holiday calendars are queued as the SAME command the portal queues (sit.commands, edit set-maintenance /
 -- set-rules), applied by the server agent with its normal rules, edition check and audit (job.edit).
 -- Every call is audited (support.setting): the ticket, the reason, the setting, old -> new; a refusal as outcome refused
 -- with its reason. Called outside a transaction only, so a refusal's audit row always stays.
-CREATE OR ALTER PROCEDURE sitsupport.usp_SupportSetSetting @setting nvarchar(100), @value nvarchar(2000), @ticket nvarchar(100) = NULL, @reason nvarchar(400) = NULL, @by nvarchar(400) = NULL
+-- SUPPORT-ACCESS-1 point 3 telemetry (1.2.48; Invardia ruling 2026-12-11: in-product, one narrow read procedure, the sitsupport
+-- schema DENY kept): the watcher's heartbeat field SupportSessions. EXACTLY six fields of at most 20 markers, newest first -
+-- openedUtc, untilUtc, closedUtc (NULL = still open or ended by itself: a marker closed by the expiry sweep), level, ticket,
+-- sessionId. No reason, no openedBy, no person. sessionId ONLY from a session_key that is exactly
+-- 'invardia:session:<lowercase guid>' (the session Invardia's record reported, opened by the updater); anything else - a
+-- queue ticket key, an upper-case guid, any other text - is NULL, never the raw key. EXECUTE for sit_watcher only.
+CREATE OR ALTER PROCEDURE sitsupport.usp_SupportSessions
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT TOP (20) added_utc AS openedUtc, expires_utc AS untilUtc,
+           CASE WHEN closed_how = N'expiry' THEN NULL ELSE closed_utc END AS closedUtc,
+           level, ticket,
+           CASE WHEN LEN(session_key) = 53 AND session_key COLLATE Latin1_General_BIN2 LIKE N'invardia:session:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]' COLLATE Latin1_General_BIN2
+                THEN SUBSTRING(session_key, 18, 36) ELSE NULL END AS sessionId
+    FROM sitsupport.support_grants
+    ORDER BY added_utc DESC, grant_id;
+END
+GO
+-- the support job's ONE write for a signed setting change (1.2.48, option B): called only after caj-sit-support verified the
+-- request in full (Test-SitSupportChangeSigned). Records the nonce + requestId in the ledger (a second use = 'replay') and the
+-- approval, in ONE transaction. It changes no setting itself; usp_SupportSetSetting consumes the approval.
+CREATE OR ALTER PROCEDURE sitsupport.usp_SupportApproveSetting @setting nvarchar(40), @valueSha256 char(64), @requestId uniqueidentifier, @nonce char(32),
+    @expiresUtc datetime2(3), @requestedBy nvarchar(200), @ticket nvarchar(40) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    IF @setting IS NULL OR @setting COLLATE Latin1_General_BIN2 NOT IN (N'alert-level-group', N'maintenance-window', N'holiday-calendar', N'number-format')
+       OR @valueSha256 IS NULL OR LEN(@valueSha256) <> 64 OR @valueSha256 COLLATE Latin1_General_BIN2 LIKE '%[^0-9a-f]%'
+       OR @requestId IS NULL OR @nonce IS NULL OR LEN(@nonce) <> 32 OR @nonce COLLATE Latin1_General_BIN2 LIKE '%[^0-9a-f]%'
+       OR @expiresUtc IS NULL OR @requestedBy IS NULL OR LEN(@requestedBy) < 3
+        THROW 50108, N'schema: a setting approval names a listed setting, the value''s SHA-256, requestId, nonce, expiresUtc and requestedBy', 1;
+    -- the ledger keeps a nonce at least 24 h past its expiry; an approval is useful for 15 minutes, kept 24 h
+    DELETE sitsupport.support_change_nonces WHERE expires_utc < DATEADD(HOUR, -24, SYSUTCDATETIME());
+    DELETE sitsupport.support_setting_approvals WHERE verified_utc < DATEADD(HOUR, -24, SYSUTCDATETIME());
+    BEGIN TRAN;
+    IF EXISTS (SELECT 1 FROM sitsupport.support_change_nonces WITH (UPDLOCK, HOLDLOCK) WHERE nonce = @nonce OR request_id = @requestId)
+        THROW 50107, N'replay: this signed request (its nonce or requestId) was used before - nothing approved', 1;
+    INSERT sitsupport.support_change_nonces (nonce, request_id, expires_utc, requested_by, ticket) VALUES (@nonce, @requestId, @expiresUtc, LEFT(@requestedBy, 200), @ticket);
+    INSERT sitsupport.support_setting_approvals (request_id, nonce, setting, value_sha256, expires_utc, requested_by, ticket) VALUES (@requestId, @nonce, @setting, @valueSha256, @expiresUtc, LEFT(@requestedBy, 200), @ticket);
+    COMMIT;
+    SELECT request_id AS requestId, setting, verified_utc AS verifiedUtc FROM sitsupport.support_setting_approvals WHERE request_id = @requestId;
+END
+GO
+CREATE OR ALTER PROCEDURE sitsupport.usp_SupportSetSetting @setting nvarchar(100), @value nvarchar(2000), @ticket nvarchar(100) = NULL, @reason nvarchar(400) = NULL, @by nvarchar(400) = NULL,
+    @requestId uniqueidentifier = NULL
 AS
 BEGIN
     SET NOCOUNT ON; SET XACT_ABORT ON;
@@ -419,13 +526,39 @@ BEGIN
     END
     -- SUPPORT-CHANGE-SIGNED-1 v1 (framework; owner decision 500b88c4, 2026-12-10, option A; SECURITY-BASELINE-1 v3 point 2,
     -- 1.2.47): this call is an APPLICATION change request - the Support app has no ID token, so its own token proves only
-    -- "the Support app called". It may change a setting only on Invardia's signature, verified by ScheduleIT itself, and the
-    -- signer is not live: so EVERY call that passed the checks above is refused here with the fixed reason code, audited, and
-    -- nothing is written or queued. (A request with a defect is refused by that defect first - nothing is written either way.)
-    -- The write path below stays for the verifier: when the support-change key is pinned, a signed request is checked here
-    -- and its nonce recorded in the SAME transaction as the change. The PowerShell twin of the text: Get-SitSupportUnsignedReason.
+    -- "the Support app called". It may change a setting only on Invardia's signature, verified by ScheduleIT's ENGINE itself -
+    -- and this path is a direct SQL call with no engine in front of it (a procedure cannot verify an RSA signature): so EVERY
+    -- call that passed the checks above is refused here with the fixed reason code, audited, and nothing is written or queued.
+    -- (A request with a defect is refused by that defect first - nothing is written either way.) The support-session OPEN is
+    -- verified since 1.2.48 (caj-sit-support); how a signed SETTING reaches an engine is open with Invardia. The write path
+    -- below stays for it. The PowerShell twin of the text: Get-SitSupportUnsignedReason.
+    -- 1.2.48 (Invardia 2026-12-11, option B, a STRICT consume): the call names the requestId of a signed setting request that
+    -- caj-sit-support VERIFIED in full and recorded in sitsupport.support_setting_approvals. Here, IN THIS CALL'S OWN
+    -- TRANSACTION (the one the write below commits in), exactly one unconsumed approval for this setting + the SHA-256 of
+    -- this exact @value (UTF-16LE, HASHBYTES) + requestId, verified less than 15 minutes ago, is marked consumed - else the
+    -- call is refused with the fixed reason code (the full reason in the audit row's Details), nothing written.
+    DECLARE @sigWhy nvarchar(200) = NULL, @vh char(64) = LOWER(CONVERT(char(64), HASHBYTES('SHA2_256', @value), 2)), @sigBy nvarchar(200) = NULL;
     IF @why IS NULL
-        SET @why = N'unsignedChange: an application change request needs Invardia''s signature (SUPPORT-CHANGE-SIGNED-1); the signer is not live';
+    BEGIN
+        IF @requestId IS NULL SET @sigWhy = N'no signed request is named (@requestId)';
+        ELSE
+        BEGIN
+            BEGIN TRAN;
+            UPDATE sitsupport.support_setting_approvals SET consumed_utc = SYSUTCDATETIME(), @sigBy = requested_by
+            WHERE request_id = @requestId AND setting = @setting COLLATE Latin1_General_BIN2 AND value_sha256 = @vh
+              AND consumed_utc IS NULL AND verified_utc > DATEADD(MINUTE, -15, SYSUTCDATETIME());
+            IF @@ROWCOUNT <> 1
+            BEGIN
+                ROLLBACK;
+                SET @sigWhy = CASE
+                    WHEN NOT EXISTS (SELECT 1 FROM sitsupport.support_setting_approvals WHERE request_id = @requestId) THEN N'no verified signed request with this requestId'
+                    WHEN EXISTS (SELECT 1 FROM sitsupport.support_setting_approvals WHERE request_id = @requestId AND consumed_utc IS NOT NULL) THEN N'replay: its verified request was used before'
+                    WHEN EXISTS (SELECT 1 FROM sitsupport.support_setting_approvals WHERE request_id = @requestId AND (setting <> @setting COLLATE Latin1_General_BIN2 OR value_sha256 <> @vh)) THEN N'the verified request is for another setting or value'
+                    ELSE N'the verified request is older than 15 minutes' END;
+            END
+        END
+        IF @sigWhy IS NOT NULL SET @why = N'unsignedChange: an application change request needs Invardia''s signature (SUPPORT-CHANGE-SIGNED-1)';
+    END
 
     DECLARE @actor nvarchar(200) = LEFT(COALESCE(@by, @gBy, USER_NAME(), N'Invardia support'), 200);
     IF @why IS NOT NULL
@@ -434,7 +567,7 @@ BEGIN
         -- held in a variable so it stays a string in the row)
         DECLARE @asked nvarchar(max) = (SELECT LEFT(@setting, 40) AS setting, JSON_QUERY(CASE WHEN ISJSON(@value) = 1 AND LEFT(LTRIM(@value), 1) = N'{' AND LEN(@value) <= 1000 THEN @value END) AS requested FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
         DECLARE @refusal nvarchar(max) = (SELECT N'support.setting' AS Action, @actor AS Actor, N'api' AS ActorSource, CASE WHEN @name IS NULL THEN @target ELSE N'setting|' + @name END AS Target,
-            CONCAT(N'support change refused: ', LEFT(@setting, 40), CASE WHEN @ticket IS NOT NULL THEN N' (ticket ' + LEFT(@ticket, 40) + N')' ELSE N'' END) AS Details,
+            CONCAT(N'support change refused: ', LEFT(@setting, 40), CASE WHEN @ticket IS NOT NULL THEN N' (ticket ' + LEFT(@ticket, 40) + N')' ELSE N'' END, CASE WHEN @sigWhy IS NOT NULL THEN N' - ' + @sigWhy ELSE N'' END) AS Details,
             LEFT(@reason, 400) AS Reason, N'refused' AS Outcome, @why AS Error, CAST(0 AS bit) AS WhatIf, @asked AS AfterJson, @rid AS CorrelationId,
             CONVERT(nvarchar(30), @now, 127) + N'Z' AS AtUtc FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
         INSERT sit.audit (PartitionKey, RowKey, Doc) VALUES (FORMAT(@now, 'yyyyMM'), FORMAT(@now, 'yyyyMMddHHmmssfff') + N'-' + @rid, @refusal);
@@ -442,11 +575,13 @@ BEGIN
     END
     -- the change and its audit row in ONE transaction
     DECLARE @ok nvarchar(max) = (SELECT N'support.setting' AS Action, @actor AS Actor, N'api' AS ActorSource, CASE WHEN @name IS NULL THEN @target ELSE N'setting|' + @name END AS Target,
-        CONCAT(N'support change (ticket ', @ticket, N'): ', @details, CASE WHEN @host IS NOT NULL THEN N' - queued for the agent of ' + @host ELSE N'' END) AS Details,
+        CONCAT(N'support change (ticket ', @ticket, N'): ', @details, CASE WHEN @host IS NOT NULL THEN N' - queued for the agent of ' + @host ELSE N'' END,
+               N' - signed request ', CONVERT(nvarchar(36), @requestId), N' for ', @sigBy) AS Details,
         @reason AS Reason, N'ok' AS Outcome, CAST(0 AS bit) AS WhatIf, @before AS BeforeJson, @after AS AfterJson, @rid AS CorrelationId,
         CONVERT(nvarchar(30), @now, 127) + N'Z' AS AtUtc FOR JSON PATH, WITHOUT_ARRAY_WRAPPER);
     DECLARE @setBy nvarchar(200) = LEFT(CONCAT(@actor, N' (Invardia support, ticket ', @ticket, N')'), 200);
-    BEGIN TRAN;
+    -- the transaction is the one the approval was consumed in (opened above): consume + write + audit commit together
+    IF @@TRANCOUNT <> 1 THROW 50132, N'the setting write runs only in the transaction that consumed its verified request', 1;
     IF @name IS NOT NULL
     BEGIN
         -- the row the portal's save writes (web/src/Store.cs SetSetting)
@@ -483,10 +618,12 @@ GO
 GRANT EXECUTE ON sitsupport.usp_SupportLevel TO sit_support;
 GRANT EXECUTE ON sitsupport.usp_SupportOpen TO sit_support;
 GRANT EXECUTE ON sitsupport.usp_SupportClose TO sit_support;
+GRANT EXECUTE ON sitsupport.usp_SupportApproveSetting TO sit_support;   -- 1.2.48 option B: the job's approval of a VERIFIED signed setting change
 GRANT EXECUTE ON sitsupport.usp_SupportConsent TO sit_updater;
 GRANT EXECUTE ON sitsupport.usp_SupportOpen TO sit_updater;
 GRANT EXECUTE ON sitsupport.usp_SupportClose TO sit_updater;
 GRANT EXECUTE ON sitsupport.usp_SupportClose TO sit_watcher;
+GRANT EXECUTE ON sitsupport.usp_SupportSessions TO sit_watcher;   -- 1.2.48: SUPPORT-ACCESS-1 point 3 telemetry (SupportSessions + sessionId); Invardia ruling 2026-12-11: in-product, one narrow read procedure, the sitsupport schema DENY kept
 GRANT INSERT ON sit.audit TO sit_support;
 GRANT SELECT, INSERT, UPDATE ON sit.runs TO sit_support;   -- its own run record (the cloud runner), as every job
 GRANT SELECT ON sit.config TO sit_support;

@@ -184,6 +184,11 @@ function New-SitRunningImages {
         $i.readUtc = $t.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
         if ($v -and "$($v.image)" -match '^[a-z0-9][a-z0-9._/-]{0,150}(:[A-Za-z0-9._-]{1,128})?$') { $i.baseRepo = "mcr.microsoft.com/$($v.image)" }
         if ($baseOk) { $i.baseDigest = $base }
+        # RING0-REAL-IMAGES-1 (c) (1.2.48; Invardia 1.0.1765: runningImages[].commit, 7-40 lower-case hex, soft): the commit the
+        # running image was BUILT from = its tag's commit (an image patch's '-p<yyyyMMddHHmm>' keeps it; a '-dirty' / timestamp
+        # tag names none and the key is left out, never guessed)
+        $tc = ("$(& $g 'tag')" -split '-p\d{12}$')[0]
+        if ($tc -cmatch '^[0-9a-f]{7,40}$') { $i.commit = $tc }
         $i
     }
     @($items | Select-Object -First 40)

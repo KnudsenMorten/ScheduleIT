@@ -1,5 +1,5 @@
 # Install-SitAgent.ps1 - installs the ScheduleIT agent on a server and enrolls it
-# Version: 1.1.8 (2026-12-08)
+# Version: 1.1.9 (2026-12-11)
 # Latest:  https://invardia.com/support/sit/Install-SitAgent.ps1
 #Requires -Version 7.5
 #Requires -RunAsAdministrator
@@ -231,6 +231,9 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 $zip = Join-Path $tmp 'agent.zip'
 $r = Invoke-WebRequest -Uri "$Portal/api/agent/package$(if ($Channel -eq 'canary') { '?channel=canary' })" -Headers $api -OutFile $zip -PassThru
 $ver = "$($r.Headers['X-Sit-Version'])"; $seq = $null
+# a launcher says WHAT it downloaded and FROM WHERE (1.1.9): the address, the version and the archive's SHA-256 - printed
+# once the hash is checked against a value NOT taken from the download (the signed manifest, or the published hash)
+$dlFrom = "$Portal/api/agent/package$(if ($Channel -eq 'canary') { '?channel=canary' })"; $dlHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
 if ("$($r.Headers['X-Sit-Format'])" -eq 'signed') {
     # an Invardia-signed release (1.1.4): the archive's manifest is checked with Invardia's update key PINNED here, then the
     # archive's SHA-256 and size, and the agent comes from INSIDE the archive - never from an unsigned file
@@ -255,6 +258,7 @@ if ("$($r.Headers['X-Sit-Format'])" -eq 'signed') {
     $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
     if (-not $want -or $got -ne $want) { throw "package hash $got is not the published $want - not installing" }
 }
+Write-Host "    downloaded the agent package $ver from $dlFrom - SHA-256 $dlHash $(if ($null -ne $seq) { '(the hash in Invardia''s signed manifest, checked with the update key built into this script)' } else { '(UNSIGNED, -AllowUnsigned: only the hash the portal published)' })"
 Expand-SitAgentZip -Path $zip -DestinationPath $InstallRoot   # no entry outside the install folder (1.1.8)
 Set-Content -LiteralPath (Join-Path $InstallRoot 'VERSION') -Value $ver
 Set-Content -LiteralPath (Join-Path $InstallRoot 'PACKAGE.sha256') -Value $want   # the installed package, in the heartbeat (the canary gate compares it)

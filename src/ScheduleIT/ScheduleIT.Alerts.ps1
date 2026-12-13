@@ -140,7 +140,7 @@ function Step-SitOpenAlerts {
                 FirstUtc = $NowUtc; LastSeenUtc = $NowUtc; Count = $(if ($cnt) { $cnt } else { 1 }); Mails = 0; LastMailUtc = $null }
             $out.Add([pscustomobject]@{ Key = $key; Action = 'new'; Problem = $p; Row = $row }); continue
         }
-        $row = [ordered]@{}; foreach ($n in 'PartitionKey', 'RowKey', 'Kind', 'Subject', 'JobId', 'Group', 'Variant', 'Event', 'Class', 'State', 'FirstUtc', 'LastSeenUtc', 'Count', 'Mails', 'LastMailUtc') { $row[$n] = & $get $old $n }
+        $row = [ordered]@{}; foreach ($n in 'PartitionKey', 'RowKey', 'Kind', 'Subject', 'JobId', 'Group', 'Variant', 'Event', 'Class', 'State', 'FirstUtc', 'LastSeenUtc', 'Count', 'Mails', 'LastMailUtc', 'Incident') { $row[$n] = & $get $old $n }
         $row.PartitionKey = 'open'; $row.RowKey = $key
         $row.Subject = "$($p.Subject)"; $row.Kind = "$($p.Kind)"; $row.Class = Get-SitAlertClass "$($p.Kind)"; $row.LastSeenUtc = $NowUtc
         $row.Count = if ($cnt) { $cnt } else { [int](& $get $old 'Count') + 1 }
@@ -156,7 +156,7 @@ function Step-SitOpenAlerts {
         if ($seenNow.ContainsKey($key)) { continue }
         $old = $rows[$key]; $state = "$(& $get $old 'State')"
         if ($state -in 'resolved', 'closed') { continue }
-        $row = [ordered]@{}; foreach ($n in 'PartitionKey', 'RowKey', 'Kind', 'Subject', 'JobId', 'Group', 'Variant', 'Event', 'Class', 'State', 'FirstUtc', 'LastSeenUtc', 'Count', 'Mails', 'LastMailUtc') { $row[$n] = & $get $old $n }
+        $row = [ordered]@{}; foreach ($n in 'PartitionKey', 'RowKey', 'Kind', 'Subject', 'JobId', 'Group', 'Variant', 'Event', 'Class', 'State', 'FirstUtc', 'LastSeenUtc', 'Count', 'Mails', 'LastMailUtc', 'Incident') { $row[$n] = & $get $old $n }
         $isEvent = [bool](& $get $old 'Event') -and "$(& $get $old 'Event')" -ne 'False'
         $first = ConvertTo-SitUtc (& $get $old 'FirstUtc')
         $act = if ($key -in $Quiet) { 'closed' }
@@ -610,9 +610,11 @@ function New-SitAlertMail {
        next step with its button. -Problem: { Kind; Subject (the short what); What; Cause; Done; Next; Link; LinkText; Extra
        (HTML that is already safe, e.g. the run's log) }. -MailAction new | remind | resolved; -Row = the open row (Count,
        FirstUtc) for a reminder or a resolution. Returns { Kind (for Format-SitMail); What (the subject's what); Body (HTML);
-       Type }. The HTML declares UTF-8 (MAIL-UTF8-1). Pure. #>
+       Type }. The HTML declares UTF-8 (MAIL-UTF8-1). Pure.
+       -InvardiaLink (UPLINK-CAUSES, 1.2.48): the customer's environment page in Invardia's portal (Get-SitInvardiaEnvironmentLink)
+       - ONE line under the ScheduleIT button (New-SitInvardiaLinkLine); '' = no line. The ScheduleIT button stays. #>
     param([Parameter(Mandatory)]$Problem, [ValidateSet('new', 'remind', 'resolved')][string]$MailAction = 'new', $Row = $null,
-          [datetime]$NowUtc = [datetime]::UtcNow, [string]$TimeZone = 'Europe/Copenhagen')
+          [datetime]$NowUtc = [datetime]::UtcNow, [string]$TimeZone = 'Europe/Copenhagen', [AllowEmptyString()][string]$InvardiaLink = '')
     $e = { param($s) [Net.WebUtility]::HtmlEncode("$s") }
     $tz = try { [TimeZoneInfo]::FindSystemTimeZoneById($TimeZone) } catch { [TimeZoneInfo]::Utc }
     $loc = { param($u) if ($u) { [TimeZoneInfo]::ConvertTimeFromUtc((ConvertTo-SitUtc $u), $tz).ToString('yyyy-MM-dd HH:mm') } else { '' } }
@@ -633,6 +635,7 @@ function New-SitAlertMail {
     }
     $sec = { param($t, $v) if ("$v".Trim()) { "<h4 style=""margin:12px 0 4px 0"">$(& $e $t)</h4><p style=""margin:0"">$(& $e $v)</p>" } else { '' } }
     $button = New-SitMailButton -Url "$($Problem.Link)" -Text $(if ("$($Problem.LinkText)") { "$($Problem.LinkText)" } else { 'Open in ScheduleIT' })
+    $button += New-SitInvardiaLinkLine -Url $InvardiaLink   # UPLINK-CAUSES: + the Invardia environment page, under our own button
     $body = if ($MailAction -eq 'resolved') {
         (& $sec 'What happened' $lead) + (& $sec 'What ScheduleIT did' 'It closed the alert. If the problem comes back, you get a new mail.') + (& $sec 'Next step' 'Nothing to do.') + $button
     } else {
@@ -762,4 +765,105 @@ function Test-SitPendingDue {
     param($State = $null, [datetime]$NowUtc = [datetime]::UtcNow)
     if (-not $State -or -not $State.NextUtc) { return $true }
     (ConvertTo-SitUtc $State.NextUtc) -le $NowUtc
+}
+
+# ---- ALERT-INCIDENT-GROUP (1.2.48; Invardia 2026-12-10 after the 31-mail flood of the 1.2.47 ring 0 deploy) ---------------
+# An incident that breaks many jobs at once (a deploy, one shared cause) sends ONE alert mail naming the jobs and their count,
+# not one per job; every job's own alert row and record stay (ALERT-MAIL-1 point 4: never silent). New FAILED alerts of one
+# watcher cycle are grouped by their CAUSE (Get-SitIncidentCause: the error code + the error text with what differs per job
+# taken out) when at least $SitIncidentMinJobs share it; a cause already mailed as an incident in the last
+# $SitIncidentWindowMinutes takes later jobs in without another mail (the alerts row uplink / incident|<id>); the jobs of one
+# incident that recover in a cycle get ONE resolved mail. Different recipients never share a mail (Group-SitIncidentSends).
+$script:SitIncidentMinJobs = 3
+$script:SitIncidentWindowMinutes = 60
+function Get-SitIncidentCause {
+    <# Pure. The shared-cause signature of a failed run (-Run, its row): { Id (16 hex of SHA-256); Code (Get-SitRunCodeClass,
+       '' none); Text (the deciding error line - ErrorDetail, else Message - redacted, with the job's id / name, GUIDs, times
+       and long numbers / hex ids taken out, lower case, at most 160 characters); Shown (the redacted line as a person reads
+       it, at most 300) }. $null when the run has neither a code nor a text. #>
+    param([Parameter(Mandatory)]$Run)
+    $g = { param($k) if ($Run -is [System.Collections.IDictionary]) { $Run[$k] } elseif ($Run.PSObject.Properties[$k]) { $Run.$k } }
+    $cc = try { Get-SitRunCodeClass -Run ([pscustomobject]@{ Status = "$(& $g 'Status')"; FailKind = "$(& $g 'FailKind')"; StopKind = "$(& $g 'StopKind')" }) } catch { $null }
+    $raw = "$(& $g 'ErrorDetail')"; if (-not $raw.Trim()) { $raw = "$(& $g 'Message')" }
+    $raw = ConvertTo-SitRedactedText (($raw -split "`n")[0])
+    $shown = ($raw -replace '\s+', ' ').Trim(); if ($shown.Length -gt 300) { $shown = $shown.Substring(0, 300) }
+    $t = $shown
+    foreach ($w in @("$(& $g 'JobId')", "$(& $g 'JobName')") | Where-Object { $_.Trim().Length -ge 3 } | Sort-Object Length -Descending) { $t = $t -ireplace [regex]::Escape($w.Trim()), '<job>' }
+    $t = $t -replace '(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', '<id>'
+    $t = $t -replace '\b\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?Z?)?\b', '<time>'
+    $t = $t -replace '\b\d{1,2}:\d{2}(:\d{2})?\b', '<time>'
+    $t = $t -replace '(?i)\b(?=[0-9a-f]*\d)[0-9a-f]{12,}\b', '<hex>'
+    $t = $t -replace '\d{5,}', '#'
+    $t = ($t -replace '\s+', ' ').Trim().ToLowerInvariant()
+    if ($t.Length -gt 160) { $t = $t.Substring(0, 160) }
+    $code = if ($cc) { "$($cc.Code)" } else { '' }
+    if (-not $code -and -not $t) { return $null }
+    $id = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$code|$t"))).Substring(0, 16).ToLowerInvariant()
+    [pscustomobject]@{ Id = $id; Code = $code; Text = $t; Shown = $shown }
+}
+function Get-SitIncidentPlan {
+    <# Pure. Which alert decisions of this watcher cycle are part of an incident. -Items: one per decision { Key; Kind; Action
+       (the decision's); CauseId (Get-SitIncidentCause's Id of a FAILED alert, '' none); Incident (the open row's incident id,
+       '' none) }; -Incidents: the incident rows (RowKey incident|<id>, MailedUtc). Returns a hashtable Key -> { Id; Mode }:
+         mail      a NEW FAILED alert whose cause >= -MinJobs new FAILED alerts of this cycle share: ONE mail for them all
+         joined    a NEW FAILED alert whose cause was mailed as an incident in the last -WindowMinutes: recorded, no new mail
+         resolved  a resolved alert whose open row names an incident: ONE resolved mail per incident
+         remind    a reminder of an alert whose open row names an incident: ONE reminder per incident
+       An alert not in the plan is mailed on its own, as before. #>
+    param([object[]]$Items = @(), [object[]]$Incidents = @(), [datetime]$NowUtc = [datetime]::UtcNow,
+        [int]$MinJobs = $script:SitIncidentMinJobs, [int]$WindowMinutes = $script:SitIncidentWindowMinutes)
+    $get = { param($o, $k) if ($null -eq $o) { $null } elseif ($o -is [System.Collections.IDictionary]) { $o[$k] } elseif ($o.PSObject.Properties[$k]) { $o.$k } }
+    $recent = @{}
+    foreach ($i in @($Incidents | Where-Object { $_ })) {
+        $rk = "$(& $get $i 'RowKey')"; if ($rk -notmatch '^incident\|([0-9a-f]{16})$') { continue }
+        $iid = $Matches[1]
+        $m = & $get $i 'MailedUtc'; if (-not $m) { continue }
+        $mu = ConvertTo-SitUtc $m
+        if ($mu -and ($NowUtc - $mu).TotalMinutes -le $WindowMinutes -and ($NowUtc - $mu).TotalMinutes -ge -5) { $recent[$iid] = $true }
+    }
+    $plan = @{}
+    $new = @($Items | Where-Object { $_ -and "$(& $get $_ 'Kind')" -eq 'FAILED' -and "$(& $get $_ 'Action')" -eq 'new' -and "$(& $get $_ 'CauseId')" })
+    foreach ($grp in ($new | Group-Object { "$(& $get $_ 'CauseId')" })) {
+        $mode = if ($recent.ContainsKey($grp.Name)) { 'joined' } elseif ($grp.Count -ge $MinJobs) { 'mail' } else { $null }
+        if ($mode) { foreach ($x in $grp.Group) { $plan["$(& $get $x 'Key')"] = [pscustomobject]@{ Id = $grp.Name; Mode = $mode } } }
+    }
+    # an incident's jobs: their recovery = ONE resolved mail, their daily reminder = ONE reminder (never one per job)
+    foreach ($x in @($Items | Where-Object { $_ -and "$(& $get $_ 'Action')" -in 'resolved', 'remind' -and "$(& $get $_ 'Incident')" -match '^[0-9a-f]{16}$' })) {
+        $plan["$(& $get $x 'Key')"] = [pscustomobject]@{ Id = "$(& $get $x 'Incident')"; Mode = "$(& $get $x 'Action')" }
+    }
+    $plan
+}
+function Group-SitIncidentSends {
+    <# Pure. The mails of this cycle's incidents: the deferred alerts (-Members, each { Key; Id; Mode; Rcpt (its recipients) })
+       grouped by incident, mode and the SAME recipient list (a job's own recipients never see another's) - one group = ONE
+       mail. Returns @({ Id; Mode; Rcpt; Members }). #>
+    param([object[]]$Members = @())
+    @(foreach ($grp in (@($Members | Where-Object { $_ }) | Group-Object { "$($_.Id)|$($_.Mode)|$((@($_.Rcpt) | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object -Unique) -join ',')" })) {
+        $f = $grp.Group[0]
+        [pscustomobject]@{ Id = "$($f.Id)"; Mode = "$($f.Mode)"; Rcpt = @($f.Rcpt); Members = @($grp.Group) }
+    })
+}
+function New-SitIncidentMail {
+    <# Pure. The ONE mail of an incident (ALERT-MAIL-1 point 1 shape, through New-SitAlertMail): -Jobs = the job ids, -Cause =
+       the shared error line as a person reads it (Get-SitIncidentCause's Shown), -Code = its error code, -MailAction new |
+       resolved, -FirstUtc = when the incident began. Returns New-SitAlertMail's { Kind; What; Body; Type }. #>
+    param([Parameter(Mandatory)][string[]]$Jobs, [AllowEmptyString()][string]$Cause = '', [AllowEmptyString()][string]$Code = '',
+        [ValidateSet('new', 'remind', 'resolved')][string]$MailAction = 'new', [AllowEmptyString()][string]$PortalUrl = '', $FirstUtc = $null, [datetime]$NowUtc = [datetime]::UtcNow,
+        [AllowEmptyString()][string]$InvardiaLink = '')   # UPLINK-CAUSES (1.2.48): the Invardia environment page line, as New-SitAlertMail
+    $e = { param($s) [Net.WebUtility]::HtmlEncode("$s") }
+    $j = @($Jobs | Where-Object { "$_".Trim() } | Sort-Object -Unique)
+    $n = $j.Count
+    $names = if ($n -le 8) { $j -join ', ' } else { "$(($j | Select-Object -First 8) -join ', ') and $($n - 8) more" }
+    $list = "<h4 style=""margin:12px 0 4px 0"">The jobs ($n)</h4><ul style=""margin:0"">" + (($j | ForEach-Object { "<li>$(& $e $_)</li>" }) -join '') + '</ul>'
+    $prob = if ($MailAction -eq 'resolved') {
+        @{ Kind = 'FAILED'; Subject = "$n jobs of one incident recovered: $names"; Link = (Get-SitViewLink -PortalUrl $PortalUrl -View health); LinkText = 'Open Health in ScheduleIT' }
+    } else {
+        @{ Kind = 'FAILED'; Subject = "$n jobs failed with the same cause$(if ($Code) { " ($Code)" }): $names"
+           What = "$n jobs failed at once with the same error - one incident, not $n separate problems: $names."
+           Cause = $(if ("$Cause".Trim()) { "The same error in every one of them: $Cause" } else { 'The same error code in every one of them.' })
+           Done = 'ScheduleIT sends this ONE mail for the incident instead of one per job; each job''s failure is still recorded on its own (Health > Alerts). Jobs that fail with the same cause within the next hour join this incident without another mail, and you get one mail when they recover.'
+           Next = 'Fix the shared cause first - often a change made just before (a deploy, a right, a network or platform change) - then run one of the jobs again; the others recover on their next run.'
+           Link = (Get-SitViewLink -PortalUrl $PortalUrl -View health); LinkText = 'Open Health in ScheduleIT'; Extra = $list }
+    }
+    New-SitAlertMail -Problem $prob -MailAction $MailAction -Row @{ Count = $n; FirstUtc = $FirstUtc } -NowUtc $NowUtc -InvardiaLink $InvardiaLink
 }

@@ -129,6 +129,8 @@ function New-SitRunLimitState {
         default { '' }
     }
     [ordered]@{ state = $state; message = $msg; limitSec = $script:SitJobRunLimitSec
+        # the declared exception list (framework JOB-RUN-LIMIT, clarified 2026-12-12): what the run-limits control counts as ok
+        exceptions = @(Get-SitJobRunLimitExceptions | ForEach-Object { [ordered]@{ kind = "$($_.Kind)"; scope = "$($_.Scope)"; limitSec = [int]$_.ReplicaTimeout; reason = "$($_.Reason)" } })
         jobs = @($Result.Results | ForEach-Object { [ordered]@{ job = "$($_.Job)"; action = "$($_.Action)" } })
         atUtc = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
 }

@@ -49,7 +49,9 @@ for ($round = 0; $round -lt 10; $round++) {
 
 # 2. the queued cloud commands, claimed one by one
 $list = Read-SitJobListBlob -Account $acct -Auth $auth -AsHashtable
-$n = Invoke-SitCloudCommand -Account $acct -ResourceGroupId $rgId -JobList $list -Worker 'caj-sit-commands' -Auth $auth
+# QUEUE-START-1 (owner decision d9d532f5; 1.2.48): the jobs of another identity this engine starts ONLY through their own
+# queue (the deploy's SIT_QUEUE_START; empty = none, every job as before)
+$n = Invoke-SitCloudCommand -Account $acct -ResourceGroupId $rgId -JobList $list -Worker 'caj-sit-commands' -Auth $auth -QueueStartJobs (ConvertFrom-SitQueueStartList "$env:SIT_QUEUE_START")
 Write-SitLog "woken by $woken message(s); $n cloud command(s) carried out" OK
 
 # 3. script packages (part 2c): every saved version still Pending is validated once; the portal wakes this job on save

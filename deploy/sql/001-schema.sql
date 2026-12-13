@@ -382,7 +382,7 @@ GO
 -- app's availability (WebAppAlwaysOn, framework WEBAPP-ONDEMAND-1), applied by the install's deploy.
 IF OBJECT_ID('sit.settings') IS NULL
     CREATE TABLE sit.settings (
-        Name    nvarchar(64)  NOT NULL CONSTRAINT PK_settings PRIMARY KEY CONSTRAINT CK_settings_Name CHECK (Name IN (N'WebAppAlwaysOn', N'AlertFrom', N'AlertTo', N'GetStartedOpen', N'PeopleSearch', N'MailScopeProbe', N'NumberFormatDefault', N'AlertLevel')),
+        Name    nvarchar(64)  NOT NULL CONSTRAINT PK_settings PRIMARY KEY CONSTRAINT CK_settings_Name CHECK (Name IN (N'WebAppAlwaysOn', N'AlertFrom', N'AlertTo', N'GetStartedOpen', N'PeopleSearch', N'MailScopeProbe', N'LicenceRequestAgain', N'NumberFormatDefault', N'AlertLevel')),
         Value   nvarchar(400) NOT NULL,
         SetBy   nvarchar(200) NOT NULL,
         SetUtc  datetime2(3)  NOT NULL CONSTRAINT DF_settings_SetUtc DEFAULT SYSUTCDATETIME());
@@ -398,15 +398,18 @@ GO
 -- install holds is in the new list, so WITH NOCHECK keeps nothing the check would refuse.
 -- 1.2.22 (framework ALERT-MAIL-1): AlertLevel, the alert level the portal's Settings card saves (Critical only / Standard /
 -- Everything, per job group too); the watcher reads it with its SELECT. The same step adds it to an install from 1.2.18-1.2.21.
-IF OBJECT_ID('sit.CK_settings_Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_settings_Name' AND definition LIKE N'%NumberFormatDefault%' AND definition LIKE N'%AlertLevel%')
+-- 1.2.48 (framework LICENCE-REQUEST, CONF-GAPS-1211 (e)): LicenceRequestAgain, a PERSON's new licence request after Invardia
+-- rejected one (its SetUtc + SetBy; written by the Invardia Support app on the customer's request). The updater reads it with
+-- its SELECT; a rejection is never asked again by time alone. The same step adds it to an install from 1.2.18-1.2.47.
+IF OBJECT_ID('sit.CK_settings_Name') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_settings_Name' AND definition LIKE N'%NumberFormatDefault%' AND definition LIKE N'%AlertLevel%' AND definition LIKE N'%LicenceRequestAgain%')
 BEGIN
     SET XACT_ABORT ON;
     BEGIN TRANSACTION;
     ALTER TABLE sit.settings DROP CONSTRAINT CK_settings_Name;
     IF HAS_PERMS_BY_NAME(N'sit.settings', N'OBJECT', N'SELECT') = 1
-        ALTER TABLE sit.settings WITH CHECK ADD CONSTRAINT CK_settings_Name CHECK (Name IN (N'WebAppAlwaysOn', N'AlertFrom', N'AlertTo', N'GetStartedOpen', N'PeopleSearch', N'MailScopeProbe', N'NumberFormatDefault', N'AlertLevel'));
+        ALTER TABLE sit.settings WITH CHECK ADD CONSTRAINT CK_settings_Name CHECK (Name IN (N'WebAppAlwaysOn', N'AlertFrom', N'AlertTo', N'GetStartedOpen', N'PeopleSearch', N'MailScopeProbe', N'LicenceRequestAgain', N'NumberFormatDefault', N'AlertLevel'));
     ELSE
-        ALTER TABLE sit.settings WITH NOCHECK ADD CONSTRAINT CK_settings_Name CHECK (Name IN (N'WebAppAlwaysOn', N'AlertFrom', N'AlertTo', N'GetStartedOpen', N'PeopleSearch', N'MailScopeProbe', N'NumberFormatDefault', N'AlertLevel'));
+        ALTER TABLE sit.settings WITH NOCHECK ADD CONSTRAINT CK_settings_Name CHECK (Name IN (N'WebAppAlwaysOn', N'AlertFrom', N'AlertTo', N'GetStartedOpen', N'PeopleSearch', N'MailScopeProbe', N'LicenceRequestAgain', N'NumberFormatDefault', N'AlertLevel'));
     COMMIT TRANSACTION;
 END
 GO

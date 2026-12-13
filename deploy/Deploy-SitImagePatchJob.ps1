@@ -64,7 +64,12 @@ $auth = (Get-SitInstallAuth -Profile $inst -Reason $Reason).Auth
 
 # the code the image carries: a vendor tree's COMMITTED code (the tag is the commit), or a verified release package's files
 $pkg = Get-SitPackageInfo -Repo $repo
-if (-not $pkg -and (git -C $repo status --porcelain deploy/image-patch src/ScheduleIT.Common)) { throw 'deploy/image-patch or src/ScheduleIT.Common has uncommitted changes - commit first (the tag is the commit)' }
+# 1.2.47 review A-L1 (1.2.48): every input of the image is checked - VERSION too (the job reports it) - and a git that cannot
+# answer stops too: the image is built from the COMMITTED HEAD tree (git archive below), so the tag is HEAD only when clean
+if (-not $pkg) {
+    $dirty = @(git -C $repo status --porcelain -- deploy/image-patch src/ScheduleIT.Common VERSION); if ($LASTEXITCODE) { throw 'git status failed - the tag cannot be proven to be the commit' }
+    if ($dirty.Count) { throw "deploy/image-patch, src/ScheduleIT.Common or VERSION has uncommitted changes ($(@($dirty | Select-Object -First 3) -join '; ')) - commit first (the tag is the commit)" }
+}
 if (-not $Tag) { $Tag = if ($pkg) { "$($pkg.commit)".Substring(0, [math]::Min(12, "$($pkg.commit)".Length)) } else { git -C $repo rev-parse --short HEAD } }
 $image = "$($base.registry)/sit-imagepatch:$Tag"
 if (-not $SkipBuild) {

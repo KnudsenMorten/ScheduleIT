@@ -42,6 +42,32 @@ if ($env:SIT_RUN_PARAMS) { $rec.Params = $env:SIT_RUN_PARAMS }   # the run's par
 # ADMIN-UX-1 phase 4 on the shared runner: History marks a dry run and an author's test run (never SIT_DRYRUN here)
 if ($claim -and $env:SIT_RUN_DRYRUN -eq '1') { $rec.DryRun = $true }
 if ($claim -and $env:SIT_TEST_PACKAGE) { $rec.Test = $true; $rec.TestPackage = "$env:SIT_TEST_PACKAGE"; $rec.TestVersion = "$env:SIT_TEST_VERSION" }
+# QUEUE-START-1 (owner decision d9d532f5 "A) Queue start"; 1.2.48): a job started through its OWN queue (SIT_START_QUEUE, set by
+# the deploy only for such a job) takes ONE message off it FIRST and checks it with the image's own code
+# (Test-SitQueueStartMessage: the schema, THIS job's name, the allowed fields, size and age). The message is deleted whatever
+# the verdict; a refused one is recorded as a Refused run and nothing runs; no message = nothing to do (no record).
+$qsRefused = ''; $qsClaim = $false
+if ($env:SIT_START_QUEUE) {
+    Import-Module /app/ScheduleIT/ScheduleIT.psm1 -Force
+    $qsJob = @(Get-SitQueueStartJobs | Where-Object { (Get-SitQueueStartQueue $_) -ceq "$env:SIT_START_QUEUE" })[0]
+    if (-not $qsJob) { $qsRefused = "SIT_START_QUEUE '$env:SIT_START_QUEUE' is not the queue of a job started through a queue" }
+    else {
+        $qm = Receive-SitQueueMessage -Account $acct -Queue $env:SIT_START_QUEUE -VisibilitySec (($timeout + 5) * 60) -Auth $auth
+        if (-not $qm) { [Console]::Out.WriteLine("[scheduleit] $jobId woken with no start message on $env:SIT_START_QUEUE - nothing run"); exit 0 }
+        Remove-SitQueueMessage -Account $acct -Queue $env:SIT_START_QUEUE -Message $qm -Auth $auth
+        $qv = Test-SitQueueStartMessage -Text $qm.Text -ContainerJob $qsJob -JobId $jobId
+        if (-not $qv.Ok) { $qsRefused = "start message refused: $($qv.Reason)" }
+        else {
+            $runId = $qv.RunId; $logBlob = "$jobId/$runId.log"
+            $rec.RowKey = $runId; $rec.PartitionKey = $runId.Substring(0, 8); $rec.LogBlob = $logBlob; $rec.Trigger = $qv.Trigger; $rec.TriggeredBy = $qv.TriggeredBy
+            # EVERY start message's run record is INSERTED first (below), never replaced: a second message of the same scheduled
+            # slot, or a manual / rerun / chain message that reuses a run id, finds it and runs nothing (exit 75) - a run's
+            # history is never rewritten by a later message (1.2.48 review A L5; the scheduled claim: owner decision f750ea9c)
+            $qsClaim = $true
+            if ($qv.Trigger -ceq 'schedule') { $rec.ScheduledUtc = $qv.AtUtc }
+        }
+    }
+}
 # Day partition = the Europe/Copenhagen date, the same as the local runner (one board for both).
 $script:ok = $true; $script:created = $false
 function Sync {
@@ -63,6 +89,13 @@ function Out([string]$l) { [Console]::Out.WriteLine($l); $pending.Add($l); $rec.
 function Get-StartFailKind([string]$why) { if (Test-SitPlatform5xx $why) { 'platform-5xx' } else { 'platform' } }
 
 Out ('[{0}] [INFO] [scheduleit] run {1} of {2} on {3} ({4})' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $runId, $jobId, $exec, $rec.Trigger)
+# QUEUE-START-1: a refused start message is never run - its record (Refused, sit-run-0002) is the audit of the refusal
+if ($qsRefused) {
+    Out ('[{0}] [ERROR] [scheduleit] {1} - not run' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $qsRefused)
+    $rec.Trigger = 'manual'; $rec.TriggeredBy = "start queue $env:SIT_START_QUEUE (refused)"
+    $rec.Status = 'Refused'; $rec.ExitCode = 2; $rec.EndUtc = [datetime]::UtcNow; $rec.DurationSec = [int]((Get-Date) - $start).TotalSeconds; $rec.CurrentTask = ''
+    $rec.Message = $qsRefused; $rec.ErrorDetail = $qsRefused; $script:ok = $true; Sync; exit 2
+}
 # the job CODE comes from the released cloud package (releases/cloud-latest.json -> cloud-<version>.zip, SHA-256 checked),
 # so a changed cloud script needs no image build (owner 2026-11-19: "i dont have to rebuild the image when changing").
 # The image keeps only the runner (owner 2026-11-29: "we dont keep scripts in the image"): no verified release -> the run fails.
@@ -124,7 +157,7 @@ if ($rec.Trigger -eq 'schedule' -and -not $claim -and $jobId -notin 'sit-watcher
     }
 }
 # the shared runner's claim: the run record is INSERTED, never replaced - a second run of the same planned slot stops here
-if ($claim) {
+if ($claim -or $qsClaim) {   # QUEUE-START-1: a scheduled start message claims its slot the same way (its run id is the one (job, start) gives)
     if (-not (Get-Command Add-SitTableEntity -ErrorAction SilentlyContinue)) { Import-Module (Join-Path $root 'ScheduleIT/ScheduleIT.psm1') -Force }
     $first = [ordered]@{}; foreach ($k in $rec.Keys) { $first[$k] = $rec[$k] }
     if (-not (Add-SitTableEntity -Account $acct -Table runs -Entity $first -Auth $auth)) {

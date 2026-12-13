@@ -21,14 +21,18 @@
 #     updater, from what still carries it, with the rights it already holds (Remove-SitTrustPartLayer; no right is removed):
 #     with the setup script's removal marker sit-customer-trust-removed (v5 point 16) that is a readable off; without it the
 #     secret was deleted outside setup and the block stays 'unreadable' until no part carries it and no read right is left on
-#     the item. Carry as-is (v5 point 14): a stored value byte-identical to the vault bundle is carried on every re-write
+#     the item. 1.2.48 (helper 1.0.5, CT-REMOVE-DISABLES): the setup script's -Remove DISABLES the secret (ARM attributes.enabled
+#     = false, never deleted); an ARM read of a disabled secret is state 'disabled' (Get-CustomerTrustReadState) and is stripped
+#     like an absent one: with the marker a readable off, without it "disabled outside setup" (unreadable). A Key Vault reference
+#     to a disabled secret stops the part, so no deploy writes it back (Add-SitTrustLayer) and the updater takes it off.
+#     Carry as-is (v5 point 14): a stored value byte-identical to the vault bundle is carried on every re-write
 #     without re-checking expiry (the helper's Update-CustomerTrustTemplate -Route Value); a NEW value is fully checked.
 # Every template change, validation and heartbeat block goes through the SHARED helper vendor/customer-trust/CustomerTrust.ps1
 # (copied byte for byte at the version below, never edited - SHARED-METHOD-1); ScheduleIT adds no check of its own. Every
 # customer-visible text is the framework's shared text set, word for word (Get-SitTrustText).
 
 . (Join-Path $PSScriptRoot 'vendor/customer-trust/CustomerTrust.ps1')
-$script:SitTrustHelperVersion = '1.0.4'          # the helper VERSION this release pins (its own tests check the bytes)
+$script:SitTrustHelperVersion = '1.0.5'          # the helper VERSION this release pins (its own tests check the bytes)
 $script:SitTrustProduct = 'sit'                   # the product code of the removal marker tag sit-customer-trust-removed (v5 point 16)
 # HEARTBEAT-FIELDS TrustLayer: LIVE - Invardia 2026-12-09: the field (state / reason with helper 1.0.3) is accepted since back
 # office 1.0.1726, and the optionalComponents key customer-trust is THE name for all products. Lane l41a.
@@ -83,23 +87,24 @@ $script:SitTrustText = [ordered]@{
     'CT-SCRIPT-SYNOPSIS'     = 'Sets up, or removes, your company''s CA certificate for {product}, for a firewall that inspects TLS. Only with Invardia support. -WhatIf shows the plan first.'
     'CT-SCRIPT-DESCRIPTION'  = 'Off by default. Invardia support runs this together with you, during setup, when your firewall inspects TLS and {product} must trust your firewall''s CA certificate. There is no switch for it in {product}. Every step is read back. Image updates keep the certificate: it lives outside the image.'
     'CT-SCRIPT-EX-WHATIF'    = 'Preview: reads everything and prints what it would do. Then the same command without -WhatIf.'
-    'CT-SCRIPT-EX-REMOVE'    = 'Takes the certificate off every app and job, then deletes the vault secret.'
+    'CT-SCRIPT-EX-REMOVE'    = 'Takes the certificate off every app and job, then disables the vault secret.'
     'CT-SCRIPT-BANNER'       = '{PRODUCT} -- CUSTOMER CA CERTIFICATE'
     'CT-SCRIPT-REFUSED'      = 'REFUSED: {reason}'
     'CT-SCRIPT-REFUSED-END'  = 'The file was refused. Nothing was written.'
     'CT-SCRIPT-NOTARGET'     = 'NOT DONE: this install has no {product} app or job the layer could reach. Nothing was written.'
-    'CT-SCRIPT-KEPT'         = 'NOT DONE: the secret customer-trust-ca is kept, because an app or job still carries the layer (deleting it would stop that app''s next start). Run -Remove again.'
+    'CT-SCRIPT-KEPT'         = 'NOT DONE: the secret customer-trust-ca is kept, because an app or job still carries the layer (disabling it would stop that app''s next start). Run -Remove again.'
     'CT-SCRIPT-WHATIF-WRITE' = 'What if: write the checked certificate(s) ({n}) to the secret customer-trust-ca and read it back'
     'CT-SCRIPT-WHATIF-ADD'   = 'What if: add the certificate to {kind} {name}, then read it back'
     'CT-SCRIPT-WHATIF-REMOVE' = 'What if: take the certificate off {kind} {name}, then read it back'
-    'CT-SCRIPT-WHATIF-DELETE' = 'What if: delete the secret customer-trust-ca once every app and job is clean, then read it back'
+    'CT-SCRIPT-WHATIF-DELETE' = 'What if: disable the secret customer-trust-ca once every app and job is clean, then read it back'
     'CT-SCRIPT-PREVIEW'      = 'Preview only: nothing was changed.'
     'CT-SCRIPT-RESULT-PREVIEW' = 'RESULT: preview only -- nothing was changed.'
     'CT-SCRIPT-RESULT-NOTDONE' = 'RESULT: NOT DONE (see above).'
     'CT-SCRIPT-RESULT-ADD'   = 'RESULT: done -- the customer CA certificate is on {n} app(s) and job(s). Each step was read back.'
     'CT-SCRIPT-RESULT-NOTON' = 'Not on: {names} (see above).'
-    'CT-SCRIPT-RESULT-REMOVE' = 'RESULT: done -- the customer CA certificate is off every app and job, the one-secret read rights are off, and the vault secret is deleted. Each step was read back.'
-    'CT-SCRIPT-RESULT-GUI'   = '{product} shows the certificate and its expiry under {where}, and warns 30, 14 and 7 days before it expires.'}
+    'CT-SCRIPT-RESULT-REMOVE' = 'RESULT: done -- the customer CA certificate is off every app and job, the one-secret read rights are off, and the vault secret is disabled. Each step was read back.'
+    'CT-SCRIPT-RESULT-GUI'   = '{product} shows the certificate and its expiry under {where}, and warns 30, 14 and 7 days before it expires.'
+    'CT-SCRIPT-RECOVER'      = 'NOT DONE: the secret customer-trust-ca was deleted earlier and is still in the vault''s deleted secrets, which this script cannot recover. Ask an admin of your Azure subscription to recover it (Key Vault {vault} > Secrets > Manage deleted secrets > customer-trust-ca > Recover), then run this command again. Nothing was written.'}
 
 function Get-SitTrustText {
     <# Pure. One text of the framework's shared text set (-Id) with its placeholders filled: {product} / {PRODUCT} / {cmdlet} /
@@ -112,7 +117,7 @@ function Get-SitTrustText {
     $t
 }
 
-function Get-SitTrustHelperVersion { <# .SYNOPSIS The customer trust helper version this release pins (1.0.4). #> $script:SitTrustHelperVersion }
+function Get-SitTrustHelperVersion { <# .SYNOPSIS The customer trust helper version this release pins (1.0.5). #> $script:SitTrustHelperVersion }
 function Get-SitTrustStateBlobName { <# .SYNOPSIS The updater's record in the releases container (no PEM, ever). #> $script:SitTrustStateBlob }
 
 function Get-SitTrustSecretUrl {
@@ -164,7 +169,9 @@ function Get-SitTrustSetting {
        secret's own path, or a bare 404 naming no other cause) - every other failure (403, 429, 5xx, SubscriptionNotFound,
        ResourceGroupNotFound, the vault gone) is Known $false, never "off" (a caller keeps what the app carries).
        -ReadValue: also the bundle from the vault (the data plane; the reader needs Key Vault Secrets User on that ONE secret,
-       granted only while the layer is set). -> { Set; Known; VaultName; Url; Pem; ReadError; State (ok | absent | unreadable);
+       granted only while the layer is set). 1.2.48 (helper 1.0.5): a 200 whose body shows attributes.enabled = false is
+       state 'disabled' - NOT set, Known (the setup script's -Remove disables it; the updater strips it like an absent one),
+       and its value is never read. -> { Set; Known; VaultName; Url; Pem; ReadError; State (ok | absent | disabled | unreadable);
        ReadReason (the helper's plain words for the heartbeat - no vault name, no URL) } #>
     param([Parameter(Mandatory)][string]$ResourceGroupId, [AllowEmptyString()][string]$VaultName, $Auth, [switch]$ReadValue)
     $o = [pscustomobject]@{ Set = $false; Known = $true; VaultName = "$VaultName"; Url = ''; Pem = $null; ReadError = ''; State = ''; ReadReason = '' }
@@ -173,7 +180,10 @@ function Get-SitTrustSetting {
     $sn = (Get-CustomerTrustConstant).SecretName
     $armUri = "https://management.azure.com$($ResourceGroupId.TrimEnd('/'))/providers/Microsoft.KeyVault/vaults/$VaultName/secrets/$sn`?api-version=$($script:SitTrustKvArmApi)"
     try {
-        $null = Invoke-SitRest -Uri $armUri -Auth $Auth -MaxRetries 2
+        $sec = Invoke-SitRest -Uri $armUri -Auth $Auth -MaxRetries 2
+        # 1.0.5: an ARM GET of a DISABLED secret still answers 200 - the helper reads its attributes.enabled (never the value)
+        $rs = Get-CustomerTrustReadState -StatusCode 200 -Uri $armUri -Body $(if ($null -ne $sec) { $sec | ConvertTo-Json -Depth 10 -Compress } else { '' })
+        if ("$($rs.State)" -eq 'disabled') { $o.State = 'disabled'; $o.ReadReason = "$($rs.Reason)"; return $o }
         $o.Set = $true; $o.State = 'ok'
     } catch {
         $rs = Get-SitTrustReadState -ErrorText "$_" -Uri $armUri
@@ -239,7 +249,7 @@ function Add-SitTrustLayer {
         # a secret the deploy copied over from the running part is taken out of the body too (the helper's Remove)
         $Body['properties'] = (Update-CustomerTrustTemplate -Properties $Body['properties'] -Action Remove).Properties
         return [pscustomobject]@{ Body = $Body; Added = $false; Stop = $false; Level = 'WARN'
-            Line = "$Name`: the secret customer-trust-ca is not in the vault any more (absent) - the customer trust layer is not written back by this deploy (a Key Vault reference to a missing secret would stop $Name from starting); the update job takes it off what still carries it and reports it" }
+            Line = "$Name`: the secret customer-trust-ca is $(if (($Setting.PSObject.Properties['State'] -and "$($Setting.State)" -eq 'disabled')) { 'disabled in the vault (disabled)' } else { 'not in the vault any more (absent)' }) - the customer trust layer is not written back by this deploy (a Key Vault reference to a missing or disabled secret would stop $Name from starting); the update job takes it off what still carries it and reports it" }
     }
     $want = ($Setting.Known -and $Setting.Set) -or $LiveHasLayer
     if (-not $want) {
@@ -337,7 +347,7 @@ function Sync-SitTrustValuePart {
     if (-not $Setting.Set) {
         # v5 point 15: ABSENT in the strict sense (Known, not Set). Nothing written here: Invoke-SitTrustCheck decides with the
         # removal marker (v5 point 16) and takes the layer off (Remove-SitTrustPartLayer)
-        if ($out.Carries) { $out.Action = 'gone'; $out.Level = 'WARN'; $out.Line = "$Name`: the secret customer-trust-ca is not in the vault any more (absent), but this part still carries the layer"; return $out }
+        if ($out.Carries) { $out.Action = 'gone'; $out.Level = 'WARN'; $out.Line = "$Name`: the secret customer-trust-ca is $(if (($Setting.PSObject.Properties['State'] -and "$($Setting.State)" -eq 'disabled')) { 'disabled in the vault (disabled)' } else { 'not in the vault any more (absent)' }), but this part still carries the layer"; return $out }
         $out.Action = 'off'; $out.Line = "$Name`: customer trust layer not set (off)"; return $out
     }
     if (-not "$($Setting.Pem)") { return (& $keep 'unreadable' "the update job cannot read the secret customer-trust-ca ($($Setting.ReadError))") }
@@ -626,11 +636,13 @@ function Invoke-SitTrustCheck {
             $notRead = @(@(@($res | Where-Object { $_.Route -eq 'Env' -and $_.Properties -isnot [System.Collections.IDictionary] }) | ForEach-Object { "$($_.Name)" }) +
                 @(@($parts | Where-Object { $_.Action -in 'failed', 'not-granted' }) | ForEach-Object { "$($_.Name)" }) | Select-Object -Unique)
             $marker = Get-SitTrustRemovalMarker -ResourceGroupId $ResourceGroupId -VaultName $VaultName -Auth $Auth
-            $dec = Get-CustomerTrustUpdaterDecision -ReadState ([pscustomobject]@{ State = 'absent' }) -Tags $marker.Tags -Product $script:SitTrustProduct
+            # 1.2.48 (helper 1.0.5): absent OR disabled - the helper's decision on the state the read said ("disabled outside setup")
+            $gone = if ($s.PSObject.Properties['State'] -and "$($s.State)" -eq 'disabled') { 'disabled' } else { 'absent' }
+            $dec = Get-CustomerTrustUpdaterDecision -ReadState ([pscustomobject]@{ State = $gone }) -Tags $marker.Tags -Product $script:SitTrustProduct
             # B-L1 (1.2.42 review): a vault-tag read that FAILED is no evidence either way - never "deleted outside setup", never
             # a readable off this check; the strip itself still runs (a reference to a missing secret stops the part)
             # (short: the heartbeat reason is capped at 200 characters and what was taken off must still fit)
-            $markerWhy = if (-not $marker.Read) { "the secret customer-trust-ca is gone and its removal marker could not be read$(if ("$($marker.Error)" -match 'HTTP (\d{3})') { " (Azure answered $($Matches[1]))" })" } else { '' }
+            $markerWhy = if (-not $marker.Read) { "the secret customer-trust-ca is $(if ($gone -eq 'disabled') { 'disabled' } else { 'gone' }) and its removal marker could not be read$(if ("$($marker.Error)" -match 'HTTP (\d{3})') { " (Azure answered $($Matches[1]))" })" } else { '' }
             $removed = [System.Collections.Generic.List[string]]::new(); $left = [System.Collections.Generic.List[string]]::new()
             $carrying = @(@($parts | Where-Object Carries | ForEach-Object { "$($_.Name)" }) + $envCarrying | Select-Object -Unique)
             foreach ($n in $carrying) {
@@ -650,7 +662,7 @@ function Invoke-SitTrustCheck {
             if (-not $left.Count -and -not $notRead.Count -and $marker.Read -and ($dec.Deliberate -or ($rights.Read -and $rights.Count -eq 0))) {
                 $block = Get-CustomerTrustHeartbeat -Pem $null -Now $now   # a READABLE off: enabled false, no state
                 $lines.Add([pscustomobject]@{ Level = $(if ($dec.Deliberate) { 'OK' } else { 'WARN' })
-                    Text = "customer trust layer: OFF - $(if ($dec.Deliberate) { "removed through support on $($marker.RemovedUtc) (the setup script's removal marker)" } else { 'the secret customer-trust-ca was deleted outside setup; no read right is left on it' })$(if ($removed.Count) { "; taken off $($removed -join ', ')" })" })
+                    Text = "customer trust layer: OFF - $(if ($dec.Deliberate) { "removed through support on $($marker.RemovedUtc) (the setup script's removal marker)" } else { "the secret customer-trust-ca was $(if ($gone -eq 'disabled') { 'disabled' } else { 'deleted' }) outside setup; no read right is left on it" })$(if ($removed.Count) { "; taken off $($removed -join ', ')" })" })
             } else {
                 $nr = if ($notRead.Count) { "; parts not read: $($notRead -join ', ')" } else { '' }
                 $why = if ($dec.Deliberate) { "$($dec.Reason)$(if ($left.Count) { ", but still carried by $($left -join ', ')" })$nr" }

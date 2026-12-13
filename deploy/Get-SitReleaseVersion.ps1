@@ -10,6 +10,8 @@
   Assert-SitNewVersion -Version -Commit -Previous <the published latest.json, or $null>
     refuses to publish a version that is already released with OTHER code (an agent updates only when the version string
     changes, and a reused version would hide the change): bump VERSION. The same version and commit again is allowed.
+    -SameImageInputs param($PrevCommit) (deploy/Deploy-SitWeb.ps1, DEPLOY-AFTER-FAILED-RING0): another commit with the same
+    image inputs is the same code, allowed.
 #>
 function Get-SitReleaseVersion([Parameter(Mandatory)][string]$Repo) {
     $vf = Join-Path $Repo 'VERSION'
@@ -21,11 +23,18 @@ function Get-SitReleaseVersion([Parameter(Mandatory)][string]$Repo) {
     $c = if (-not (Test-Path -LiteralPath (Join-Path $Repo '.git')) -and (Test-Path -LiteralPath $pk)) { "$((Get-Content -LiteralPath $pk -Raw | ConvertFrom-Json).commit)".Trim() } else { "$(git -C $Repo rev-parse --short HEAD)".Trim() }
     @{ Version = $v; Commit = $c; Label = "$v ($c)" }
 }
-function Assert-SitNewVersion([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Commit, $Previous) {
+function Assert-SitNewVersion([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$Commit, $Previous, [scriptblock]$SameImageInputs) {
     if (-not $Previous) { return }
     $pv = "$($Previous.version)"; $pc = "$($Previous.commit)"
     # a short commit can grow by a character as the repository grows: the same commit when one starts with the other
     $same = $pc -and ($pc.StartsWith($Commit, [StringComparison]::OrdinalIgnoreCase) -or $Commit.StartsWith($pc, [StringComparison]::OrdinalIgnoreCase))
+    # DEPLOY-AFTER-FAILED-RING0 (1.2.48): a failed ring 0 attempt deployed the portal at build commit A (version V); the next
+    # build commit B of the same V is NOT other code when -SameImageInputs param($PrevCommit) says A and B have the same image
+    # inputs (deploy/SitBuild.ps1 Test-SitSameImageInputs, as Test-SitImagesOnCommit's sameCode) - then it is allowed. Never
+    # for a '-dirty' build or version (uncommitted changes are other code); a check that fails = other code, as before.
+    if (-not $same -and $pc -and $SameImageInputs -and $Version -notmatch '-dirty$' -and $pv -notmatch '-dirty$') {
+        $same = try { [bool](& $SameImageInputs $pc) } catch { $false }
+    }
     # the version PART decides (1.2.0 and 1.2.0-dirty are one version): other code under it always needs a bump (review
     # 2026-11-29: a dirty publish between two clean ones must never let an offline agent keep the old 1.2.0)
     if (($pv -replace '-dirty$', '') -eq ($Version -replace '-dirty$', '') -and $pc -and -not $same) {

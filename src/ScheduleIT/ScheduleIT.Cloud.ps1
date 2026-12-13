@@ -455,13 +455,19 @@ function Get-SitSharedRunPlan {
     runner refuses the old plan's times); an inactive or manual job loses its mark, so re-activating it plans at once. A start
     that falls in a summer-time gap does not exist and is skipped.
     #>
-    param([Parameter(Mandatory)][hashtable]$JobList, [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Plans = @{}, [int]$HorizonMinutes = $script:SitSharedHorizonMinutes)
+    param([Parameter(Mandatory)][hashtable]$JobList, [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Plans = @{}, [int]$HorizonMinutes = $script:SitSharedHorizonMinutes,
+        # QUEUE-START-1 (1.2.48, owner decision f750ea9c): plan the job-list jobs whose container job is one of these (the jobs
+        # switched to queue start) on THEIR start queue, as the six-field start message (New-SitQueueStartMessage, trigger
+        # schedule, run id = Get-SitSharedRunId) - instead of the shared-runner jobs. $null = the shared runner (as before).
+        [AllowNull()][AllowEmptyCollection()][string[]]$QueueStartJobs = $null)
     $tz = [TimeZoneInfo]::FindSystemTimeZoneById($script:SitCph)
     # never beyond 7 days: a queue message is hidden for at most that long, and one that shows early is refused by the runner
     $now = [datetime]::SpecifyKind($NowUtc.ToUniversalTime(), 'Utc'); $until = $now.AddMinutes([math]::Min($HorizonMinutes, $script:SitQueueMaxDelaySec / 60))
     $msgs = [System.Collections.Generic.List[object]]::new(); $plans2 = @{}; $changed = [System.Collections.Generic.List[string]]::new()
     foreach ($k in $Plans.Keys) { $plans2[$k] = $Plans[$k] }
-    foreach ($j in @($JobList.jobs | Where-Object { Test-SitSharedRunnerJob $_ })) {
+    $qsOnly = @(if ($null -ne $QueueStartJobs) { ConvertFrom-SitQueueStartList (@($QueueStartJobs) -join ',') })
+    $pick = if ($null -ne $QueueStartJobs) { { param($x) $x -and "$($x['runner'])" -eq 'cloud' -and "$($x['containerJob'])" -and "$($x['containerJob'])" -in $qsOnly } } else { { param($x) Test-SitSharedRunnerJob $x } }
+    foreach ($j in @($JobList.jobs | Where-Object { & $pick $_ })) {
         $id = "$($j.id)"; $prev = $Plans[$id]
         if (-not $j.enabled -or $j.schedule.type -eq 'manual') {
             if ($prev -and $prev.PlannedUntilUtc) { $plans2[$id] = @{ PlannedUntilUtc = $null; Fingerprint = '' }; $changed.Add($id) }
@@ -480,8 +486,12 @@ function Get-SitSharedRunPlan {
                 $u = [TimeZoneInfo]::ConvertTimeToUtc($lt, $tz)
                 if ($u -le $from -or $u -gt $until) { continue }
                 $vis = [int][math]::Min($script:SitQueueMaxDelaySec, [math]::Max(0, [math]::Ceiling(($u - $now).TotalSeconds)))
-                $m = New-SitRunMessage -JobId $id -ScheduledUtc $u -Trigger schedule -By 'schedule'
-                $msgs.Add([pscustomobject]@{ JobId = $id; Queue = "sit-pkg-$($j.cloud.profile)"; ScheduledUtc = $u; VisibilitySec = $vis; TtlSec = ($vis + 86400); Text = (ConvertTo-SitQueueText $m); RunId = $m.runId })
+                if ($null -ne $QueueStartJobs) {
+                    # the queue start's own message: the job checks it (Test-SitQueueStartMessage); its run id the same for (job, start)
+                    $m = New-SitQueueStartMessage -ContainerJob "$($j.containerJob)" -JobId $id -Trigger schedule -TriggeredBy 'schedule' -AtUtc $u -RunId (Get-SitSharedRunId -JobId $id -ScheduledUtc $u)
+                    $q = Get-SitQueueStartQueue "$($j.containerJob)"
+                } else { $m = New-SitRunMessage -JobId $id -ScheduledUtc $u -Trigger schedule -By 'schedule'; $q = "sit-pkg-$($j.cloud.profile)" }
+                $msgs.Add([pscustomobject]@{ JobId = $id; Queue = $q; ScheduledUtc = $u; VisibilitySec = $vis; TtlSec = ($vis + 86400); Text = (ConvertTo-SitQueueText $m); RunId = $m.runId })
             }
         }
         $plans2[$id] = @{ PlannedUntilUtc = $until; Fingerprint = $fp }; $changed.Add($id)
@@ -558,7 +568,9 @@ function Send-SitQueueMessage {
 function Receive-SitQueueMessage {
     <#
     .SYNOPSIS
-    Takes ONE visible message (hidden for -VisibilitySec while it is handled): { MessageId, PopReceipt, Text, DequeueCount }, or $null.
+    Takes ONE visible message (hidden for -VisibilitySec while it is handled): { MessageId, PopReceipt, Text, DequeueCount,
+    InsertionTime }, or $null. InsertionTime: the queue service's OWN receipt time (UTC [datetime]; $null when it cannot be
+    read) - the receipt time of a signed request (SUPPORT-CHANGE-SIGNED-1 point 4), never a time inside the message.
     #>
     param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Queue, [int]$VisibilitySec = 60, [hashtable]$Auth = @{ Kind = 'Auto' })
     $q = Assert-SitQueueName $Queue
@@ -566,7 +578,15 @@ function Receive-SitQueueMessage {
     $body = [string]$r.Content; $i = $body.IndexOf('<'); if ($i -lt 0) { return $null }; $body = $body.Substring($i)   # the queue service answers with a UTF-8 BOM
     $m = @(([xml]$body).QueueMessagesList.QueueMessage | Where-Object { $_ })[0]
     if (-not $m) { return $null }
-    [pscustomobject]@{ MessageId = "$($m.MessageId)"; PopReceipt = "$($m.PopReceipt)"; Text = "$($m.MessageText)"; DequeueCount = [int]$m.DequeueCount }
+    [pscustomobject]@{ MessageId = "$($m.MessageId)"; PopReceipt = "$($m.PopReceipt)"; Text = "$($m.MessageText)"; DequeueCount = [int]$m.DequeueCount
+        InsertionTime = (ConvertFrom-SitQueueTime "$($m.InsertionTime)") }
+}
+function ConvertFrom-SitQueueTime {
+    # Pure. The queue service's RFC 1123 time ('Fri, 11 Dec 2026 10:00:00 GMT') -> a UTC [datetime], or $null
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParseExact("$Text".Trim(), 'r', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { return [datetime]::SpecifyKind($d, [DateTimeKind]::Utc) }
+    $null
 }
 function Remove-SitQueueMessage {
     param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][string]$Queue, [Parameter(Mandatory)]$Message, [hashtable]$Auth = @{ Kind = 'Auto' })
@@ -678,11 +698,14 @@ function Invoke-SitSharedRunPlanning {
     caj-sit-updater: enqueues the shared-runner jobs' runs of the next 2 h (Get-SitSharedRunPlan) and moves each job's
     high-water mark (commands partition '_plan') only after all of its messages are sent. Returns { Sent, Jobs, Failed }.
     #>
-    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][hashtable]$JobList, [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Auth = @{ Kind = 'Auto' })
+    param([Parameter(Mandatory)][string]$Account, [Parameter(Mandatory)][hashtable]$JobList, [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Auth = @{ Kind = 'Auto' },
+        # QUEUE-START-1 (owner decision f750ea9c): the jobs switched to queue start - planned on their own start queue (the
+        # updater's Message Sender there); $null = the shared runner's jobs
+        [AllowNull()][AllowEmptyCollection()][string[]]$QueueStartJobs = $null)
     $plans = @{}
     foreach ($r in @(Get-SitTableEntity -Account $Account -Table commands -Filter "PartitionKey eq '_plan'" -Auth $Auth)) {
         $plans["$($r.RowKey)"] = @{ PlannedUntilUtc = $(if ($r.PlannedUntilUtc) { ConvertTo-SitUtc $r.PlannedUntilUtc }); Fingerprint = "$($r.Fingerprint)" } }
-    $plan = Get-SitSharedRunPlan -JobList $JobList -NowUtc $NowUtc -Plans $plans
+    $plan = Get-SitSharedRunPlan -JobList $JobList -NowUtc $NowUtc -Plans $plans -QueueStartJobs $QueueStartJobs
     $sent = 0; $failed = [System.Collections.Generic.List[string]]::new()
     foreach ($id in $plan.Changed) {
         try {
