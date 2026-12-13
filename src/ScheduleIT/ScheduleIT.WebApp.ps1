@@ -204,6 +204,25 @@ function Resolve-SitLiveSizing {
     })
     $b
 }
+$script:SitPortalPingOnDemandHours = 24   # WEBAPP-ONDEMAND-WAKE (1.2.49): an on-demand portal is woken at most once a day
+
+function Test-SitPortalPingDue {
+    <# Pure (WEBAPP-ONDEMAND-WAKE, 1.2.49; owner 2026-12-13 "i feel that the automatic stop of web app is not working").
+       Whether the watcher may call the portal's address THIS cycle for its "Portal deployed" setup step. An HTTP request
+       is traffic: the watcher's call every 5 minutes kept every on-demand ca-sit-web at one replica (cooldown 300 s), so it
+       never scaled to 0. -Applied: releases/webapp-state.json (the updater's live read, liveMinReplicas). -LastUtc: when the
+       watcher last called the portal ($null = never). 24x7 (liveMinReplicas >= 1): every cycle - the app runs anyway.
+       On demand or not known yet (no live read: the default is on demand): at most once per $SitPortalPingOnDemandHours;
+       after a failed call (-LastOk $false) once an hour, so a broken portal is seen again soon. Between calls the setup
+       step shows the last answer, so a portal that breaks after a good daily call shows 'ok' until the next call. #>
+    [CmdletBinding()]
+    param($Applied, $LastUtc, $LastOk, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($Applied -and "$($Applied.liveMinReplicas)" -match '^\d+$' -and [int]"$($Applied.liveMinReplicas)" -ge 1) { return $true }
+    if ($null -eq $LastUtc -or "$LastUtc" -eq '') { return $true }
+    $last = if ($LastUtc -is [datetime]) { $LastUtc.ToUniversalTime() } else { try { ([datetimeoffset]::Parse("$LastUtc", [cultureinfo]::InvariantCulture)).UtcDateTime } catch { return $true } }
+    ($NowUtc.ToUniversalTime() - $last).TotalHours -ge $(if ($LastOk -is [bool] -and -not $LastOk) { 1 } else { $script:SitPortalPingOnDemandHours })
+}
+
 function New-SitWebAppApplyAudit {
     <# Pure (AUDIT-1.1, 1.2.21 review K3). The -Audit 'More' of a webapp.apply row: Target webapp|<name>, After { alwaysOn,
        source }. When the value applied is a PERSON's choice (the portal setting, -SetBy a sign-in address): Actor = that

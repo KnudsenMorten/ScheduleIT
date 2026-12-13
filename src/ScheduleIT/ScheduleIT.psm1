@@ -1919,7 +1919,7 @@ Export-ModuleMember -Function ConvertFrom-SitEnvironmentAnswer, Get-SitInvardiaE
 Export-ModuleMember -Function New-SitSupportState, Get-SitLastSupportState, ConvertFrom-SitSupportRequest, Get-SitSupportVerdict, Get-SitSupportSessionKey, Get-SitSupportCall, ConvertFrom-SitSupportConsent, Get-SitSupportConsent, Invoke-SitSupportConsent, Get-SitSupportSettable, Get-SitSupportSettingCall, Get-SitSupportUnsignedReason, Test-SitSupportChangeSigned, Invoke-SitSupportMessage, ConvertFrom-SitSupportQueueText, Get-SitSupportChangeConstant, ConvertFrom-SitQueueTime, Get-SitSupportValueHash, ConvertTo-SitHeartbeatSupportSessions
 # WEBAPP-ALWAYSON-APPLY-1 (ScheduleIT.WebApp.ps1): the updater applies the portal's 24x7 / on-demand choice
 Export-ModuleMember -Function Get-SitAppTag, Resolve-SitWebAppAlwaysOnApply, New-SitWebAppAlwaysOnPatch, Test-SitWebAppAlwaysOnApplied, Invoke-SitWebAppAlwaysOn,
-    Test-SitWebAppNotGranted, Get-SitSettingCorrelation, Resolve-SitLiveSizing, New-SitWebAppApplyAudit, New-SitWebAppState, Get-SitWebAppLiveFact,
+    Test-SitWebAppNotGranted, Get-SitSettingCorrelation, Resolve-SitLiveSizing, Test-SitPortalPingDue, New-SitWebAppApplyAudit, New-SitWebAppState, Get-SitWebAppLiveFact,
     Get-SitSignInLayer, Read-SitSignInState, ConvertTo-SitHeartbeatSignIn,
     Get-SitWebEndpointUrl, ConvertTo-SitEndpointUrl, ConvertTo-SitHeartbeatEndpoints,
     Get-SitWebAudiencePlan, Get-SitWebAudienceDrift, New-SitWebAudienceAuthBody, Invoke-SitWebAudience   # SECURITY-BASELINE-1 v2 point 2 (1.2.44 l44b)

@@ -1,0 +1,13 @@
+{
+  "version": "1.2.49",
+  "date": "2026-12-13",
+  "type": "fix-only",
+  "summary": "An on-demand portal now stops when nobody uses it, so it no longer costs as if it ran around the clock.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The on-demand portal stops again",
+      "text": "ScheduleIT's own health check no longer opens an on-demand portal every few minutes. It checks the portal once a day, or every hour after a failed check, so the portal stops when nobody uses it."
+    }
+  ]
+}

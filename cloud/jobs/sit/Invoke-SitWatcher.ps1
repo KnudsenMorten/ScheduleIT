@@ -707,8 +707,16 @@ try {
     # redirect as an error: SilentlyContinue, then judge the response - the same as the installer)
     $portalOk = $null
     if ($env:SIT_PORTAL_URL) {
-        $pr = $null; try { $pr = Invoke-WebRequest -Uri "$($env:SIT_PORTAL_URL.TrimEnd('/'))/" -MaximumRedirection 0 -SkipHttpErrorCheck -TimeoutSec 30 -ErrorAction SilentlyContinue } catch { }
-        $portalOk = [bool]($pr -and ([int]$pr.StatusCode -in 200, 401 -or ([int]$pr.StatusCode -eq 302 -and "$($pr.Headers.Location)" -match '^https://login\.microsoftonline\.com/')))
+        # WEBAPP-ONDEMAND-WAKE (1.2.49): a call is traffic and wakes an on-demand portal (it never reached 0 replicas while
+        # this ran every cycle) - on demand, the portal is called at most once a day and the last answer is kept between
+        $ppRow = $null; try { $ppRow = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'portalping'" -Auth $auth)[0] } catch { }
+        $ppState = $null; try { $pb = Get-SitBlob -Account $acct -Container releases -Name 'webapp-state.json' -Auth $auth; if ($pb -and "$($pb.Content)".Trim()) { $ppState = $pb.Content | ConvertFrom-Json } } catch { }
+        if (Test-SitPortalPingDue -Applied $ppState -LastUtc $(if ($ppRow) { $ppRow.AtUtc }) -LastOk $(if ($ppRow -and $null -ne $ppRow.Ok) { [bool]$ppRow.Ok }) -NowUtc $nowUtc) {
+            $pr = $null; try { $pr = Invoke-WebRequest -Uri "$($env:SIT_PORTAL_URL.TrimEnd('/'))/" -MaximumRedirection 0 -SkipHttpErrorCheck -TimeoutSec 30 -ErrorAction SilentlyContinue } catch { }
+            $portalOk = [bool]($pr -and ([int]$pr.StatusCode -in 200, 401 -or ([int]$pr.StatusCode -eq 302 -and "$($pr.Headers.Location)" -match '^https://login\.microsoftonline\.com/')))
+            # the record only spaces the calls: a failed write never costs the cycle its setup report (1.2.49 review A L4)
+            try { Set-SitTableEntity -Account $acct -Table alerts -Entity @{ PartitionKey = 'uplink'; RowKey = 'portalping'; Ok = $portalOk; AtUtc = [datetime]::UtcNow } -Auth $auth } catch { Write-SitLog "portal check: its record could not be written ($(("$_" -split "`n")[0])) - the next cycle calls the portal again" WARN }
+        } elseif ($ppRow -and $null -ne $ppRow.Ok) { $portalOk = [bool]$ppRow.Ok }
     }
     $mf = @(Get-SitTableEntity -Account $acct -Table alerts -Filter "PartitionKey eq 'uplink' and RowKey eq 'mailfail'" -Auth $auth)
     # 1.2.33: the updater's rights check (every run since 1.2.38; releases/live-rights-state.json; the watcher holds no ARM or Graph read):

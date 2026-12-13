@@ -3,6 +3,9 @@
 > What shipped, per date. The feature catalogue is [docs/FEATURES.md](docs/FEATURES.md); how it works is
 > [docs/DESIGN.md](docs/DESIGN.md).
 
+## 1.2.49 - 2026-12-13
+- **The on-demand portal stops again:** the watcher's "Portal deployed" setup check opened the portal's address on every 5-minute check, so an on-demand portal never scaled to zero and cost as much as 24x7. The check now opens it every cycle only when the portal runs 24x7; on demand it opens it once a day (every hour after a failed answer) and the setup step shows the last answer in between.
+
 ## 1.2.48 - 2026-12-13
 - **Customer images follow each new version:** a new version no longer waits for an installer run to bring its images. Your installation's security image update job builds the portal, job and package runner images for that version from the signed release in your own registry, swaps them in, proves them and only then moves the job code to the new version; a failed proof puts code and images back together and that one version stays not applied, while the next version is tried as usual. It turns on by itself once the image update job runs 1.2.48 or newer, with no new right.
 - **Open ScheduleIT from the Invardia portal:** every status report and setup report now carries the portal's address (its own domain when one is bound) and the resource group, so the Invardia customer portal can show an "Open ScheduleIT" button for the environment.
